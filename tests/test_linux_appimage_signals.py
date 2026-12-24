@@ -61,7 +61,7 @@ def appdir(tmp_path):
     return tmp_path
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
 @pytest.mark.parametrize("startup", [False, True])
 def test_apprun_stops_its_children_on_signal(appdir, signum, startup):
     env = {**os.environ, "TEST_APPDIR": str(appdir)}

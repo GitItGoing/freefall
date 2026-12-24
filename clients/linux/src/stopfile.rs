@@ -96,7 +96,9 @@ pub const SIGUSR1: i32 = 10;
 #[cfg(not(target_os = "linux"))]
 pub const SIGUSR1: i32 = 30;
 
-/// Ctrl+C and the signal that ends a program: the same numbers on every Unix.
+/// A closed terminal, Ctrl+C and the signal that ends a program: the same
+/// numbers on every Unix.
+pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGTERM: i32 = 15;
 
@@ -110,6 +112,8 @@ mod sys {
     }
     /// `SIG_ERR`.
     pub const SIG_ERR: usize = usize::MAX;
+    /// `SIG_IGN`.
+    pub const SIG_IGN: usize = 1;
 }
 
 #[cfg(unix)]
@@ -118,7 +122,7 @@ extern "C" fn on_sigusr1(_: i32) {
     SIGNALLED.store(true, Ordering::SeqCst);
 }
 
-/// When Ctrl+C or SIGTERM first asked the run to end, in ms since the handler
+/// When Ctrl+C, SIGTERM or SIGHUP first asked the run to end, in ms since the handler
 /// was installed plus 1; 0: not yet.
 #[cfg(unix)]
 static ENDING: AtomicU64 = AtomicU64::new(0);
@@ -152,20 +156,27 @@ extern "C" fn on_end(signum: i32) {
     SIGNALLED.store(true, Ordering::SeqCst);
 }
 
-/// From now on Ctrl+C and SIGTERM stop the run like Esc twice instead of
-/// ending the process where it is: drive mode may be holding a key or a
-/// button, which would stay down for the user. Called once the run no longer
-/// waits for an answer in the terminal, where Ctrl+C must still end it.
+/// From now on Ctrl+C, SIGTERM and closing the terminal stop the run like Esc
+/// twice instead of ending the process where it is: drive mode may be holding
+/// a key or a button, which would stay down for the user. Called once the run
+/// no longer waits for an answer in the terminal, where Ctrl+C must still end
+/// it.
 /// Needs a watcher started with `signal`.
 pub fn end_as_a_stop() -> Result<(), String> {
     #[cfg(unix)]
     INSTALLED.get_or_init(Instant::now);
     #[cfg(unix)]
-    for signum in [SIGINT, SIGTERM] {
+    for signum in [SIGINT, SIGTERM, SIGHUP] {
         let handler: extern "C" fn(i32) = on_end;
         // SAFETY: `on_end` only touches atomics and `_exit`.
-        if unsafe { sys::signal(signum, handler as usize) } == sys::SIG_ERR {
+        let old = unsafe { sys::signal(signum, handler as usize) };
+        if old == sys::SIG_ERR {
             return Err(format!("could not install the handler of signal {signum}"));
+        }
+        if signum == SIGHUP && old == sys::SIG_IGN {
+            // Under nohup the user wants the run to outlive the terminal.
+            // SAFETY: ignoring a signal runs no code.
+            unsafe { sys::signal(signum, sys::SIG_IGN) };
         }
     }
     Ok(())
@@ -386,6 +397,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(SIGNALLED.swap(false, Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_terminal_is_a_stop_unless_the_user_said_nohup() {
+        // SAFETY: reads the handler by setting and putting back.
+        let handler = || unsafe {
+            let now = sys::signal(SIGHUP, sys::SIG_IGN);
+            sys::signal(SIGHUP, now);
+            now
+        };
+        // SAFETY: ignoring a signal runs no code.
+        let before = unsafe { sys::signal(SIGHUP, sys::SIG_IGN) };
+        end_as_a_stop().unwrap();
+        assert_eq!(handler(), sys::SIG_IGN, "nohup");
+        // SAFETY: the default action again; nothing sends SIGHUP here.
+        unsafe { sys::signal(SIGHUP, 0) };
+        end_as_a_stop().unwrap();
+        assert_ne!(handler(), 0);
+        assert_ne!(handler(), sys::SIG_IGN);
+        // SAFETY: as it was before this test.
+        unsafe { sys::signal(SIGHUP, before) };
     }
 
     #[cfg(unix)]

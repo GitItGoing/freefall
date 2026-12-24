@@ -110,7 +110,7 @@ owned() {
 # Stop and reap the brain and client this script started. $! covers a child
 # started just before a signal arrived, when its ID is not saved yet.
 cleanup() {
-  trap '' INT TERM
+  trap '' HUP INT TERM
   for pid in "$CLIENT_PID" "$BRAIN" "${!:-}"; do
     if owned "$pid"; then kill "$pid" 2>/dev/null || true; fi
   done
@@ -119,6 +119,7 @@ cleanup() {
   done
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 # A fresh 32-byte owner token for the brain started here. The brain reads it
