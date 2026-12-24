@@ -3,6 +3,7 @@ install instead of the loader's "cannot open shared object file", and never
 starts the client or a brain. Fakes stand in for the client and the Python."""
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,10 +21,16 @@ PYTHON = """#!/bin/sh
 case "$*" in
   *ctypes*) [ -n "${TEST_PIPEWIRE:-}" ] ;;
   *freefall.cli*) touch "$TEST_DIR/brain.started" ;;
+  *secrets*) printf '%064d\n' 0 ;;
+  *socket*) touch "$TEST_DIR/brain.probed"; exit 1 ;;
   *) exit 1 ;;
 esac
 """
-CLIENT = '#!/bin/sh\ntouch "$TEST_DIR/client.started"\n'
+CLIENT = r"""#!/bin/sh
+touch "$TEST_DIR/client.started"
+printf '%s\n' "$@" > "$TEST_DIR/client.args"
+printf '%s' "${FREEFALL_OWNER_TOKEN:-}${FREEFALL_OWNER_BRAIN:-}" > "$TEST_DIR/client.owner"
+"""
 
 
 @pytest.fixture
@@ -86,6 +93,45 @@ def test_a_client_built_without_pipewire_is_not_checked(appdir):
 def test_the_brain_alone_does_not_need_libpipewire(appdir):
     done = run(appdir, "brain")
     assert done.returncode == 0 and (appdir / "brain.started").exists()
+
+
+def test_custom_brain_skips_default_brain_startup(appdir, monkeypatch):
+    monkeypatch.setenv("FREEFALL_OWNER_TOKEN", "stale")
+    monkeypatch.setenv("FREEFALL_OWNER_BRAIN", "ws://127.0.0.1:8765/v1/session")
+    args = ("--text", "--brain", "--brain", "ws://127.0.0.1:8877/v1/session", "--fake")
+    done = run(appdir, *args, pipewire=True)
+    assert done.returncode == 0, done.stderr
+    assert (appdir / "client.args").read_text().splitlines() == list(args)
+    assert (appdir / "client.owner").read_text() == ""
+    assert not (appdir / "brain.probed").exists() and not (appdir / "brain.started").exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--text", "--brain"),
+        ("--brain", "ws://127.0.0.1:8765/v1/session"),
+        ("--brain", "ws://127.0.0.1:8877/v1/session", "--brain", "ws://127.0.0.1:8765/v1/session"),
+    ],
+)
+def test_default_brain_still_starts_when_no_custom_endpoint_was_selected(appdir, args):
+    done = run(appdir, *args, pipewire=True)
+    assert done.returncode != 0 and "the brain did not start" in done.stderr
+    assert (appdir / "brain.probed").exists() and (appdir / "brain.started").exists()
+    assert not (appdir / "client.started").exists()
+
+
+def test_apprun_reads_flags_as_the_client_does():
+    # A flag that takes a value and is missing here would let its value pass
+    # for --brain, or hide the real one.
+    script = APP_RUN.read_text()
+    parser = (ROOT / "clients/core/src/runner.rs").read_text()
+    arms = re.findall(r'"(--[a-z-]+)"[^=\n]*=> (.*?)(?=\n\s*(?:"--|_ =>|other =>))', parser, re.S)
+    takes_value = {flag for flag, arm in arms if "value()" in arm} | {"--max-width"}  # taken out by the Linux client
+    listed = re.search(r"^ +(--text\|[^)]+)\)$", script, re.M)
+    assert {"--brain", *listed[1].split("|")} == takes_value
+    default = re.search(r'DEFAULT_BRAIN_URL: &str = "([^"]+)"', (ROOT / "clients/protocol/src/lib.rs").read_text())
+    assert f"\nDEFAULT_BRAIN={default[1]}\n" in script
 
 
 def test_stop_runs_the_client_stop_command_and_starts_no_brain(appdir):
