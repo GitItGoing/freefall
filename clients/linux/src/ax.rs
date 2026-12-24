@@ -65,9 +65,16 @@ impl<S: Source> Accessibility for AtspiAx<S> {
             // objects that have no EditableText at all (KWrite's File menu
             // item, a toolbar button): the text goes nowhere and the planner
             // would be told it was typed. Only an object that lists
-            // EditableText gets the call.
+            // EditableText gets the call, or one that holds text and says it
+            // is editable: Qt Quick fields leave EditableText out before Qt
+            // 6.11, and the call does set their text.
             AxAction::Insert(text) => match self.src.info(&found) {
-                Ok(info) if info.has("EditableText") => self.src.insert_text(&found, text).map(|_| "ax-insert"),
+                Ok(info)
+                    if info.has("EditableText")
+                        || (info.has("Text") && atspi::has_state(&info.states, atspi::state::EDITABLE)) =>
+                {
+                    self.src.insert_text(&found, text).map(|_| "ax-insert")
+                }
                 Ok(_) => Err("bad_command: the element takes no text through accessibility (no EditableText)".into()),
                 Err(_) => Err("stale_target".into()),
             },
@@ -145,6 +152,22 @@ mod tests {
             Err("bad_command: the element takes no text through accessibility (no EditableText)".into())
         );
         assert_eq!(ax.src.acted.len(), 3, "no InsertText call for the button");
+        // A Qt Quick field before Qt 6.11: Text and the editable state, no
+        // EditableText. Text alone (a read-only label) is not enough, nor is
+        // the state on something that holds no text.
+        let editable = 1 << atspi::state::EDITABLE;
+        for (text, state, takes) in [(true, editable, true), (true, 0, false), (false, editable, false)] {
+            let field = &mut ax.src.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0;
+            field.interfaces.retain(|i| !i.ends_with("Text"));
+            if text {
+                field.interfaces.push("org.a11y.atspi.Text".into());
+            }
+            field.states[0] = field.states[0] & !editable | state;
+            ax.src.acted.clear();
+            let done = ax.act(target, &name, &AxAction::Insert("hi".into()));
+            assert_eq!(done.is_ok(), takes, "Text {text}, state {state}: {done:?}");
+            assert_eq!(ax.src.acted.len(), usize::from(takes));
+        }
         let mut moved = go.clone();
         moved.x += 5;
         assert_eq!(ax.act(target, &moved, &AxAction::Press), Err("stale_target".into()));
