@@ -263,6 +263,19 @@ def scripted(spec: str | None) -> bool:
     return (spec or "").partition(":")[0].strip().lower() in SCRIPTED_VENDORS
 
 
+def _still_held(reported, released):
+    """What the client last reported down, without what it just said it let go
+    of. Its next report can come after the next line, and until then a `press w`
+    would be judged as the ctrl+w it no longer is."""
+    if not isinstance(reported, list) or not all(isinstance(k, str) for k in reported):
+        return reported or []  # the gate counts one it cannot read as everything held
+    if released == "all":
+        return []
+    if released == "mouse":
+        return [k for k in reported if not k.strip().lower().startswith("mouse")]
+    return [k for k in reported if normalize_key(k.strip().lower()) != released]
+
+
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
         super().__init__(DryRunBackend(), session.clock)
@@ -339,6 +352,8 @@ class WireSink(Executor):
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+        if cmd.verb == "release":
+            s.state["held"] = _still_held(s.state.get("held"), cmd.args.get("key"))
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))

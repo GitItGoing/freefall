@@ -141,9 +141,7 @@ OPEN_COMMAND_LINE = (
 _LINUX_SEARCH = "- Press win (the Super key) to open the app search, ctrl+l"
 _LINUX_OPEN = """- To open an app, a folder or a web site, write open "Name" (open "Firefox", open "Downloads", open "https://example.com"), never the Super key or a click on a launcher.
 - Press ctrl+l"""
-LINUX_OPEN_COMMAND = (
-    'open "Name"               (open an app from the app menu, a folder like Downloads, or a site address without a path)\n'
-)
+LINUX_OPEN_COMMAND = 'open "Name"               (open an app from the app menu, a folder like Downloads, or a site address without a path)\n'
 
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.

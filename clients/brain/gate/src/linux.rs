@@ -79,7 +79,7 @@ const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "fish", "ash"];
 
 static ASSIGNMENT: LazyLock<PyRe> = LazyLock::new(|| PyRe::plain(r"[A-Za-z_][A-Za-z0-9_]*="));
 /// A redirection may come before the command: `2>/dev/null reboot`.
-static REDIRECTION: LazyLock<PyRe> = LazyLock::new(|| PyRe::plain(r"[0-9]*(?:>>?|<)"));
+static REDIRECTION: LazyLock<PyRe> = LazyLock::new(|| PyRe::plain(r"[0-9]*[<>]+[&|]?"));
 static QUOTED_ASSIGNMENT: LazyLock<PyRe> = LazyLock::new(|| PyRe::plain(r#"[A-Za-z_][A-Za-z0-9_]*=(["'])"#));
 static WORD_ARGUMENT: LazyLock<PyRe> =
     LazyLock::new(|| PyRe::plain(r"now$|[-+/~.$<>]|[0-9]+(?:$|[:<>])|.*[/.][A-Za-z0-9_]"));
@@ -223,7 +223,13 @@ fn tokens(segment: &str) -> Vec<&str> {
 /// `linux_deny(text)`: whether shell `text` (`normalize_for_deny`) runs a
 /// denied command on Linux.
 pub fn linux_deny(text: &str) -> bool {
-    let separator = |c: char| ";&|(){}!`".contains(c) || LINE_BREAKS.contains(&c);
+    // `&` and `|` are part of a redirection right after `>` or `<`.
+    let mut before = ' ';
+    let separator = |c: char| {
+        let redirects = matches!(before, '<' | '>') && matches!(c, '&' | '|');
+        before = c;
+        !redirects && (";&|(){}!`".contains(c) || LINE_BREAKS.contains(&c))
+    };
     DISK_WRITE.is_search(text) || text.split(separator).any(|segment| segment_denied(&tokens(segment)))
 }
 
@@ -242,6 +248,9 @@ mod tests {
             "cat x >| /dev/nvme0n1",
             "timeout 5 reboot",
             "2>/dev/null reboot",
+            ">&2 reboot",
+            ">| out reboot",
+            "echo ok >&2 & reboot",
             "FOO=\"a b\" reboot",
         ] {
             assert!(linux_deny(yes), "{yes}");
@@ -258,6 +267,7 @@ mod tests {
             "timeout",
             "timeout 5",
             ">",
+            "echo >&2 reboot",
             "FOO=\"a reboot b\" echo ok",
         ] {
             assert!(!linux_deny(no), "{no}");

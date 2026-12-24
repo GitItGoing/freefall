@@ -1222,10 +1222,11 @@ class Brain:
         return v
 
     def _can_open(self) -> bool:
-        """The prompt offers `open`. The Linux client opens only the shared
-        app in Private drive, and that one is already open."""
-        private_linux = self.cfg.private_drive and resolve_platform(self.cfg.platform) == "linux"
-        return self.cfg.app_client and not private_linux
+        """The prompt offers `open`. The Linux client has it in Drive only
+        (its Background acts on elements), and in Private drive it opens only
+        the shared app, which is already open."""
+        no_open = self.cfg.background or self.cfg.private_drive
+        return self.cfg.app_client and not (no_open and resolve_platform(self.cfg.platform) == "linux")
 
     def reads_tables(self) -> bool:
         """This session reads element tables from the client (it has sent

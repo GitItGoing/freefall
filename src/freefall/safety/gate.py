@@ -849,7 +849,8 @@ CLOSE_REASON = "quits or closes"
 # may come first, chained and with their own options. They are skipped token by
 # token, not with one regex: nested optional repeats backtrack exponentially on
 # a long `env A=1 env A=1 ...` chain.
-_LINUX_SEPARATOR = re.compile(rf"[;&|(){{}}!`{_BREAKS}]")
+# `&` and `|` are part of a redirection right after `>` or `<`: `>&2`, `>|f`.
+_LINUX_SEPARATOR = re.compile(rf"[;(){{}}!`{_BREAKS}]|(?<![<>])[&|]")
 _LINUX_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Wrapper word -> its options that take the next token as their value.
 _LINUX_WRAPPERS: dict[str, frozenset[str]] = {
@@ -875,7 +876,7 @@ _LINUX_WRAPPERS: dict[str, frozenset[str]] = {
     ),
 }
 # A redirection may come before the command: `2>/dev/null reboot`.
-_LINUX_REDIRECTION = re.compile(r"[0-9]*(?:>>?|<)")
+_LINUX_REDIRECTION = re.compile(r"[0-9]*[<>]+[&|]?")
 _LINUX_QUOTED_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=([\"'])")
 _LINUX_HARD = frozenset("pkexec doas run0 wipefs fdisk sfdisk mkswap blkdiscard".split())
 # These are English words too: denied alone or with an argument the command

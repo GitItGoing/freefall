@@ -221,18 +221,20 @@ def test_recoverable_table_and_prompts():
 
 
 @pytest.mark.parametrize(
-    "platform, app_client, private, offered",
+    "platform, app_client, private, background, offered",
     [
-        ("linux", True, False, True),
-        ("linux", True, True, False),
-        ("linux", False, False, False),
-        ("macos", True, True, True),
-        ("macos", True, False, True),
+        ("linux", True, False, False, True),
+        ("linux", True, True, False, False),
+        ("linux", True, False, True, False),
+        ("linux", False, False, False, False),
+        ("macos", True, True, False, True),
+        ("macos", True, False, False, True),
+        ("macos", True, False, True, True),
     ],
 )
-def test_open_is_offered_where_the_client_can_do_it(platform, app_client, private, offered):
+def test_open_is_offered_where_the_client_can_do_it(platform, app_client, private, background, offered):
     brain = Brain.__new__(Brain)
-    brain.cfg = BrainConfig(platform=platform, app_client=app_client, private_drive=private)
+    brain.cfg = BrainConfig(platform=platform, app_client=app_client, private_drive=private, background=background)
     assert brain._can_open() is offered
 
 
