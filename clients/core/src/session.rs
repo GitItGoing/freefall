@@ -569,6 +569,10 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 if l.label != WAITING_LABEL {
+                    if self.asking.is_some() {
+                        self.log
+                            .push("the question closed without an answer, which means no".into());
+                    }
                     // The brain no longer waits (its own time ran out, or the
                     // task was stopped): a yes now would answer nothing.
                     self.close_question();

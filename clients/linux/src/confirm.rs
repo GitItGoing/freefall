@@ -239,7 +239,8 @@ mod desktop {
     pub struct Desktop {
         proxy: Proxy<'static>,
         markup: bool,
-        rx: Receiver<(u32, Button)>,
+        /// Buttons; None: the service went away, and its questions with it.
+        rx: Receiver<Option<(u32, Button)>>,
     }
 
     /// The button a signal of the service stands for. None: no answer (a
@@ -276,12 +277,24 @@ mod desktop {
             // read in the order they were sent: a pressed button also closes
             // the notification. The thread ends with the connection.
             let signals = proxy.receive_all_signals().map_err(e)?;
+            let owners = proxy.receive_owner_changed().map_err(e)?;
+            let gone = tx.clone();
+            std::thread::Builder::new()
+                .name("freefall-notification-service".into())
+                .spawn(move || {
+                    for owner in owners {
+                        if owner.is_none() && gone.send(None).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .map_err(e)?;
             std::thread::Builder::new()
                 .name("freefall-notification".into())
                 .spawn(move || {
                     for msg in signals {
                         if let Some(b) = button(&msg)
-                            && tx.send(b).is_err()
+                            && tx.send(Some(b)).is_err()
                         {
                             return;
                         }
@@ -298,6 +311,8 @@ mod desktop {
 
     impl Notifier for Desktop {
         fn show(&mut self, title: &str, body: &str) -> Result<u32, String> {
+            // Nothing from before this question answers it.
+            while self.rx.try_recv().is_ok() {}
             // The model's words are text, never markup.
             let body = if self.markup {
                 body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -330,9 +345,13 @@ mod desktop {
             let mut out = Vec::new();
             loop {
                 match self.rx.try_recv() {
-                    Ok(p) => out.push(p),
+                    Ok(Some(p)) => out.push(p),
                     Err(TryRecvError::Empty) => return Ok(out),
-                    Err(TryRecvError::Disconnected) => return Err("the notification service went away".into()),
+                    // An answer it gave before that still counts.
+                    Ok(None) | Err(TryRecvError::Disconnected) if !out.is_empty() => return Ok(out),
+                    Ok(None) | Err(TryRecvError::Disconnected) => {
+                        return Err("the notification service went away".into());
+                    }
                 }
             }
         }
