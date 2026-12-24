@@ -274,6 +274,34 @@ def test_linux_32_bit_system_on_a_64_bit_kernel_is_refused(tmp_path, both_releas
     assert not (tmp_path / "bin").exists()
 
 
+def libc(tmp_path: Path, answer: str) -> str:
+    """A getconf on PATH that is 64-bit and answers `answer` about glibc."""
+    return fake_tool(tmp_path, "getconf", f'case "$1" in LONG_BIT) echo 64 ;; GNU_LIBC_VERSION) {answer} ;; esac')
+
+
+@pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("version", ["2.38", "2.36", "2.4", "2.38.9000", "1.99", "2.0"])
+def test_linux_an_older_glibc_is_refused_before_the_download(tmp_path, both_release, arch, version):
+    path = libc(tmp_path, f"echo 'glibc {version}'")
+    r = run(tmp_path, both_release, tmp_path / "bin", FREEFALL_OS="Linux", FREEFALL_ARCH=arch, PATH=path)
+    assert r.returncode != 0
+    assert "glibc 2.39 or newer" in r.stderr and version in r.stderr
+    assert "Checksum" not in r.stdout and not (tmp_path / "bin").exists()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["echo 'glibc 2.39'", "echo 'glibc 2.41'", "echo 'glibc 2.100'", "echo 'glibc 3.0'", "echo 'glibc 2.39.9000'"]
+    # Nothing to go by: another C library, or an answer that is no version.
+    + ["exit 1", "echo undefined", "echo", "echo 'glibc 2'", "echo 'glibc x.y'"],
+)
+def test_linux_a_new_enough_or_unknown_glibc_installs(tmp_path, both_release, answer):
+    path = libc(tmp_path, answer)
+    r = run(tmp_path, both_release, tmp_path / "bin", FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64", PATH=path)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "bin" / "freefall").exists()
+
+
 def test_linux_without_getconf_still_installs(tmp_path, both_release):
     path = fake_tool(tmp_path, "getconf", "exit 127")
     r = run(tmp_path, both_release, tmp_path / "bin", FREEFALL_OS="Linux", FREEFALL_ARCH="aarch64", PATH=path)
@@ -551,6 +579,21 @@ def test_an_unwritable_applications_folder_does_not_fail_the_install(tmp_path, b
     r = run(tmp_path, both_release, tmp_path / "bin", FREEFALL_OS="Linux", FREEFALL_ARCH="aarch64")
     assert r.returncode == 0 and "could not write" in r.stderr
     assert (tmp_path / "bin" / "freefall").exists()
+
+
+@pytest.mark.parametrize("home", [None, ""])
+def test_without_a_home_folder_it_installs_and_writes_no_entry(tmp_path, both_release, home):
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "FREEFALL_RELEASE_URL": both_release.as_uri(),
+        "FREEFALL_INSTALL_DIR": str(tmp_path / "bin"),
+        "FREEFALL_OS": "Linux",
+        "FREEFALL_ARCH": "aarch64",
+        **({} if home is None else {"HOME": home}),
+    }
+    r = subprocess.run(["sh", str(SCRIPT)], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "bin" / "freefall").exists() and "ai.freefall.app.desktop" not in r.stdout
 
 
 def test_a_failed_install_writes_no_entry(tmp_path, both_release):

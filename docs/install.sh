@@ -196,7 +196,8 @@ our_entry() {
 # installed by now, so a problem here is said and does not fail the install.
 desktop_entry() {
   data=${XDG_DATA_HOME:-}
-  case "$data" in /*) ;; *) data="$HOME/.local/share" ;; esac # a relative path is invalid (XDG)
+  case "$data" in /*) ;; *) data="${HOME:-}/.local/share" ;; esac # a relative path is invalid (XDG)
+  [ "$data" != /.local/share ] || return 0 # no home folder: a service, not a desktop
   entry="$data/applications/$APP_ID.desktop"
 
   if { [ -e "$entry" ] || [ -L "$entry" ]; } && ! our_entry "$entry"; then
@@ -237,6 +238,23 @@ EOF
   fi
 }
 
+# The client is built on Ubuntu 24.04 and does not start with an older glibc
+# (the loader stops it), nor on a system with another C library. When getconf
+# says nothing about it, the install goes on.
+check_glibc() {
+  libc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || return 0
+  version=${libc#glibc }
+  case "$version" in *.*) ;; *) return 0 ;; esac
+  major=${version%%.*}
+  minor=${version#*.}
+  minor=${minor%%[!0-9]*}
+  case "$major$minor" in '' | *[!0-9]*) return 0 ;; esac
+  if [ -z "$major" ] || [ -z "$minor" ]; then return 0; fi
+  if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 39 ]; }; then
+    fail "the Linux builds need glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40); this system has $version"
+  fi
+}
+
 install_linux() {
   arch=${FREEFALL_ARCH:-$(uname -m)}
   case "$arch" in
@@ -248,6 +266,7 @@ install_linux() {
   if [ "$(getconf LONG_BIT 2>/dev/null || true)" = 32 ]; then
     fail "the Linux builds need a 64-bit system; this one is 32-bit on a 64-bit kernel ($arch)"
   fi
+  check_glibc
   DEST=${FREEFALL_INSTALL_DIR:-"$HOME/.local/bin"}
   case "$DEST" in /*) ;; *) DEST="$PWD/$DEST" ;; esac
   [ ! -d "$DEST/freefall" ] || fail "$DEST/freefall is a folder; nothing was installed"
