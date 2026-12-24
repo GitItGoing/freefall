@@ -212,6 +212,9 @@ impl Portal {
             o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
             add_restore(&mut o, remote, restore::Step::SelectDevices, restore_token);
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
+            if restore_token.is_none() {
+                println!("Your desktop asks now what to share: {}.", portal::ALLOW_INPUT);
+            }
         }
         let sources = |token: &str, cursor: bool| {
             let mut o = Options::new();

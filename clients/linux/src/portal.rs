@@ -53,17 +53,19 @@ pub fn response(code: u32) -> Result<(), String> {
 /// Drive mode needs both devices, and the dialog lets the user switch each
 /// off. `granted`: `devices` in the answer to Start.
 pub fn validate_devices(granted: Option<u32>) -> Result<(), String> {
-    match granted.unwrap_or(0) & (DEVICE_KEYBOARD | DEVICE_POINTER) {
-        0 => Err("drive mode needs the keyboard and the mouse, and the desktop's dialog allowed neither".into()),
-        DEVICE_KEYBOARD => {
-            Err("drive mode needs the mouse too, and the desktop's dialog allowed only the keyboard".into())
-        }
-        DEVICE_POINTER => {
-            Err("drive mode needs the keyboard too, and the desktop's dialog allowed only the mouse".into())
-        }
-        _ => Ok(()),
-    }
+    let allowed = match granted.unwrap_or(0) & (DEVICE_KEYBOARD | DEVICE_POINTER) {
+        0 => "allowed neither",
+        DEVICE_KEYBOARD => "allowed only the keyboard",
+        DEVICE_POINTER => "allowed only the mouse",
+        _ => return Ok(()),
+    };
+    Err(format!(
+        "drive mode needs the keyboard and the mouse, and the desktop's dialog {allowed}. Run it again and {ALLOW_INPUT}"
+    ))
 }
+
+/// GNOME's dialog has this off, and without it only the screen is shared.
+pub const ALLOW_INPUT: &str = "turn on \"Allow Remote Interaction\" (or what your desktop calls it) before you share";
 
 /// Private mode requires a confirmed window stream. Never accept a monitor
 /// source or an unidentified source.

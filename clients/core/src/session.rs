@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends, Confirmer};
+use crate::backend::{AxAction, Backends, Confirmer, Focus};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -232,6 +232,7 @@ pub struct Client<T: Transport> {
     last_cmd: Option<String>,
     reported: Option<Instant>,
     report_every: Duration,
+    focus_unknown: Option<String>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -280,6 +281,7 @@ impl<T: Transport> Client<T> {
             last_cmd: None,
             reported: None,
             report_every: FOCUS_REPORT_EVERY,
+            focus_unknown: None,
             clicked: None,
             secure_focus: false,
             log: Vec::new(),
@@ -913,7 +915,15 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         let start = Instant::now();
-        let focus = self.b.ax.focus().unwrap_or_default();
+        let focus = self.b.ax.focus().unwrap_or_else(|why| {
+            // Said once, not every time it is read.
+            if self.focus_unknown.as_ref() != Some(&why) {
+                self.log
+                    .push(format!("the focused field is unknown, so typing asks first: {why}"));
+                self.focus_unknown = Some(why);
+            }
+            Focus::default()
+        });
         // Reading a big page must not take the session's time.
         self.report_every = FOCUS_REPORT_EVERY.max(start.elapsed() * 10);
         self.reported = Some(start);

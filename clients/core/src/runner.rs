@@ -362,7 +362,7 @@ pub fn run_with_output(
     if a.voice {
         let mic = hooks.voice.as_mut().ok_or("this client has no microphone")?;
         if !record(&mut c, mic.as_mut(), &mut output)? {
-            output("stopped: Esc pressed twice".into());
+            output("stopped: you stopped it (Esc twice, or the stop command)".into());
             return Ok(());
         }
     }
@@ -398,7 +398,7 @@ pub fn run_with_output(
         output(format!("say: {s}"));
     }
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        output("stopped: you stopped it (Esc twice, or the stop command)".into());
     } else if c.taken_over() {
         output("stopped: you used the mouse or keyboard, so Freefall let go".into());
     }

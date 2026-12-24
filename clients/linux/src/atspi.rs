@@ -43,6 +43,49 @@ pub fn role(name: &str) -> (&'static str, bool) {
     }
 }
 
+/// The name [`role`] knows for an element: its own, else the one its AtspiRole
+/// number stands for. GTK 4 has names of its own ("text box", "checkbox") and
+/// translates them; the numbers are the same everywhere.
+fn known_name(number: u32, name: &str) -> &str {
+    if role(name).0 != "group" {
+        return name;
+    }
+    match number {
+        7 => "check box",
+        8 => "check menu item",
+        11 => "combo box",
+        16 => "dialog",
+        23 => "frame",
+        26 => "icon",
+        27 => "image",
+        29 => "label",
+        32 => "list item",
+        35 => "menu item",
+        37 => "page tab",
+        ROLE_PASSWORD_TEXT => "password text",
+        43 | 129 => "push button",
+        44 => "radio button",
+        45 => "radio menu item",
+        51 => "slider",
+        52 => "spin button",
+        56 => "table cell",
+        60 => "terminal",
+        61 => "text",
+        62 => "toggle button",
+        69 => "window",
+        73 => "paragraph",
+        77 => "editbar",
+        79 => "entry",
+        81 => "caption",
+        83 => "heading",
+        88 => "link",
+        90 => "table row",
+        91 => "tree item",
+        116 => "static",
+        _ => name,
+    }
+}
+
 /// ATSPI_ROLE_PASSWORD_TEXT in AtspiRole (the numeric role, checked as well
 /// as the name so a translated role name can not hide a password field).
 pub const ROLE_PASSWORD_TEXT: u32 = 40;
@@ -67,6 +110,7 @@ fn is_dialog_name(role_name: &str) -> bool {
 /// AtspiStateType bits used here.
 pub mod state {
     pub const ACTIVE: u32 = 1;
+    pub const EDITABLE: u32 = 7;
     pub const ENABLED: u32 = 8;
     pub const FOCUSED: u32 = 12;
     pub const SENSITIVE: u32 = 24;
@@ -356,10 +400,12 @@ pub fn focus(src: &mut dyn Source, front: Option<u32>) -> Result<Focus, String> 
 /// The role and name of a focused text field; None when it is something else.
 fn field_name(src: &mut dyn Source, seen: &[(ObjRef, Option<usize>)], at: usize) -> Option<(String, String)> {
     let info = src.info(&seen[at].0).ok()?;
-    let (role, _) = role(&info.role_name);
-    if !matches!(role, "field" | "combobox" | "document" | "terminal") {
-        return None;
-    }
+    let role = match role(known_name(info.role, &info.role_name)).0 {
+        role @ ("field" | "combobox" | "terminal") => role,
+        // A page of a word processor, a text area a web page made itself.
+        _ if has_state(&info.states, state::EDITABLE) => "field",
+        _ => return None,
+    };
     let named = |i: &NodeInfo| some(&i.name).or_else(|| some(&i.description));
     let mut name = named(&info);
     let mut around = seen[at].1;
@@ -418,7 +464,7 @@ impl Walk<'_> {
         let role_name = if secure {
             "password text".to_string()
         } else {
-            info.role_name.clone()
+            known_name(info.role, &info.role_name).to_string()
         };
         let (norm, _) = role(&role_name);
         // Password text: no Text call, no children, never listed.
@@ -599,6 +645,16 @@ pub mod tests {
         );
         assert_eq!(role("spin button"), ("slider", false));
         assert_eq!(role("unknown thing"), ("group", false));
+        // GTK 4's own names, also translated: the number says what it is.
+        let by = |n: u32, name: &str| role(known_name(n, name));
+        assert_eq!(by(61, "text box"), ("field", false));
+        assert_eq!(by(61, "Textfeld"), ("field", false));
+        assert_eq!(by(7, "checkbox"), ("checkbox", false));
+        assert_eq!(by(ROLE_PASSWORD_TEXT, "Passworttext"), ("field", true));
+        assert_eq!(by(39, "panel"), ("group", false));
+        assert_eq!(by(9999, ""), ("group", false));
+        // A name it knows wins: never less protected than the name says.
+        assert_eq!(by(61, "password text"), ("field", true));
     }
 
     #[test]
@@ -1082,6 +1138,11 @@ pub mod tests {
             b.text_reads.is_empty() && b.info_reads.is_empty(),
             "nothing of a password field"
         );
+        // A page of a word processor: not a "text" by role, but editable.
+        let mut b = FakeBus::fixture();
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
+        set(&mut b, ":1.5", "/go", &[state::FOCUSED, state::EDITABLE]);
+        assert!(matches!(focus(&mut b, Some(10)), Ok(Focus { field: Some((r, _)), .. }) if r == "field"));
         // A button: Space would press it, and its name alone is not enough.
         let mut b = FakeBus::fixture();
         set(&mut b, ":1.5", "/w", &[state::ACTIVE, state::FOCUSED]);
