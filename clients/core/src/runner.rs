@@ -311,7 +311,9 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    // A brain that just started may be loading a speech model from a slow
+    // disk, and answers nobody meanwhile. No brain at all still fails at once.
+    let t = WsTransport::connect(&a.brain, Duration::from_secs(60))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     if let Some(confirmer) = hooks.confirmer {
