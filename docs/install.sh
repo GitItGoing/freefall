@@ -7,7 +7,11 @@
 # https://github.com/walidboulanouar/freefall, checks it against SHA256SUMS from the same release, copies
 # Freefall.app to /Applications (or ~/Applications when /Applications is not
 # writable), clears the download quarantine flag on that app only, and opens it.
-# Linux: puts the AppImage in ~/.local/bin/freefall after the same check.
+# Linux (x86_64 and aarch64): puts the AppImage for this machine in
+# ~/.local/bin/freefall after the same check, and a hidden desktop entry,
+# ai.freefall.app.desktop, in ~/.local/share/applications: GNOME binds the stop
+# shortcut only for an app that has one. A file of that name that this script
+# did not write is left alone.
 # Windows: prints the MSI link.
 #
 # A checksum that is missing or does not match stops the script before
@@ -16,19 +20,28 @@
 # Optional settings (environment):
 #   FREEFALL_INSTALL_DIR   where Freefall.app (macOS) or freefall (Linux) goes
 #   FREEFALL_NO_OPEN=1     do not open the app when done
+#   FREEFALL_REPO=owner/name   use the latest release of this GitHub repo (a fork)
+#   FREEFALL_NO_DESKTOP_ENTRY=1   Linux: no desktop entry; removes the one an
+#                          earlier run wrote
 #   FREEFALL_RELEASE_URL   fetch release files from here instead (mirrors, tests)
 #   FREEFALL_OS, FREEFALL_ARCH   override uname (tests)
 set -eu
 
 REPO='walidboulanouar/freefall'
 DMG_NAME=Freefall-macOS.dmg
-APPIMAGE_NAME=Freefall-linux-x86_64.AppImage
+APPIMAGE_X86_64=Freefall-linux-x86_64.AppImage
+APPIMAGE_AARCH64=Freefall-linux-aarch64.AppImage
 MSI_NAME=Freefall-windows-x64.msi
 SUMS_NAME=SHA256SUMS
+# The app id the Linux client gives the desktop portal (clients/linux/src/monitor.rs).
+APP_ID=ai.freefall.app
+# The line that marks a desktop entry as this script's own.
+ENTRY_MARK='X-Freefall-Installed-By=install.sh'
 
 TMP=""
 MNT=""
 STAGE=""
+ENTRY_STAGE=""
 
 say() { printf '%s\n' "$*"; }
 fail() {
@@ -41,10 +54,27 @@ cleanup() {
     hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || hdiutil detach -force -quiet "$MNT" >/dev/null 2>&1 || true
   fi
   if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+  if [ -n "$ENTRY_STAGE" ]; then rm -f "$ENTRY_STAGE"; fi
   if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
 }
 
+# valid_repo <text>: exactly owner/name, in the characters GitHub allows.
+valid_repo() (
+  LC_ALL=C
+  export LC_ALL
+  owner=${1%%/*}
+  name=${1#*/}
+  case "$1" in */*) ;; *) exit 1 ;; esac
+  case "$owner" in '' | -* | *[!A-Za-z0-9_-]*) exit 1 ;; esac
+  case "$name" in '' | . | .. | *[!A-Za-z0-9._-]*) exit 1 ;; esac
+  [ "${#owner}" -le 39 ] && [ "${#name}" -le 100 ]
+)
+
 release_base() {
+  if [ -n "${FREEFALL_REPO:-}" ]; then
+    valid_repo "$FREEFALL_REPO" || fail "FREEFALL_REPO must be a GitHub repo as owner/name; nothing was installed"
+    REPO=$FREEFALL_REPO
+  fi
   if [ -n "${FREEFALL_RELEASE_URL:-}" ]; then
     BASE=${FREEFALL_RELEASE_URL%/}
     return
@@ -53,6 +83,7 @@ release_base() {
     *'{{'*) fail "this is the unrendered template of the installer; use the one-liner from the README" ;;
   esac
   BASE="https://github.com/$REPO/releases/latest/download"
+  if [ -n "${FREEFALL_REPO:-}" ]; then say "Using the releases of $REPO (FREEFALL_REPO)"; fi
 }
 
 # fetch <url> <file>: HTTPS only (file:// for a local mirror), redirects HTTPS only.
@@ -71,9 +102,14 @@ sha256_of() {
   fi
 }
 
+# listed_sum <name>: its SHA-256 in SHA256SUMS, or nothing.
+listed_sum() {
+  awk -v n="$1" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$TMP/$SUMS_NAME"
+}
+
 # verify <file> <name>: the file's SHA-256 must equal the line for <name> in SHA256SUMS.
 verify() {
-  expected=$(awk -v n="$2" '{ f = $2; sub(/^\*/, "", f); if (f == n) { print tolower($1); exit } }' "$TMP/$SUMS_NAME")
+  expected=$(listed_sum "$2")
   [ -n "$expected" ] || fail "$2 is not listed in $SUMS_NAME; nothing was installed"
   case "$expected" in
     *[!0-9a-f]*) fail "$SUMS_NAME has a malformed line for $2; nothing was installed" ;;
@@ -89,6 +125,8 @@ download_checked() {
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/freefall-install.XXXXXX")
   say "Downloading $1"
   fetch "$BASE/$SUMS_NAME" "$TMP/$SUMS_NAME"
+  [ -n "$(listed_sum "$1")" ] \
+    || fail "this release has no $1 (it is not listed in $SUMS_NAME); nothing was installed"
   fetch "$BASE/$1" "$TMP/$1"
   verify "$TMP/$1" "$1"
 }
@@ -141,20 +179,93 @@ install_macos() {
   fi
 }
 
+# desktop_exec <absolute path>: the path as the program in a desktop entry's
+# Exec line. In double quotes, with \ " $ ` escaped, then every backslash
+# doubled, which is how a desktop file writes one.
+desktop_exec() {
+  printf '"%s"' "$(printf '%s' "$1" | sed -e 's/[\\"$`]/\\&/g' -e 's/\\/\\\\/g')"
+}
+
+# our_entry <file>: a desktop entry this script wrote (never a link).
+our_entry() {
+  [ -f "$1" ] && [ ! -L "$1" ] && grep -qxF "$ENTRY_MARK" "$1" 2>/dev/null
+}
+
+# desktop_entry <absolute path of freefall>: write, or with
+# FREEFALL_NO_DESKTOP_ENTRY=1 remove, the entry GNOME needs. Freefall itself is
+# installed by now, so a problem here is said and does not fail the install.
+desktop_entry() {
+  data=${XDG_DATA_HOME:-}
+  case "$data" in /*) ;; *) data="$HOME/.local/share" ;; esac # a relative path is invalid (XDG)
+  entry="$data/applications/$APP_ID.desktop"
+
+  if { [ -e "$entry" ] || [ -L "$entry" ]; } && ! our_entry "$entry"; then
+    say "Left $entry as it is: this installer did not write it."
+    return 0
+  fi
+  if [ "${FREEFALL_NO_DESKTOP_ENTRY:-0}" = 1 ]; then
+    [ -e "$entry" ] || return 0
+    if rm -f "$entry"; then say "Removed $entry"; else say "warning: could not remove $entry" >&2; fi
+    return 0
+  fi
+  case "$1" in
+    *[[:cntrl:]]* | *=* | *%*)
+      say "warning: no desktop entry: its Exec line cannot hold the path $1. GNOME will not bind the stop shortcut." >&2
+      return 0
+      ;;
+  esac
+
+  ENTRY_STAGE=""
+  if mkdir -p "$data/applications" \
+    && ENTRY_STAGE=$(mktemp "$data/applications/.$APP_ID.XXXXXX") \
+    && cat >"$ENTRY_STAGE" <<EOF && chmod 644 "$ENTRY_STAGE" && mv -f "$ENTRY_STAGE" "$entry"; then
+# Written by Freefall's install.sh, which replaces it on the next install.
+# To keep your own changes, delete the $ENTRY_MARK line.
+[Desktop Entry]
+Type=Application
+Name=Freefall
+Comment=Open-source voice and screen agent
+Exec=$(desktop_exec "$1")
+Terminal=true
+NoDisplay=true
+$ENTRY_MARK
+EOF
+    ENTRY_STAGE=""
+    say "Installed $entry (GNOME needs it for the stop shortcut)"
+  else
+    say "warning: could not write $entry. GNOME will not bind the stop shortcut." >&2
+  fi
+}
+
 install_linux() {
   arch=${FREEFALL_ARCH:-$(uname -m)}
   case "$arch" in
-    x86_64 | amd64) ;;
-    *) fail "the Linux build is for x86_64; this machine is $arch" ;;
+    x86_64 | amd64) appimage=$APPIMAGE_X86_64 ;;
+    aarch64 | arm64) appimage=$APPIMAGE_AARCH64 ;;
+    *) fail "the Linux builds are for x86_64 and aarch64 (ARM64); this machine is $arch" ;;
   esac
+  # uname names the kernel: a 32-bit system on a 64-bit one cannot run either build.
+  if [ "$(getconf LONG_BIT 2>/dev/null || true)" = 32 ]; then
+    fail "the Linux builds need a 64-bit system; this one is 32-bit on a 64-bit kernel ($arch)"
+  fi
   DEST=${FREEFALL_INSTALL_DIR:-"$HOME/.local/bin"}
+  case "$DEST" in /*) ;; *) DEST="$PWD/$DEST" ;; esac
+  [ ! -d "$DEST/freefall" ] || fail "$DEST/freefall is a folder; nothing was installed"
 
-  download_checked "$APPIMAGE_NAME"
+  download_checked "$appimage"
 
   mkdir -p "$DEST" || fail "cannot create $DEST"
-  chmod 755 "$TMP/$APPIMAGE_NAME"
-  mv "$TMP/$APPIMAGE_NAME" "$DEST/freefall" || fail "could not write $DEST/freefall"
+  # Copied next to its final name first, then renamed: the old freefall stays
+  # whole until the new one replaces it, also when this is cut short. A copy a
+  # power cut left behind goes after a day.
+  find "$DEST" -maxdepth 1 -type f -name '.freefall.installing.*' -mtime +0 -exec rm -f {} + 2>/dev/null || true
+  STAGE=$(mktemp "$DEST/.freefall.installing.XXXXXX") || fail "cannot write to $DEST"
+  if ! { cp "$TMP/$appimage" "$STAGE" && chmod 755 "$STAGE" && mv -f "$STAGE" "$DEST/freefall"; }; then
+    fail "could not write $DEST/freefall"
+  fi
+  STAGE=""
   say "Installed $DEST/freefall"
+  desktop_entry "$DEST/freefall"
   case ":$PATH:" in
     *":$DEST:"*) say "Run: freefall" ;;
     *) say "Run: $DEST/freefall (or add $DEST to your PATH)" ;;

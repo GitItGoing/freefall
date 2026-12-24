@@ -97,7 +97,11 @@ make doctor                                                  # source checkout o
 
 The app writes `readiness.json` when it opens and on every request (permissions, whether the model key is saved, the talk shortcut; never a key or your text). In `make doctor`, the section **Freefall.app's own permissions** is the one that counts; the permissions at the top belong to the terminal and matter only for `freefall run` there. If a request does nothing, the answer card names the missing permission and where to turn it on.
 
-**Linux x86_64 preview.** The one-line installer puts the AppImage in `~/.local/bin/freefall`. Running it without arguments checks the connection and exits. For a downloaded AppImage, run `chmod +x Freefall-linux-x86_64.AppImage` and replace `freefall` below with `./Freefall-linux-x86_64.AppImage`.
+**Linux preview.** The one-line installer puts the AppImage for your machine in `~/.local/bin/freefall`: x86_64, or ARM64 (`aarch64`) from a release that has `Freefall-linux-aarch64.AppImage` (v0.3.1 does not). Running it without arguments checks the connection and exits. For a downloaded AppImage, run `chmod +x Freefall-linux-x86_64.AppImage` and replace `freefall` below with `./Freefall-linux-x86_64.AppImage` (the same with `aarch64` on ARM64).
+
+The installer also writes a hidden desktop entry, `~/.local/share/applications/ai.freefall.app.desktop`, because GNOME binds the stop shortcut only for an app that has one. It never touches a file of that name it did not write. `FREEFALL_NO_DESKTOP_ENTRY=1` skips the entry and removes one an earlier run wrote. To install the latest release of a fork, run its own copy of the installer from a checkout: `FREEFALL_REPO=owner/name sh docs/install.sh`. The files are then checked against that fork's own `SHA256SUMS`, so use only a fork you trust. To uninstall, delete the AppImage and the desktop entry.
+
+AppImages in releases after v0.3.1 also carry the on-device speech engine: `freefall speech-model install parakeet:v3` downloads a model, `freefall speech-model status` lists them and `freefall speech-model remove parakeet:v3` deletes one. The brain uses a model when you name it (`FREEFALL_STT=parakeet:v3`). The Linux client does not record speech yet, so for now you type your requests.
 
 To try the offline demo with a simulated screen, use two terminals. Start with no other Freefall brain running.
 
