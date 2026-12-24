@@ -89,6 +89,10 @@ and Sway have no RemoteDesktop portal, so drive needs an X11 session there.
 - A drive run ends after 10 minutes unless `--seconds` says otherwise; the
   time a question is open does not count.
 
+If the Wayland stop shortcut is removed or loses its keys, its session
+closes, or the portal ends or restarts, the client prints why and stops the
+run. Changing the shortcut to other keys keeps it working.
+
 Every run prints at its start which stops are active, for example
 `stop: press the stop shortcut (Super+Escape); or run freefall-linux stop ...;
 or run kill -USR1 4242`, and, on its own line, why one that usually works is
