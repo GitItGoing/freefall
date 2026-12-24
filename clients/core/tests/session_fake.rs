@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{AxAction, Input};
-use freefall_client_core::fakes::{self, FakeHandles};
+use freefall_client_core::fakes::{self, FakeConfirmer, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding};
@@ -1353,4 +1353,241 @@ fn dry_run_types_nothing_so_it_is_never_refused() {
     );
     assert_eq!(r[0]["observed"]["via"], json!("dry-run"));
     assert!(h.posted.borrow().is_empty());
+}
+
+// ------------------------------------------------------- questions to the user
+
+fn asking_session() -> (Client<MemTransport>, Brain, FakeHandles, FakeConfirmer) {
+    let (mut c, brain, h) = drive_session();
+    let user = FakeConfirmer::default();
+    c.set_confirmer(Box::new(user.clone()));
+    (c, brain, h, user)
+}
+
+fn question(brain: &mut Brain, c: &mut Client<MemTransport>, n: u32, countdown_s: Value) {
+    brain.say("computer.label.updated", json!({"label": "Waiting for you"}));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": format!("k{n}"), "cmd_id": format!("c{n}"), "summary": "press return", "countdown_s": countdown_s}),
+    );
+    c.pump(T).unwrap();
+    c.pump(T).unwrap();
+}
+
+/// `cmd` with the yes on it.
+fn confirmed(id: &str, line: &str) -> Value {
+    let mut v = cmd(id, line);
+    v["confirmed"] = json!(true);
+    v
+}
+
+#[test]
+fn the_users_answer_goes_back_and_a_yes_runs_that_one_command() {
+    let (mut c, mut brain, h, user) = asking_session();
+    question(&mut brain, &mut c, 1, json!(60.0));
+    assert_eq!(user.asked.borrow()[0].summary, "press return");
+    assert!(c.asking());
+    assert!(brain.idle(), "no answer before the user gives one");
+    // Nothing is posted while the user reads; letting go is allowed.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c0", "click 5 5"), cmd("c0b", "release all")]),
+    );
+    assert_eq!(r[0]["error"], json!("bad_command: waiting for the user's answer"));
+    assert_eq!(r[1]["ok"], json!(true));
+    assert!(h.posted.borrow().is_empty());
+    *user.answer.borrow_mut() = Some(Ok(true));
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    assert!(!c.asking());
+    let r = command(&mut brain, &mut c, json!([confirmed("c1", "press return")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    // A no goes back as a no.
+    question(&mut brain, &mut c, 2, json!(60.0));
+    *user.answer.borrow_mut() = Some(Ok(false));
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(false));
+}
+
+#[test]
+fn a_yes_is_void_when_the_window_changed() {
+    let (mut c, mut brain, h, user) = asking_session();
+    question(&mut brain, &mut c, 1, json!(60.0));
+    *user.answer.borrow_mut() = Some(Ok(true));
+    c.pump(Duration::ZERO).unwrap();
+    brain.expect("confirm.reply");
+    *user.not_ready.borrow_mut() = Some("bad_command: another window".into());
+    let r = command(&mut brain, &mut c, json!([confirmed("c1", "press return")]));
+    assert_eq!(r[0]["error"], json!("bad_command: another window"));
+    assert!(h.posted.borrow().is_empty());
+    // Commands that needed no yes are not held up by it.
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "press tab")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+}
+
+#[test]
+fn no_way_to_ask_no_time_left_or_a_broken_service_is_a_no() {
+    let denied = |setup: &dyn Fn(&FakeConfirmer), countdown: Value| {
+        let (mut c, mut brain, _h, user) = asking_session();
+        setup(&user);
+        question(&mut brain, &mut c, 1, countdown);
+        if c.asking() {
+            c.pump(Duration::ZERO).unwrap();
+        }
+        assert_eq!(brain.expect("confirm.reply")["approved"], json!(false));
+        assert!(!c.asking());
+        *user.cancelled.borrow()
+    };
+    denied(&|u| *u.cannot_ask.borrow_mut() = Some("no service".into()), json!(60.0));
+    denied(
+        &|u| *u.answer.borrow_mut() = Some(Err("it went away".into())),
+        json!(60.0),
+    );
+    // At the deadline even a yes is late, and the question leaves the screen.
+    assert_eq!(denied(&|u| *u.answer.borrow_mut() = Some(Ok(true)), json!(0.0)), 1);
+}
+
+#[test]
+fn a_question_with_a_strange_countdown_stays_open_a_while() {
+    for countdown in [json!(-5.0), json!(1e300)] {
+        let (mut c, mut brain, _h, _user) = asking_session();
+        question(&mut brain, &mut c, 1, countdown);
+        c.pump(Duration::ZERO).unwrap();
+        assert!(c.asking(), "at most two minutes, never a crash");
+        assert!(brain.idle());
+    }
+}
+
+#[test]
+fn a_question_closes_when_the_brain_moves_on_or_the_user_stops() {
+    // The brain's own time ran out: its label says so.
+    let (mut c, mut brain, _h, user) = asking_session();
+    question(&mut brain, &mut c, 1, json!(60.0));
+    brain.say("computer.label.updated", json!({"label": "Working"}));
+    c.pump(T).unwrap();
+    assert_eq!((c.asking(), *user.cancelled.borrow()), (false, 1));
+    *user.answer.borrow_mut() = Some(Ok(true));
+    c.pump(Duration::ZERO).unwrap();
+    assert!(brain.idle(), "a late yes answers nothing");
+    // Esc twice while the question is open.
+    question(&mut brain, &mut c, 2, json!(60.0));
+    c.set_user_monitor(monitor(vec![vec![esc(1.0), esc(1.2)]]));
+    c.poll_user().unwrap();
+    assert!(c.stopped() && !c.asking());
+    assert_eq!(*user.cancelled.borrow(), 2);
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    // Stopped: no more questions.
+    question(&mut brain, &mut c, 3, json!(60.0));
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(false));
+    assert_eq!(user.asked.borrow().len(), 2);
+    // The program ends with a question open.
+    let (mut c, mut brain, _h, user) = asking_session();
+    question(&mut brain, &mut c, 1, json!(60.0));
+    drop(c);
+    assert_eq!(*user.cancelled.borrow(), 1);
+}
+
+#[test]
+fn a_second_question_never_replaces_the_one_being_read() {
+    let (mut c, mut brain, _h, user) = asking_session();
+    question(&mut brain, &mut c, 1, json!(60.0));
+    question(&mut brain, &mut c, 2, json!(60.0));
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+    assert_eq!(user.asked.borrow().len(), 1);
+    *user.answer.borrow_mut() = Some(Ok(true));
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["confirm_id"], json!("k1"));
+}
+
+// ------------------------------------------------------------- drive takeover
+
+const MOVE: UserEvent = UserEvent {
+    kind: UserEventKind::MouseMove,
+    ..CLICK
+};
+
+#[test]
+fn in_drive_a_click_between_two_commands_takes_over_but_an_answer_does_not() {
+    let (mut c, mut brain, _h, user) = asking_session();
+    c.send_text("do it").unwrap();
+    brain.expect("input.text.append");
+    // The hand may rest on the mouse while the model thinks.
+    c.set_user_monitor(monitor(vec![vec![MOVE; 5], vec![CLICK]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+    assert!(c.taken_over());
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "user-input", "cmd_ids": [], "released": []})
+    );
+    // Once, not on every later click: the task is over.
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+
+    // The click on Allow, and the hand moving away from it, are answers.
+    c.send_text("again").unwrap();
+    brain.expect("input.text.append");
+    assert!(!c.taken_over());
+    question(&mut brain, &mut c, 1, json!(60.0));
+    *user.answer.borrow_mut() = Some(Ok(true));
+    c.set_user_monitor(monitor(vec![vec![CLICK], vec![MOVE; 5]]));
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(true));
+    let r = command(&mut brain, &mut c, json!([confirmed("c1", "press return")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    // A click after it is a takeover again.
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+}
+
+#[test]
+fn drive_opens_apps_and_other_modes_do_not() {
+    let (mut c, mut brain, h) = drive_session();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "open \"Notes\""), cmd("c2", "open \"Nope\"")]),
+    );
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "launcher", "open": "app", "opened_app": "Notes"})
+    );
+    assert_eq!(r[1]["error"], json!("open_not_found"));
+    assert_eq!(*h.opened.borrow(), ["Notes"]);
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    let r = command(&mut brain, &mut c, json!([bg("c1", "open \"FixtureApp\"")]));
+    assert_eq!(r[0]["ok"], json!(false));
+    assert!(h.opened.borrow().is_empty());
+}
+
+/// Without a target app nothing says where keys land but the focus itself.
+#[test]
+fn full_screen_drive_types_freely_unless_the_focus_is_or_may_be_a_password_field() {
+    let (mut c, mut brain, h) = drive_session();
+    *h.focus_secure.borrow_mut() = Some(false);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "type \"hello\""), cmd("c2", "press return")]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    let typed = h.posted.borrow().len();
+    for (n, focus) in [Some(true), None].into_iter().enumerate() {
+        *h.focus_secure.borrow_mut() = focus;
+        let r = command(&mut brain, &mut c, json!([cmd(&format!("s{n}"), "type \"x\"")]));
+        assert_eq!(r[0]["error"], json!("secure_field"), "{focus:?}");
+    }
+    assert_eq!(h.posted.borrow().len(), typed);
+    assert!(h.ax_reads.borrow().is_empty(), "no app's tree is read");
+    let r = command(&mut brain, &mut c, json!([confirmed("y1", "type \"x\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }

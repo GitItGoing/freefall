@@ -3,7 +3,7 @@
 
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, ConfirmRequest, DisplayInfo, Mode};
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -56,6 +56,40 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Whether the keyboard focus is on a password field, in a full-screen
+    /// drive session (no bound target). Reads that one element's role and
+    /// state, never a name or text. An error, also when the desktop does not
+    /// say what has the focus, counts as a password field.
+    fn focus_is_secure(&mut self) -> Result<bool, String> {
+        Err("this client does not read what has the keyboard focus".into())
+    }
+}
+
+/// Asks the user the safety gate's questions (`confirm.request`). The session
+/// has at most one question open and closes it at its deadline. Without a
+/// confirmer the answer is always no.
+pub trait Confirmer {
+    /// Show the question. Never waits for the answer.
+    fn ask(&mut self, question: &ConfirmRequest) -> Result<(), String>;
+    /// The answer to the open question, once there is one.
+    fn answer(&mut self) -> Result<Option<bool>, String>;
+    /// Right before the approved command posts: is what the user said yes to
+    /// still what gets the input? An error refuses the command.
+    fn ready(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// The question is over (answered elsewhere, stopped, timed out): take it
+    /// off the screen; an answer after this counts for nothing.
+    fn cancel(&mut self);
+}
+
+/// What `Input::open` opened: `observed.open` and `observed.opened_app`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    /// app, folder, url or draft (docs/PROTOCOL.md).
+    pub kind: &'static str,
+    /// The name the user sees.
+    pub name: String,
 }
 
 pub trait Input {
@@ -69,6 +103,11 @@ pub trait Input {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String>;
+    /// Start an app or a web site by name, without keys or the pointer (drive
+    /// mode only). `open_not_found` when nothing has that name.
+    fn open(&mut self, _name: &str) -> Result<Opened, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.
@@ -97,4 +136,20 @@ pub struct Backends {
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+}
+
+/// What the microphone delivered since the last look.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heard {
+    /// PCM16 little endian, 24 kHz, mono; any number of bytes.
+    pub pcm: Vec<u8>,
+    /// The user is done speaking.
+    pub done: bool,
+}
+
+/// Records a spoken request. An error ends it, and nothing is transcribed.
+pub trait Voice {
+    fn start(&mut self) -> Result<(), String>;
+    /// Never waits.
+    fn poll(&mut self) -> Result<Heard, String>;
 }

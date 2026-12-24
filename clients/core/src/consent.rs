@@ -77,6 +77,38 @@ impl Gate {
         std::fs::write(path, text).map_err(|e| format!("cannot keep the consent in {}: {e}", path.display()))
     }
 
+    /// The microphone's own yes, before it is turned on: `whom` receives the
+    /// recording (None: it stays on this computer). A yes to the screen does
+    /// not cover it; it is kept like that one, per receiver.
+    pub fn check_microphone(&mut self, whom: Option<&str>, output: &mut dyn FnMut(String)) -> Result<(), String> {
+        let place = whom.unwrap_or("this computer");
+        let key = format!("microphone: {place}");
+        let mut accepted = self.accepted().unwrap_or_default();
+        if accepted.contains(&key) {
+            return Ok(());
+        }
+        if !self.yes {
+            let goes = match whom {
+                Some(name) => format!("sends the recording to {name} to turn it into text"),
+                None => "turns the recording into text on this computer".into(),
+            };
+            let question = format!(
+                "Freefall turns on your microphone until you press Enter, and {goes}. \
+                 Press Enter to accept, or type n and Enter to stop: "
+            );
+            let answer = (self.ask)(&question);
+            let yes = answer
+                .as_deref()
+                .is_some_and(|a| ["", "y", "yes"].contains(&a.trim().to_ascii_lowercase().as_str()));
+            if !yes {
+                return Err("microphone not turned on: you did not accept".into());
+            }
+        }
+        output(format!("consent: microphone accepted, for {place}"));
+        accepted.insert(key);
+        self.remember(accepted)
+    }
+
     /// Ok once the user accepted every name in `recipients` (now or on an
     /// earlier run); an error, and no frame, otherwise. `output` gets the
     /// line that says which way it went.
@@ -134,6 +166,43 @@ impl Gate {
         self.remember(accepted)?;
         output_sharing(&self.sharing, output);
         Ok(())
+    }
+}
+
+/// The consent of drive mode: asked on every run, answered by typing yes, and
+/// never kept or given by a flag. It covers the real mouse and keyboard, which
+/// a yes to sharing the screen does not.
+pub struct DriveGate {
+    question: String,
+    ask: Ask,
+}
+
+impl DriveGate {
+    /// `what`: what drive can touch in this run and what stops it.
+    pub fn new(what: &str, ask: Ask) -> Self {
+        DriveGate {
+            question: format!("{what} Type yes and Enter to allow this for this run only: "),
+            ask,
+        }
+    }
+
+    /// The question on stderr, the answer from a terminal's stdin.
+    pub fn terminal(what: &str) -> Self {
+        DriveGate::new(what, Box::new(ask_terminal))
+    }
+
+    /// Ok only for a typed yes. Enter alone is a no: it is what a user hits
+    /// without reading.
+    pub fn check(&mut self) -> Result<(), String> {
+        match (self.ask)(&self.question) {
+            None => Err(
+                "drive mode needs your typed yes, and no one could answer (no terminal). \
+                         Run it in a terminal; --yes does not cover drive"
+                    .into(),
+            ),
+            Some(a) if a.trim().eq_ignore_ascii_case("yes") => Ok(()),
+            Some(_) => Err("drive mode not allowed: you did not type yes".into()),
+        }
     }
 }
 
@@ -247,6 +316,30 @@ mod tests {
             let mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "~/.freefall stays private");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_microphone_needs_its_own_yes_per_receiver() {
+        let d = dir("mic");
+        let path = d.join(FILE);
+        let answers = [Some("\n"), Some("n\n"), Some("\n"), Some("y\n"), None];
+        let (mut g, asked) = gate(&path, false, &answers);
+        g.check(&names(&["OpenAI"]), &mut |_| {}).unwrap();
+        assert!(
+            g.check_microphone(Some("OpenAI"), &mut |_| {}).is_err(),
+            "the yes to the screen is not one to the microphone"
+        );
+        g.check_microphone(Some("OpenAI"), &mut |_| {}).unwrap();
+        g.check_microphone(Some("OpenAI"), &mut |_| {}).unwrap();
+        assert_eq!(asked.borrow().len(), 3, "kept");
+        assert!(asked.borrow()[2].contains("sends the recording to OpenAI"));
+        g.check_microphone(None, &mut |_| {}).unwrap();
+        assert!(asked.borrow()[3].contains("on this computer"));
+        assert!(g.check_microphone(Some("Groq"), &mut |_| {}).is_err(), "no terminal");
+        // The screen's yes is still there, and names no microphone.
+        g.check(&names(&["OpenAI"]), &mut |_| {}).unwrap();
+        assert_eq!(asked.borrow().len(), 5);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

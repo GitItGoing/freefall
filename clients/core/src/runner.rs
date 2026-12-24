@@ -12,11 +12,12 @@
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A client without a confirmer (`RunHooks::confirmer`) denies every
+//! confirmation.
 
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Backends, Confirmer, Voice};
 use crate::consent;
 use crate::disclosure;
 use crate::fakes;
@@ -40,18 +41,46 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Record the request instead of `--text` (a client with a microphone).
+    pub voice: bool,
 }
 
+impl Args {
+    /// Whether this run asks for something; without, it only checks the
+    /// connection.
+    pub fn has_request(&self) -> bool {
+        self.text.is_some() || self.voice
+    }
+}
+
+/// `--seconds` when not given; drive waits for a person's answers too.
+const SECONDS: u64 = 30;
+const DRIVE_SECONDS: u64 = 600;
+
+/// The arguments of a client without a drive consent step: drive is refused.
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse(args, false)
+}
+
+/// The arguments of a client that asks for drive consent (`RunHooks::drive`),
+/// whose input backend follows the drive rules, and that has a microphone
+/// (`RunHooks::voice`).
+pub fn parse_args_full(args: &[String]) -> Result<Args, String> {
+    parse(args, true)
+}
+
+fn parse(args: &[String], full: bool) -> Result<Args, String> {
+    let mut seconds = None;
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
         mode: Mode::DryRun,
         private: None,
         fake: false,
-        seconds: 30,
+        seconds: SECONDS,
         yes: false,
         show_password_managers: false,
+        voice: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -61,24 +90,29 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
-            "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--seconds" => seconds = Some(value()?.parse().map_err(|_| "seconds must be a number")?),
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--voice" if full => a.voice = true,
             "--show-password-managers" => a.show_password_managers = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
+    a.seconds = seconds.unwrap_or(if a.mode == Mode::Drive { DRIVE_SECONDS } else { SECONDS });
+    // TODO(drive): on Windows drive stays refused until (1) it has the consent
+    // step Linux has (`RunHooks::drive`) and (2) the drive fixes from the #55 review have run on a real Windows
     // desktop: held keys left out of the modifier guard and released on Esc
     // twice, takeover, a cut-short SendInput and exit (plan::Held,
     // Input::release_all, Client's Drop); takeover firing while a batch runs
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    if a.mode == Mode::Drive && !full {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    }
+    if a.mode == Mode::Drive && a.fake {
+        return Err("--fake never touches this computer, so it has no drive mode".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -87,6 +121,12 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
+    }
+    if a.voice && a.text.is_some() {
+        return Err("--voice and --text are two ways to say the request: use one".into());
+    }
+    if a.voice && a.fake {
+        return Err("--fake has no microphone: use --text".into());
     }
     Ok(a)
 }
@@ -103,11 +143,18 @@ const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// scripted demo model was asked to act outside dry-run, or the model spec
 /// can never work (a vendor with no model, public #2487).
 const REFUSED_REQUEST: [&str; 3] = ["missing_key", "dry_run_only", "bad_config"];
+/// Brain errors that end a spoken request before any task exists.
+const REFUSED_SPEECH: [&str; 3] = ["audio", "audio_empty", "audio_busy"];
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
 /// gave it, so it cannot prove what it is.
 pub const NOT_VERIFIED: &str = "brain not verified: this launch did not start the brain";
+
+/// A brain that another program started does not take drive consent from us.
+pub const DRIVE_NOT_OURS: &str = "this brain does not allow drive mode, because this launch did not start it. \
+     Close it and start both together (on Linux: `freefall --mode drive --text \"...\"`), or set drive_allowed in the \
+     brain's own config";
 
 /// The binaries' exit code for a run: 0 when the task finished (or there was
 /// no task, only a connection check), 3 when another Freefall's brain refused
@@ -177,6 +224,13 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// Asks the user the safety gate's questions. None: every answer is no.
+    pub confirmer: Option<Box<dyn Confirmer>>,
+    /// The drive consent step, before anything connects. Drive without it is
+    /// refused.
+    pub drive: Option<consent::DriveGate>,
+    /// Records the request of a `--voice` run.
+    pub voice: Option<Box<dyn Voice>>,
 }
 
 impl RunHooks {
@@ -188,6 +242,9 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            confirmer: None,
+            drive: None,
+            voice: None,
         }
     }
 }
@@ -216,10 +273,20 @@ pub fn run_with_output(
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
-    if a.text.is_some() && a.seconds == 0 {
+    if a.has_request() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
     let mut cfg = ClientConfig::new(client_name);
+    // First of all: the brain hears about drive only after a yes.
+    if a.mode == Mode::Drive && a.has_request() {
+        hooks
+            .drive
+            .as_mut()
+            .ok_or("drive mode needs a consent step, and this client has none")?
+            .check()?;
+        cfg.drive_consent = true;
+        output("drive consent: accepted for this run only".into());
+    }
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
@@ -247,7 +314,17 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
-    let created = c.start(Duration::from_secs(5))?;
+    if let Some(confirmer) = hooks.confirmer {
+        c.set_confirmer(confirmer);
+    }
+    let created = c.start(Duration::from_secs(5)).map_err(|e| {
+        // The brain refuses drive to a program that did not start it.
+        if c.log.iter().any(|l| l.contains("drive requires explicit app consent")) {
+            DRIVE_NOT_OURS.to_string()
+        } else {
+            e
+        }
+    })?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());
@@ -259,9 +336,15 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if !a.has_request() {
         output(NO_SCREEN_SENT.into());
         return Ok(());
+    }
+    // Before any question: speech the brain can not hear is not recorded.
+    let speech_to = if a.voice {
+        disclosure::speech_recipient(&created, &disclosure::env_base_url)?
+    } else {
+        None
     };
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
@@ -269,6 +352,19 @@ pub fn run_with_output(
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
+        if a.voice {
+            // On another machine the brain hears it first.
+            let whom = disclosure::brain_recipient(&a.brain).or(speech_to);
+            gate.check_microphone(whom.as_deref(), &mut output)?;
+        }
+    }
+    // Before the screen: a request that fails sends no frame.
+    if a.voice {
+        let mic = hooks.voice.as_mut().ok_or("this client has no microphone")?;
+        if !record(&mut c, mic.as_mut(), &mut output)? {
+            output("stopped: Esc pressed twice".into());
+            return Ok(());
+        }
     }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
@@ -279,7 +375,10 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
+    match &a.text {
+        Some(text) => c.send_text(text)?,
+        None => c.end_audio()?,
+    }
     let start = Instant::now();
     let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -298,6 +397,8 @@ pub fn run_with_output(
     }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
+    } else if c.taken_over() {
+        output("stopped: you used the mouse or keyboard, so Freefall let go".into());
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -312,6 +413,55 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// 40 ms of PCM16 at 24 kHz, and the most the brain takes (120 s) less a
+/// second to spare.
+const AUDIO_CHUNK: usize = 1920;
+const MAX_AUDIO: usize = 119 * 24_000 * 2;
+
+/// Record and send the spoken request. False: the user stopped with Esc
+/// twice. On a stop or an error the brain gets no `input.audio.end`, and it
+/// transcribes nothing.
+fn record<T: Transport>(
+    c: &mut Client<T>,
+    mic: &mut dyn Voice,
+    output: &mut dyn FnMut(String),
+) -> Result<bool, String> {
+    mic.start()?;
+    output("recording: say what you want, then press Enter".into());
+    let mut waiting: Vec<u8> = Vec::new();
+    let mut sent = 0;
+    loop {
+        let heard = mic.poll()?;
+        waiting.extend(heard.pcm);
+        let full = sent + waiting.len() >= MAX_AUDIO;
+        if full {
+            waiting.truncate(MAX_AUDIO - sent);
+        }
+        let done = heard.done || full;
+        while waiting.len() >= AUDIO_CHUNK || (done && waiting.len() >= 2) {
+            // Whole samples only: half of one at the very end is dropped.
+            let n = AUDIO_CHUNK.min(waiting.len() / 2 * 2);
+            c.send_audio(&waiting[..n])?;
+            waiting.drain(..n);
+            sent += n;
+        }
+        if done {
+            output(if full && !heard.done {
+                "recording: two minutes is the most Freefall takes, so it ended here".into()
+            } else {
+                format!("recording: {:.1} s sent", sent as f64 / 48_000.0)
+            });
+            return Ok(true);
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(false);
+        }
+        // The brain may close the session, and a stop must not wait.
+        c.pump(Duration::from_millis(20))?;
+    }
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -343,8 +493,17 @@ fn wait_for_task<T: Transport>(
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut any_task = false;
+    // Time a question was open is the user's, not the task's.
+    let mut asked = Duration::ZERO;
+    let mut before = Duration::ZERO;
     loop {
-        let remaining = budget.saturating_sub(elapsed());
+        let now = elapsed();
+        if c.asking() {
+            asked += now.saturating_sub(before);
+        }
+        before = now;
+        let remaining = budget.saturating_add(asked).saturating_sub(now);
         if remaining.is_zero() {
             break;
         }
@@ -357,11 +516,19 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
+            Some(BrainEvent::TaskUpdated(t)) => {
+                any_task = true;
+                match t.state.as_str() {
+                    "done" => return Ok(()),
+                    "stopped" => return Err("task stopped".into()),
+                    _ => {}
+                }
+            }
+            Some(BrainEvent::Error(e)) if c.spoke() && REFUSED_SPEECH.contains(&e.code.as_str()) => {
+                return Err(e.message);
+            }
+            // The user said "stop": the brain pauses, and there is no task.
+            Some(BrainEvent::Label(l)) if c.spoke() && !any_task && l.label == "Paused" => return Ok(()),
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
@@ -370,7 +537,7 @@ fn wait_for_task<T: Transport>(
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
-        if now >= budget {
+        if !c.asking() && now >= budget.saturating_add(asked) {
             break;
         }
         if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
@@ -523,6 +690,8 @@ mod tests {
     /// What a stub brain received: frames, and the kinds of text messages.
     struct Received {
         frames: usize,
+        /// The size of each piece of sound.
+        audio: Vec<usize>,
         kinds: Vec<String>,
     }
 
@@ -540,17 +709,21 @@ mod tests {
             let mut ws = tungstenite::accept(stream).unwrap();
             let mut got = Received {
                 frames: 0,
+                audio: Vec::new(),
                 kinds: Vec::new(),
             };
             while let Ok(msg) = ws.read() {
                 match msg {
-                    Message::Binary(_) => got.frames += 1,
+                    Message::Binary(b) => match crate::media::decode(&b).unwrap() {
+                        (crate::media::MediaKind::AudioIn, _, _, pcm) => got.audio.push(pcm.len()),
+                        _ => got.frames += 1,
+                    },
                     Message::Text(text) => {
                         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
                         let kind = v["type"].as_str().unwrap_or_default().to_string();
                         let reply = match kind.as_str() {
                             ev::SESSION_CREATE => Some(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)),
-                            ev::INPUT_TEXT_APPEND => {
+                            ev::INPUT_TEXT_APPEND | ev::INPUT_AUDIO_END => {
                                 let task = serde_json::json!({"task_id": 1, "state": "done", "title": "t"});
                                 Some(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task))
                             }
@@ -793,5 +966,221 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn only_a_client_with_a_consent_step_parses_drive() {
+        let drive = parse_args_full(&s(&["--mode", "drive", "--text", "hi"])).unwrap();
+        assert_eq!((drive.mode, drive.seconds), (Mode::Drive, DRIVE_SECONDS));
+        let args = s(&["--seconds", "7", "--mode", "drive", "--text", "hi"]);
+        assert_eq!(parse_args_full(&args).unwrap().seconds, 7, "in either order");
+        assert_eq!(parse_args_full(&s(&["--text", "hi"])).unwrap().seconds, SECONDS);
+        assert!(parse_args_full(&s(&["--mode", "drive", "--fake"])).is_err());
+    }
+
+    #[test]
+    fn drive_connects_only_after_a_typed_yes_on_every_run() {
+        let a = |url: &str| {
+            let mut a = parse_args_full(&s(&["--brain", url, "--text", "hi", "--mode", "drive", "--yes"])).unwrap();
+            a.seconds = 5;
+            a
+        };
+        let gate = |answer: Option<&'static str>| {
+            consent::DriveGate::new("Real mouse.", Box::new(move |_: &str| answer.map(String::from)))
+        };
+        // Nothing listens on this address: a run that got past the question
+        // would fail to connect instead.
+        for answer in [
+            None,
+            Some("\n"),
+            Some("y\n"),
+            Some("no\n"),
+            Some("yes please\n"),
+            Some(""),
+        ] {
+            let hooks = RunHooks {
+                drive: Some(gate(answer)),
+                ..RunHooks::fake()
+            };
+            let err = run_with("test", &a("ws://127.0.0.1:1/x"), fakes::backends(None).0, hooks).unwrap_err();
+            assert!(err.starts_with("drive mode n"), "{answer:?}: {err}");
+        }
+        let err = run_with(
+            "test",
+            &a("ws://127.0.0.1:1/x"),
+            fakes::backends(None).0,
+            RunHooks::fake(),
+        )
+        .unwrap_err();
+        assert!(err.contains("consent step"), "{err}");
+        let (url, brain) = stub_brain(anthropic_brain());
+        let hooks = RunHooks {
+            drive: Some(gate(Some(" YES \n"))),
+            ..RunHooks::fake()
+        };
+        let out = run_with("test", &a(&url), fakes::backends(None).0, hooks).unwrap();
+        assert!(out[0].contains("this run only"), "{out:?}");
+        assert!(brain.join().unwrap().frames >= 1);
+    }
+
+    #[test]
+    fn time_the_user_takes_to_answer_is_not_the_tasks() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        c.set_confirmer(Box::new(fakes::FakeConfirmer::default()));
+        let say = |brain: &mut crate::transport::MemTransport, id, kind, data| {
+            brain.send_text(encode(kind, Some("s_1"), 0.0, id, &data)).unwrap();
+        };
+        say(
+            &mut brain,
+            1,
+            ev::SESSION_CREATED,
+            json!({"session": "s_1", "brain": "t"}),
+        );
+        c.start(Duration::from_secs(1)).unwrap();
+        let q = json!({"confirm_id": "k", "summary": "x", "countdown_s": 60.0});
+        say(&mut brain, 2, ev::CONFIRM_REQUEST, q);
+        c.pump(Duration::from_secs(1)).unwrap();
+        assert!(c.asking());
+        // Ten seconds pass per look, with a budget of five.
+        let mut t = Duration::ZERO;
+        let mut looks = 0;
+        let outcome = wait_for_task(&mut c, Duration::from_secs(5), || {
+            t += Duration::from_secs(10);
+            looks += 1;
+            if looks == 6 {
+                say(&mut brain, 3, ev::LABEL_UPDATED, json!({"label": "Working"}));
+            }
+            t
+        });
+        assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+        assert!(looks > 6, "it waited while the question was open: {looks}");
+    }
+
+    fn heard(bytes: usize, done: bool) -> Result<crate::backend::Heard, String> {
+        Ok(crate::backend::Heard {
+            pcm: vec![1; bytes],
+            done,
+        })
+    }
+
+    /// A `--voice` run against a brain with this speech-to-text.
+    fn speak(
+        stt: serde_json::Value,
+        pieces: Vec<Result<crate::backend::Heard, String>>,
+        user: UserMonitor,
+    ) -> (Result<(), String>, Vec<String>, Received) {
+        let mut created = anthropic_brain();
+        created["stt"] = stt;
+        let (url, brain) = stub_brain(created);
+        let a = parse_args_full(&s(&["--brain", &url, "--voice", "--seconds", "5"])).unwrap();
+        let hooks = RunHooks {
+            voice: Some(Box::new(fakes::FakeVoice(pieces))),
+            user_events: user,
+            ..RunHooks::fake()
+        };
+        let mut out = Vec::new();
+        let result = run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l));
+        (result, out, brain.join().unwrap())
+    }
+
+    fn nobody() -> UserMonitor {
+        Box::new(Vec::new)
+    }
+
+    #[test]
+    fn a_spoken_request_goes_out_in_whole_samples_and_then_the_screen() {
+        // Odd pieces, as a pipe hands them over.
+        let pieces = vec![heard(3, false), heard(0, false), heard(4000, false), heard(8, true)];
+        let (result, out, got) = speak("openai:whisper".into(), pieces, nobody());
+        assert_eq!(result, Ok(()), "{out:?}");
+        assert_eq!(got.audio, [1920, 1920, 170], "half a sample at the end is dropped");
+        assert_eq!(got.kinds.last().unwrap(), crate::protocol::ev::INPUT_AUDIO_END);
+        assert!(!got.kinds.contains(&crate::protocol::ev::INPUT_TEXT_APPEND.to_string()));
+        assert!(got.frames >= 1);
+    }
+
+    #[test]
+    fn a_recording_ends_at_the_brains_limit() {
+        let (result, out, got) = speak("whisper".into(), vec![heard(MAX_AUDIO + 9000, false)], nobody());
+        assert_eq!(result, Ok(()));
+        assert_eq!(got.audio.iter().sum::<usize>(), MAX_AUDIO);
+        assert!(out.iter().any(|l| l.contains("two minutes")), "{out:?}");
+    }
+
+    #[test]
+    fn speech_that_fails_or_is_stopped_is_never_transcribed() {
+        let end = crate::protocol::ev::INPUT_AUDIO_END.to_string();
+        // The recorder dies in the middle.
+        let pieces = vec![heard(4000, false), Err("unplugged".into())];
+        let (result, _, got) = speak("whisper".into(), pieces, nobody());
+        assert_eq!(result, Err("unplugged".into()));
+        assert!(!got.kinds.contains(&end) && got.frames == 0, "no screen either");
+        // Esc twice in the middle.
+        let esc = |t| crate::safety::UserEvent {
+            kind: crate::safety::UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        let stop: UserMonitor = Box::new(move || vec![esc(1.0), esc(1.2)]);
+        let (result, out, got) = speak("whisper".into(), vec![heard(4000, false)], stop);
+        assert_eq!(result, Ok(()));
+        assert!(out.iter().any(|l| l.starts_with("stopped")), "{out:?}");
+        assert!(!got.kinds.contains(&end) && got.frames == 0);
+        // Speech-to-text is off: nothing is recorded (this voice would panic).
+        for off in ["off", "none", " "] {
+            let (result, _, got) = speak(off.into(), vec![], nobody());
+            assert_eq!(result, Err(disclosure::SPEECH_OFF.into()));
+            assert!(got.audio.is_empty());
+        }
+    }
+
+    #[test]
+    fn voice_needs_a_client_with_a_microphone_and_no_other_request() {
+        assert!(parse_args(&s(&["--voice"])).is_err());
+        let a = parse_args_full(&s(&["--voice"])).unwrap();
+        assert!(a.voice && a.has_request());
+        assert!(parse_args_full(&s(&["--voice", "--text", "hi"])).is_err());
+        assert!(parse_args_full(&s(&["--voice", "--fake"])).is_err());
+        assert!(!parse_args_full(&[]).unwrap().has_request());
+    }
+
+    #[test]
+    fn what_the_brain_says_about_speech_ends_the_wait() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let wait = |spoken: bool, kind: &str, data: serde_json::Value| {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            if spoken {
+                c.send_audio(&[0, 0]).unwrap();
+                c.end_audio().unwrap();
+            }
+            brain.send_text(encode(kind, Some("s_1"), 1.0, 2, &data)).unwrap();
+            let budget = Duration::from_secs(30);
+            let mut clock = [0; 6].into_iter().map(Duration::from_secs);
+            wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget))
+        };
+        let error = json!({"code": "audio", "message": "No speech heard"});
+        assert_eq!(wait(true, ev::ERROR, error.clone()), Err("No speech heard".into()));
+        assert_eq!(
+            wait(true, ev::LABEL_UPDATED, json!({"label": "Paused"})),
+            Ok(()),
+            "said stop"
+        );
+        let timed_out = Err(TASK_TIMEOUT.into());
+        assert_eq!(wait(false, ev::LABEL_UPDATED, json!({"label": "Paused"})), timed_out);
+        assert_eq!(wait(false, ev::ERROR, error), timed_out);
     }
 }

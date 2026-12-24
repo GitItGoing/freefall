@@ -6,10 +6,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Confirmer, Frame, Input, Opened};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::protocol::{AxElement, ConfirmRequest, DisplayInfo, Mode};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
@@ -103,9 +103,15 @@ pub struct FakeAccessibility {
     /// Every tree read fails with this error while it is set (a timeout, a
     /// dead AT-SPI bus).
     pub fail: Rc<RefCell<Option<String>>>,
+    /// Full screen: whether the focus is on a password field. None: the
+    /// desktop does not say.
+    pub focus_secure: Rc<RefCell<Option<bool>>>,
 }
 
 impl Accessibility for FakeAccessibility {
+    fn focus_is_secure(&mut self) -> Result<bool, String> {
+        self.focus_secure.borrow().ok_or("no focused element (fake)".into())
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         if let Some(e) = self.fail.borrow().clone() {
@@ -134,9 +140,21 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// Every `open` that worked: `Notes` is the only app there is.
+    pub opened: Rc<RefCell<Vec<String>>>,
 }
 
 impl Input for FakeInput {
+    fn open(&mut self, name: &str) -> Result<Opened, String> {
+        if name != "Notes" {
+            return Err("open_not_found".into());
+        }
+        self.opened.borrow_mut().push(name.into());
+        Ok(Opened {
+            kind: "app",
+            name: name.into(),
+        })
+    }
     fn name(&self) -> &'static str {
         "fake"
     }
@@ -200,6 +218,51 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
+/// Speech in the pieces the test gives, one per look; the last one ends it.
+pub struct FakeVoice(pub Vec<Result<crate::backend::Heard, String>>);
+
+impl crate::backend::Voice for FakeVoice {
+    fn start(&mut self) -> Result<(), String> {
+        self.0.reverse();
+        Ok(())
+    }
+    fn poll(&mut self) -> Result<crate::backend::Heard, String> {
+        self.0.pop().expect("polled after the end")
+    }
+}
+
+/// A user who answers when the test says so.
+#[derive(Default, Clone)]
+pub struct FakeConfirmer {
+    pub asked: Rc<RefCell<Vec<ConfirmRequest>>>,
+    /// The next answer; None: still reading.
+    pub answer: Rc<RefCell<Option<Result<bool, String>>>>,
+    /// Asking fails with this (no notification service).
+    pub cannot_ask: Rc<RefCell<Option<String>>>,
+    /// What `ready` says (the window changed).
+    pub not_ready: Rc<RefCell<Option<String>>>,
+    pub cancelled: Rc<RefCell<u32>>,
+}
+
+impl Confirmer for FakeConfirmer {
+    fn ask(&mut self, question: &ConfirmRequest) -> Result<(), String> {
+        if let Some(e) = self.cannot_ask.borrow().clone() {
+            return Err(e);
+        }
+        self.asked.borrow_mut().push(question.clone());
+        Ok(())
+    }
+    fn answer(&mut self) -> Result<Option<bool>, String> {
+        self.answer.borrow_mut().take().transpose()
+    }
+    fn ready(&mut self) -> Result<(), String> {
+        self.not_ready.borrow().clone().map_or(Ok(()), Err)
+    }
+    fn cancel(&mut self) {
+        *self.cancelled.borrow_mut() += 1;
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
@@ -207,6 +270,8 @@ pub struct FakeHandles {
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
+    pub focus_secure: Rc<RefCell<Option<bool>>>,
+    pub opened: Rc<RefCell<Vec<String>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -240,6 +305,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),
+        focus_secure: ax.focus_secure.clone(),
+        opened: input.opened.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),

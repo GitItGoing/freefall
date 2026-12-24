@@ -2,8 +2,8 @@
 //! brain's commands through the mode gate, answer confirmations and queries.
 //!
 //! Defaults are the safe ones: dry-run mode (plan, post nothing), full-screen
-//! capture unless the user picks Private mode, confirmations denied by a
-//! client without UI, Esc twice stops everything.
+//! capture unless the user picks Private mode, confirmations denied unless a
+//! `Confirmer` asks the user, Esc twice stops everything.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, Confirmer};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport};
 use crate::typed::without_typed_text;
 
@@ -133,6 +133,26 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
+/// How often the session looks for the answer to an open question.
+const ANSWER_POLL: Duration = Duration::from_millis(50);
+/// The longest a question stays open, whatever the brain asks for.
+const MAX_QUESTION: Duration = Duration::from_secs(120);
+/// After an answer the user's hand still moves away from the button: pointer
+/// moves (only those) are no takeover for this long.
+const ANSWER_GRACE: Duration = Duration::from_secs(1);
+/// How long an app gets to move the keyboard focus after the last input,
+/// before the session reads where it is.
+const FOCUS_SETTLE: Duration = Duration::from_millis(300);
+/// The label that says the brain waits for `confirm.reply`.
+const WAITING_LABEL: &str = "Waiting for you";
+
+/// The question on the user's screen.
+struct Asking {
+    confirm_id: String,
+    cmd_id: Option<String>,
+    until: Instant,
+}
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -175,6 +195,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -192,6 +213,17 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Asks the user (`set_confirmer`). None: `ConfirmPolicy` answers.
+    confirmer: Option<Box<dyn Confirmer>>,
+    asking: Option<Asking>,
+    /// The command the user said yes to and that has not come yet.
+    approved: Option<String>,
+    answered: Option<Instant>,
+    /// A request went out and its task has not ended.
+    task_active: bool,
+    taken_over: bool,
+    /// When input last went out, for reading the focus after it settled.
+    posted_at: Option<Instant>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -218,6 +250,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -229,6 +262,13 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirmer: None,
+            asking: None,
+            approved: None,
+            answered: None,
+            task_active: false,
+            taken_over: false,
+            posted_at: None,
             clicked: None,
             secure_focus: false,
             log: Vec::new(),
@@ -245,6 +285,22 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Whether a question waits for the user's answer.
+    pub fn asking(&self) -> bool {
+        self.asking.is_some()
+    }
+
+    /// Whether the request was spoken.
+    pub fn spoke(&self) -> bool {
+        self.audio_seq > 0
+    }
+
+    /// Whether the user took over with the mouse or keyboard, which ends the
+    /// task.
+    pub fn taken_over(&self) -> bool {
+        self.taken_over
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -342,7 +398,23 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.task_active = true;
+        self.taken_over = false;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Send recorded speech: PCM16 24 kHz mono, whole samples.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.audio_seq += 1;
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm))
+    }
+
+    /// The spoken request is complete: the brain transcribes and starts it.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.task_active = true;
+        self.taken_over = false;
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -454,8 +526,12 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.poll_answer()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
-        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let mut timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        if self.asking.is_some() {
+            timeout = timeout.min(ANSWER_POLL);
+        }
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
@@ -477,7 +553,14 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
                     self.wake = None;
+                    self.task_active = false;
+                    self.approved = None;
                     self.release_input();
+                }
+                if l.label != WAITING_LABEL {
+                    // The brain no longer waits (its own time ran out, or the
+                    // task was stopped): a yes now would answer nothing.
+                    self.close_question();
                 }
                 self.labels.push(l.label.clone());
             }
@@ -489,19 +572,7 @@ impl<T: Transport> Client<T> {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
-            BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                // The summary is the line asked about: a typed value prints as its length.
-                self.log
-                    .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
-            }
+            BrainEvent::ConfirmRequest(r) => self.confirm(r)?,
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
@@ -528,6 +599,83 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    /// Answer `confirm.request`: by the user when there is a confirmer, else
+    /// by the policy (no, outside tests). Not being able to ask is a no.
+    fn confirm(&mut self, r: &ConfirmRequest) -> Result<(), String> {
+        // One question at a time: a new one replaces nothing the user reads.
+        let asked = match self.confirmer.as_mut() {
+            Some(c) if !self.stopped && self.asking.is_none() => c.ask(r),
+            _ => {
+                let approved = self.confirmer.is_none() && self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                return self.reply(&r.confirm_id, approved, &r.summary);
+            }
+        };
+        if let Err(e) = asked {
+            self.log.push(format!("could not ask, so the answer is no: {e}"));
+            return self.reply(&r.confirm_id, false, &r.summary);
+        }
+        // A countdown that is negative, NaN or huge must not panic or stay.
+        let wait = Duration::try_from_secs_f64(r.countdown_s).unwrap_or(MAX_QUESTION);
+        self.asking = Some(Asking {
+            confirm_id: r.confirm_id.clone(),
+            cmd_id: r.cmd_id.clone(),
+            until: Instant::now() + wait.min(MAX_QUESTION),
+        });
+        self.log
+            .push(without_typed_text(&format!("asked the user: {}", r.summary)));
+        Ok(())
+    }
+
+    fn reply(&mut self, confirm_id: &str, approved: bool, summary: &str) -> Result<(), String> {
+        // The summary is the line asked about: a typed value prints as its length.
+        self.log
+            .push(without_typed_text(&format!("confirm {approved:?}: {summary}")));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
+    }
+
+    /// Send the user's answer to the open question, or no at its deadline.
+    fn poll_answer(&mut self) -> Result<(), String> {
+        let (Some(q), Some(c)) = (self.asking.as_ref(), self.confirmer.as_mut()) else {
+            return Ok(());
+        };
+        let late = Instant::now() >= q.until;
+        let (approved, why) = match c.answer() {
+            // A yes that came with the deadline is late: the brain gave up.
+            _ if late => (false, "no answer in time"),
+            Ok(None) => return Ok(()),
+            Ok(Some(yes)) => (yes, "the user answered"),
+            Err(e) => {
+                self.log.push(format!("the question failed, so the answer is no: {e}"));
+                (false, "the question failed")
+            }
+        };
+        if late {
+            c.cancel();
+        }
+        // The clicks and keys that answered are not a takeover; a stop is.
+        self.poll_user()?;
+        let Some(q) = self.asking.take() else {
+            return Ok(()); // stopped just now: the stop answered
+        };
+        self.answered = Some(Instant::now());
+        self.approved = q.cmd_id.filter(|_| approved);
+        self.reply(&q.confirm_id, approved, why)
+    }
+
+    fn close_question(&mut self) {
+        if self.asking.take().is_some()
+            && let Some(c) = self.confirmer.as_mut()
+        {
+            c.cancel();
+        }
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their
@@ -595,6 +743,18 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        // Letting go is always allowed; nothing else happens while the user
+        // reads a question about it.
+        if self.asking.is_some() && !matches!(line, Line::Release { .. }) {
+            return Err("bad_command: waiting for the user's answer".into());
+        }
+        // A yes is for one command, and for the window it was asked about.
+        if self.approved.as_deref() == Some(c.cmd_id.as_str()) {
+            self.approved = None;
+            if let Some(confirmer) = self.confirmer.as_mut() {
+                confirmer.ready()?;
+            }
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -650,7 +810,8 @@ impl<T: Transport> Client<T> {
         events: &[plan::PlannedEvent],
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
-        self.b.input.post(events, self.cfg.mode, target).inspect_err(|e| {
+        self.posted_at = Some(Instant::now());
+        let posted = self.b.input.post(events, self.cfg.mode, target).inspect_err(|e| {
             // Part of the events may have gone out: let go of anything
             // the agent still holds before reporting the failure.
             let released = self.release_input();
@@ -667,22 +828,25 @@ impl<T: Transport> Client<T> {
                     hint,
                 });
             }
-        })
+        });
+        self.posted_at = Some(Instant::now());
+        posted
     }
 
     /// Whether keys would land in a password field of the bound target: the
     /// last element line focused one, it has keyboard focus, or the last
     /// click landed in one. Reads roles, frames and focus only (no value).
     /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
-    /// to read it for counts as a password field. Without a target nothing
-    /// is read (no other app's tree): Background needs a target, and this
-    /// client refuses Drive, so it counts as one too.
+    /// to read it for counts as a password field. Without a target no app's
+    /// tree is read: Drive asks the desktop only whether the focused element
+    /// is a password field (its role and state), and any other mode counts as
+    /// one.
     fn types_into_secure(&mut self) -> bool {
         if self.secure_focus {
             return true;
         }
         let Some(target) = self.binding() else {
-            return true;
+            return self.cfg.mode != Mode::Drive || self.focus_is_secure();
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
@@ -699,6 +863,18 @@ impl<T: Transport> Client<T> {
                 true
             }
         }
+    }
+
+    fn focus_is_secure(&mut self) -> bool {
+        // A click or Tab just before may still be moving the focus.
+        if let Some(t) = self.posted_at {
+            std::thread::sleep(FOCUS_SETTLE.saturating_sub(t.elapsed()));
+        }
+        self.b.ax.focus_is_secure().unwrap_or_else(|e| {
+            self.log
+                .push(format!("focus read failed, counted as a password field: {e}"));
+            true
+        })
     }
 
     /// Let go of every key and button the agent holds (drive mode), as a stop
@@ -732,6 +908,11 @@ impl<T: Transport> Client<T> {
         self.monitor = Some(monitor);
     }
 
+    /// Who asks the user the safety gate's questions.
+    pub fn set_confirmer(&mut self, confirmer: Box<dyn Confirmer>) {
+        self.confirmer = Some(confirmer);
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -751,9 +932,9 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; only drive
+    /// opens it, through an input backend that can.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -763,7 +944,12 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        if self.cfg.mode != Mode::Drive {
+            return Err("bad_command: this client cannot open apps or folders yet".into());
+        }
+        let opened = self.b.input.open(name)?;
+        self.posted_at = Some(Instant::now());
+        Ok(json!({ "via": "launcher", "open": opened.kind, "opened_app": opened.name }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -867,20 +1053,36 @@ impl<T: Transport> Client<T> {
     ///
     /// Takeover follows the macOS client: it applies while commands are in
     /// flight or the agent holds a key or button, and not in background or
-    /// guide mode (the user keeps working elsewhere there). Esc twice applies
-    /// in every mode. Both let go of whatever the agent holds.
+    /// guide mode (the user keeps working elsewhere there). In drive a key, a
+    /// click or a scroll takes over for as long as the task runs: between two
+    /// commands the agent decides on a screen the user is changing. Answering
+    /// a question is no takeover. Esc twice applies in every mode. Both let go
+    /// of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide) && self.asking.is_none();
+        let moved = e.kind == UserEventKind::MouseMove;
+        let answered = moved && self.answered.is_some_and(|t| t.elapsed() < ANSWER_GRACE);
+        let busy = interrupts
+            && !answered
+            && (!self.queue.is_empty()
+                || !self.b.input.held().is_empty()
+                || (self.cfg.mode == Mode::Drive && self.task_active && !moved));
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
+            Decision::Interrupt => {
+                self.taken_over = true;
+                NackScope::UserInput
+            }
             Decision::KillAll => {
                 self.stopped = true;
+                self.close_question();
                 NackScope::Escape
             }
         };
+        // The brain stops the task on either; what follows is not a takeover.
+        self.task_active = false;
+        self.approved = None;
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -928,6 +1130,7 @@ impl<T: Transport> Client<T> {
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
+        self.close_question();
         let _ = self.release_input();
     }
 }

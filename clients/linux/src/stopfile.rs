@@ -21,11 +21,11 @@
 //! new run by itself.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use crate::monitor::Signal;
+use crate::monitor::{Signal, SignalTx};
 
 /// The file name under the Freefall data folder (`~/.freefall`).
 pub const FILE: &str = "stop";
@@ -92,11 +92,17 @@ pub const SIGUSR1: i32 = 10;
 #[cfg(not(target_os = "linux"))]
 pub const SIGUSR1: i32 = 30;
 
+/// Ctrl+C and the signal that ends a program: the same numbers on every Unix.
+pub const SIGINT: i32 = 2;
+pub const SIGTERM: i32 = 15;
+
 #[cfg(unix)]
 mod sys {
     unsafe extern "C" {
         /// libc's `signal` (glibc and musl: the handler stays installed).
         pub fn signal(signum: i32, handler: usize) -> usize;
+        /// libc's `_exit`: safe in a signal handler.
+        pub fn _exit(status: i32) -> !;
     }
     /// `SIG_ERR`.
     pub const SIG_ERR: usize = usize::MAX;
@@ -106,6 +112,59 @@ mod sys {
 extern "C" fn on_sigusr1(_: i32) {
     // Only an atomic store: safe in a signal handler.
     SIGNALLED.store(true, Ordering::SeqCst);
+}
+
+/// When Ctrl+C or SIGTERM first asked the run to end, in ms since the handler
+/// was installed plus 1; 0: not yet.
+#[cfg(unix)]
+static ENDING: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static INSTALLED: OnceLock<Instant> = OnceLock::new();
+
+/// One Ctrl+C can arrive twice: from the terminal, and as the SIGTERM the
+/// AppImage's script then sends. Only a later signal is the user insisting.
+#[cfg(unix)]
+const INSIST_AFTER_MS: u64 = 1000;
+
+/// Whether a signal at `now` (ms) ends the process at once.
+#[cfg(unix)]
+fn insists(first: &AtomicU64, now: u64) -> bool {
+    match first.compare_exchange(0, now + 1, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => false,
+        Err(before) => now + 1 >= before + INSIST_AFTER_MS,
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn on_end(signum: i32) {
+    // Reading the clock and atomics: safe in a signal handler. The first
+    // signal is a stop, so held keys and buttons are let go before the
+    // process ends. A later one, when that hangs, ends it at once.
+    let now = INSTALLED.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+    if insists(&ENDING, now) {
+        // SAFETY: `_exit` is async-signal-safe and does not return.
+        unsafe { sys::_exit(128 + signum) }
+    }
+    SIGNALLED.store(true, Ordering::SeqCst);
+}
+
+/// From now on Ctrl+C and SIGTERM stop the run like Esc twice instead of
+/// ending the process where it is: drive mode may be holding a key or a
+/// button, which would stay down for the user. Called once the run no longer
+/// waits for an answer in the terminal, where Ctrl+C must still end it.
+/// Needs a watcher started with `signal`.
+pub fn end_as_a_stop() -> Result<(), String> {
+    #[cfg(unix)]
+    INSTALLED.get_or_init(Instant::now);
+    #[cfg(unix)]
+    for signum in [SIGINT, SIGTERM] {
+        let handler: extern "C" fn(i32) = on_end;
+        // SAFETY: `on_end` only touches atomics and `_exit`.
+        if unsafe { sys::signal(signum, handler as usize) } == sys::SIG_ERR {
+            return Err(format!("could not install the handler of signal {signum}"));
+        }
+    }
+    Ok(())
 }
 
 /// Install the SIGUSR1 handler. Until then SIGUSR1 would end the process,
@@ -138,7 +197,7 @@ pub fn check(path: &Path, signal: Option<&AtomicBool>) -> bool {
 /// Watch `path` (and SIGUSR1 when `signal` is set) on a thread, sending a
 /// stop for each request. A stop file from before is removed first; if it
 /// can not be, this fails, so the file is never one the run can not see.
-pub fn watch(path: PathBuf, signal: bool, tx: Sender<Signal>) -> Result<(), String> {
+pub fn watch(path: PathBuf, signal: bool, tx: SignalTx) -> Result<(), String> {
     let dir = path.parent().ok_or("the stop file has no folder")?;
     private_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     match std::fs::remove_file(&path) {
@@ -171,7 +230,6 @@ pub fn watch(path: PathBuf, signal: bool, tx: Sender<Signal>) -> Result<(), Stri
 mod tests {
     use super::*;
     use crate::monitor::ChannelMonitor;
-    use std::time::Instant;
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("freefall-stopfile-{name}-{}", std::process::id()));
@@ -296,6 +354,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(SIGNALLED.swap(false, Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_ctrl_c_that_arrives_twice_is_one_stop() {
+        let first = AtomicU64::new(0);
+        assert!(!insists(&first, 0), "even in the first millisecond");
+        assert!(!insists(&first, 3), "the script's SIGTERM right after it");
+        assert!(!insists(&first, 999));
+        assert!(insists(&first, 1000), "the user pressed it again");
+        assert!(insists(&first, 60_000));
     }
 
     #[test]

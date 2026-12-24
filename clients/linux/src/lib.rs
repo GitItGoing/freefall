@@ -21,7 +21,12 @@
 //!   again for every bus name met while walking. Background mode acts through
 //!   Action, EditableText and Component.GrabFocus, never the pointer. Password
 //!   text is never read: the field is listed by role and frame only, and only
-//!   focused by element. Full-screen sessions do not touch AT-SPI at all.
+//!   focused by element. Full-screen sessions do not touch AT-SPI, but for
+//!   one question in drive mode, before typing: is the focus on a password
+//!   field? It reads roles and states of the app in front, no name or text.
+//! - Drive mode ([`drive`]): the real mouse and keyboard in any app, after a
+//!   typed yes on every run. The safety gate's questions are notifications
+//!   with Allow and Deny ([`confirm`]); `open` starts apps ([`launcher`]).
 //!
 //! `platform: "linux"` in session.create comes from the client name (core
 //! `platform_of`). User input reaches the session through the core runner's
@@ -34,10 +39,14 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod confirm;
 pub mod display;
+pub mod drive;
 pub mod frames;
 pub mod input;
 pub mod keysyms;
+pub mod launcher;
+pub mod mic;
 pub mod monitor;
 pub mod pixels;
 pub mod portal;
@@ -56,8 +65,8 @@ pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
-use freefall_client_core::backend::Backends;
-use freefall_client_core::consent::Gate;
+use freefall_client_core::backend::{Backends, Confirmer, Voice};
+use freefall_client_core::consent::{DriveGate, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -80,9 +89,36 @@ pub fn disclosure(a: &Args, stops: &StopMethods) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    // Drive asks the accessibility bus about the focus, which switches
+    // accessibility on for every app.
+    let focus = if a.mode == Mode::Drive && a.private.is_none() {
+        " Before it types, it asks the app in front whether the cursor is in a password field; it reads no names or text."
+    } else {
+        ""
+    };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends. {}",
+        "Freefall is sharing {what} with the brain at {} until this run ends.{focus} {}",
         a.brain,
+        stops.sentence()
+    )
+}
+
+/// What a drive run can touch and what stops it, for the typed yes.
+pub fn drive_question(a: &Args, stops: &StopMethods) -> String {
+    let what = match &a.private {
+        Some(name) => format!("only in the windows of {name}"),
+        None => "in any app on your screen".into(),
+    };
+    // Esc twice comes from the same input monitor on X11. On Wayland no
+    // program sees the user's mouse and keyboard.
+    let takeover = if stops.esc_twice {
+        "Pressing a key, clicking or scrolling also stops the task."
+    } else {
+        "On this desktop, using your mouse or keyboard does NOT stop it, \
+         and password manager windows can not be hidden from what it sees."
+    };
+    format!(
+        "Drive mode uses your real mouse and keyboard, {what}. It asks you before risky steps. {} {takeover}",
         stops.sentence()
     )
 }
@@ -98,6 +134,9 @@ pub struct Real {
     pub monitor_error: Option<String>,
     /// What can stop this run, printed at its start.
     pub stops: StopMethods,
+    /// Shows the safety gate's questions. Err: why it can not, and then every
+    /// answer is no.
+    pub confirmer: Result<Box<dyn Confirmer>, String>,
 }
 
 /// Acting modes need a way for the user to stop the agent.
@@ -161,6 +200,11 @@ pub fn with_cause(why: String, cause: Option<String>) -> String {
 pub const MAX_WIDTH_USAGE: &str = "       [--max-width N]  scale screenshots down to at most N px wide (default 1920; \
      1280 helps a slow model on this computer, public #1225)";
 
+/// What only this client has, after the shared flags in `--help`.
+pub const LINUX_USAGE: &str = "       [--mode drive]  use the real mouse and keyboard in any app; asks for a typed yes on \
+     every run (on X11 also with --private NAME)\n       \
+     [--voice]  speak the request instead of --text; press Enter when you are done";
+
 /// `freefall-linux stop`, after the flags in `--help`.
 pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on any desktop (or kill -USR1 <pid>)";
 
@@ -197,19 +241,42 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
+    // Before any dialog of the desktop: a voice run without a recorder ends here.
+    let voice = if a.voice {
+        Some(Box::new(mic::Microphone::terminal()?) as Box<dyn Voice>)
+    } else {
+        None
+    };
     let real = real_backends(a.mode, a.private.as_deref())?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
         output(line);
     }
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
+    let confirmer = match real.confirmer {
+        Ok(c) => Some(c),
+        Err(why) => {
+            output(format!(
+                "questions: Freefall can not ask you anything on this desktop, so the answer to every one is no: {why}"
+            ));
+            None
+        }
+    };
+    let ends = real.stops.signal_pid.is_some();
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
-        user_events: user_monitor(monitor),
+        user_events: if ends {
+            ctrl_c_stops(user_monitor(monitor))
+        } else {
+            user_monitor(monitor)
+        },
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a, &real.stops))),
         owner_token: None,
+        confirmer,
+        voice,
+        drive: (a.mode == Mode::Drive).then(|| DriveGate::terminal(&drive_question(a, &real.stops))),
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -218,6 +285,22 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
 /// before every command.
 pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
     Box::new(move || monitor.drain())
+}
+
+/// `inner`, with Ctrl+C and SIGTERM as a stop from the first poll on
+/// ([`stopfile::end_as_a_stop`]): that is after the consent questions, where
+/// Ctrl+C still ends the program at once.
+fn ctrl_c_stops(mut inner: UserMonitor) -> UserMonitor {
+    let mut armed = false;
+    Box::new(move || {
+        if !armed {
+            armed = true;
+            if let Err(e) = stopfile::end_as_a_stop() {
+                eprintln!("note: Ctrl+C ends Freefall without letting go of held keys: {e}");
+            }
+        }
+        inner()
+    })
 }
 
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
@@ -237,11 +320,12 @@ pub fn main() -> i32 {
     if let Some(width) = max_width {
         pixels::set_frame_width(width);
     }
-    let a = match runner::parse_args(&args) {
+    let a = match runner::parse_args_full(&args) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
             if e.starts_with("usage:") || e.contains("\nusage:") {
+                eprintln!("{LINUX_USAGE}");
                 eprintln!("{MAX_WIDTH_USAGE}");
                 eprintln!("{STOP_USAGE}");
             }
@@ -249,10 +333,10 @@ pub fn main() -> i32 {
         }
     };
     let print = |line: String| println!("{line}");
-    // A run without --text only checks the connection: it builds no screen
+    // A run without a request only checks the connection: it builds no screen
     // backend at all (on Wayland that would open the screen-share dialog and
     // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
+    let result = if a.fake || !a.has_request() {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
@@ -304,10 +388,12 @@ pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::monitor::InputCount;
     use freefall_client_core::backend::{Accessibility, AxAction, Input};
     use freefall_client_core::privacy::{AxNode, ProcessProbe};
     use freefall_client_core::protocol::AxElement;
 
+    use crate::confirm::{AnyWindow, Desktop, FocusWindows, Notifications, Windows, X11Windows};
     use crate::display::{self, DisplayServer};
     use crate::proc::ProcProbe;
     use crate::target::{self, Candidate};
@@ -340,7 +426,8 @@ mod linux {
         let mut stops = StopMethods::default();
         let mut monitors = Vec::new();
         // AT-SPI only in Private mode: full screen reads no app's tree, so it
-        // neither connects to the accessibility bus nor turns it on.
+        // neither connects to the accessibility bus nor turns it on (drive
+        // does, for the password check: `ax_backend`).
         let mut atspi = match private {
             Some(_) => Some(
                 atspi_dbus::DbusSource::connect()
@@ -361,11 +448,6 @@ mod linux {
                     _ => None,
                 };
                 let capture = x11::X11Capture::new(x, target)?;
-                let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(x11::XTestInput::new(x11::X11::connect()?)?)
-                } else {
-                    Box::new(input::ElementsOnly)
-                };
                 match x11::start_monitor(tx) {
                     Ok(()) => {
                         stops.esc_twice = true;
@@ -375,10 +457,22 @@ mod linux {
                 }
                 add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);
                 let (monitor, monitor_error) = joined(monitors, &stops);
+                let input: Box<dyn Input> = if mode == Mode::Drive {
+                    Box::new(x11::XTestInput::new(x11::X11::connect()?, count(&monitor))?)
+                } else {
+                    Box::new(input::ElementsOnly)
+                };
+                let front = x11::X11::connect()?;
+                let windows: Box<dyn Windows> = if mode == Mode::Drive {
+                    Box::new(X11Windows(x11::X11::connect()?))
+                } else {
+                    Box::new(AnyWindow)
+                };
                 Ok(Real {
+                    confirmer: confirmer(windows),
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(mode, atspi, Box::new(move || front.active_app().map(|a| Some(a.pid)))),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -388,6 +482,11 @@ mod linux {
                     stops,
                 })
             }
+            DisplayServer::Wayland if mode == Mode::Drive && private.is_some() => Err(
+                "drive mode with --private needs X11: on Wayland Freefall can not check that a click or a key \
+                 reaches only that app. Leave out --private, or use --mode background"
+                    .into(),
+            ),
             DisplayServer::Wayland => {
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
@@ -405,11 +504,6 @@ mod linux {
                 )?;
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target)?;
-                let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(portal_dbus::RemoteInput::new(session))
-                } else {
-                    Box::new(input::ElementsOnly)
-                };
                 // The stop shortcut where the compositor binds one; the stop
                 // file and SIGUSR1 everywhere (GNOME without an app id or
                 // before 48, Hyprland). With neither, acting modes are refused.
@@ -422,10 +516,21 @@ mod linux {
                 }
                 add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);
                 let (monitor, monitor_error) = joined(monitors, &stops);
+                let input: Box<dyn Input> = if mode == Mode::Drive {
+                    Box::new(portal_dbus::RemoteInput::new(session, count(&monitor)))
+                } else {
+                    Box::new(input::ElementsOnly)
+                };
+                let windows: Box<dyn Windows> = if mode == Mode::Drive {
+                    Box::new(FocusWindows(atspi_dbus::DbusSource::connect().ok()))
+                } else {
+                    Box::new(AnyWindow)
+                };
                 Ok(Real {
+                    confirmer: confirmer(windows),
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(mode, atspi, Box::new(|| Some(None))),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -438,9 +543,20 @@ mod linux {
         }
     }
 
-    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
+    /// What the drive input backend watches to stop in the middle of a line.
+    fn count(monitor: &Option<ChannelMonitor>) -> InputCount {
+        // Without a monitor the run is refused before anything is posted.
+        monitor.as_ref().map(ChannelMonitor::input_count).unwrap_or_default()
+    }
+
+    fn confirmer(windows: Box<dyn Windows>) -> Result<Box<dyn Confirmer>, String> {
+        Ok(Box::new(Notifications::new(Box::new(Desktop::connect()?), windows)))
+    }
+
+    fn ax_backend(mode: Mode, atspi: Option<atspi_dbus::DbusSource>, front: ax::FrontPid) -> Box<dyn Accessibility> {
         match atspi {
             Some(src) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
+            None if mode == Mode::Drive => Box::new(ax::FocusOnly::new(atspi_dbus::DbusSource::connect(), front)),
             None => Box::new(NoAccessibility),
         }
     }

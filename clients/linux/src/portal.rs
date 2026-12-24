@@ -50,6 +50,21 @@ pub fn response(code: u32) -> Result<(), String> {
     }
 }
 
+/// Drive mode needs both devices, and the dialog lets the user switch each
+/// off. `granted`: `devices` in the answer to Start.
+pub fn validate_devices(granted: Option<u32>) -> Result<(), String> {
+    match granted.unwrap_or(0) & (DEVICE_KEYBOARD | DEVICE_POINTER) {
+        0 => Err("drive mode needs the keyboard and the mouse, and the desktop's dialog allowed neither".into()),
+        DEVICE_KEYBOARD => {
+            Err("drive mode needs the mouse too, and the desktop's dialog allowed only the keyboard".into())
+        }
+        DEVICE_POINTER => {
+            Err("drive mode needs the keyboard too, and the desktop's dialog allowed only the mouse".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Private mode requires a confirmed window stream. Never accept a monitor
 /// source or an unidentified source.
 pub fn validate_private_source(stream: &Stream) -> Result<(), String> {
@@ -169,6 +184,17 @@ pub fn stream_failed(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_needs_both_devices() {
+        assert!(validate_devices(Some(3)).is_ok());
+        assert!(validate_devices(Some(7)).is_ok(), "touch too");
+        assert!(validate_devices(Some(1)).unwrap_err().contains("mouse"));
+        assert!(validate_devices(Some(2)).unwrap_err().contains("keyboard"));
+        for none in [None, Some(0), Some(4)] {
+            assert!(validate_devices(none).unwrap_err().contains("neither"));
+        }
+    }
 
     fn node(id: u32, serial: Option<u64>) -> RemoteNode {
         RemoteNode { id, serial }

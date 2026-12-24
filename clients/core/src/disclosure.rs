@@ -190,6 +190,28 @@ pub fn recipients(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<St
         .collect()
 }
 
+/// Who turns a spoken request into text: Ok(None) when that stays on this
+/// computer, an error when the brain has speech-to-text turned off.
+pub fn speech_recipient(
+    created: &SessionCreated,
+    base_url: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(spec) = created.stt.as_deref().map(str::trim) else {
+        return Ok(Some("an unknown service".into()));
+    };
+    if ["", "off", "none"].contains(&spec) {
+        return Err(SPEECH_OFF.into());
+    }
+    Ok(if created.voice_local == Some(true) {
+        None
+    } else {
+        recipient(spec, base_url)
+    })
+}
+
+pub const SPEECH_OFF: &str = "speech-to-text is off in the brain, so it can not hear you. Set FREEFALL_STT before you \
+     start Freefall, for example parakeet:v3 for a model on this computer, or type the request with --text";
+
 /// One line for the start of a run: who receives what.
 pub fn line(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> String {
     let to = recipients_with_jobs(created, base_url);

@@ -1,11 +1,12 @@
 """GTK 3 fixture app for the Linux end-to-end test (Xvfb, at-spi2-core).
 
-    python3 gtk_fixture.py STATUS_FILE [--name NAME] [--color HEX] [--at X Y]
+    python3 gtk_fixture.py STATUS_FILE [--name NAME] [--color HEX] [--at X Y] [--drag]
 
 One window filled with one colour, holding a "Name" entry, a password entry
 prefilled with a secret, a "Press me" button and a counter label. Every
 change is written to STATUS_FILE as JSON, so the test can check what the
-client did without reading the screen. The password is never written out.
+client did without reading the screen. The password is never written out,
+only its length. --drag adds an area that writes down what the mouse does.
 """
 
 import argparse
@@ -25,6 +26,7 @@ def main():
     p.add_argument("--name", default="freefall-fixture")
     p.add_argument("--color", default="#2050c0")
     p.add_argument("--at", nargs=2, type=int, default=[100, 100])
+    p.add_argument("--drag", action="store_true")
     a = p.parse_args()
 
     # Before GTK starts: WM_CLASS and the AT-SPI application name come from it.
@@ -75,6 +77,30 @@ def main():
         save()
         return False
 
+    def secret_changed(entry):
+        state["password_chars"] = entry.get_text_length()
+        save()
+
+    def mouse(_widget, event):
+        kind = {Gdk.EventType.BUTTON_PRESS: "down", Gdk.EventType.BUTTON_RELEASE: "up"}.get(event.type, "move")
+        # Window coordinates of the screen, and whether the button is down.
+        held = bool(event.state & Gdk.ModifierType.BUTTON1_MASK)
+        state["mouse"].append([kind, round(event.x_root), round(event.y_root), held])
+        save()
+        return True
+
+    if a.drag:
+        state["mouse"] = []
+        area = Gtk.DrawingArea()
+        area.set_size_request(368, 120)
+        mask = Gdk.EventMask
+        area.add_events(mask.BUTTON_PRESS_MASK | mask.BUTTON_RELEASE_MASK | mask.POINTER_MOTION_MASK)
+        for signal in ("button-press-event", "button-release-event", "motion-notify-event"):
+            area.connect(signal, mouse)
+        box.pack_end(area, False, False, 0)
+        password.connect("changed", secret_changed)
+        password.connect("focus-in-event", focused, "Password")
+
     button.connect("clicked", pressed)
     name.connect("changed", changed)
     name.connect("focus-in-event", focused, "Name")
@@ -83,6 +109,17 @@ def main():
         box.pack_start(w, False, False, 0)
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
+    # Where each control is on the screen, for a test that clicks them.
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    state["at"] = {}
+    placed = {"name": name, "password": password, "button": button, **({"area": area} if a.drag else {})}
+    for label, w in placed.items():
+        _, x, y = w.get_window().get_origin()
+        r = w.get_allocation()
+        # A widget without its own window is placed inside its parent's.
+        dx, dy = (0, 0) if w.get_has_window() else (r.x, r.y)
+        state["at"][label] = [x + dx, y + dy, r.width, r.height]
     save()
     print("READY", flush=True)
     Gtk.main()

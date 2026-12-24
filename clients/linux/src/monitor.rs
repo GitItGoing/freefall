@@ -15,7 +15,9 @@
 //!
 //! The OS side runs on its own thread and sends here through a channel.
 
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SendError, Sender, TryRecvError, channel};
 use std::time::Instant;
 
 use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
@@ -119,10 +121,62 @@ pub fn stop_events(t: f64) -> [UserEvent; 2] {
     [esc, esc]
 }
 
+/// The OS side's end of the channel. It also counts what the user did, so a
+/// line that is still typing can see it between two characters, before the
+/// session reads the channel again ([`InputCount`]).
+#[derive(Debug)]
+pub struct SignalTx {
+    tx: Sender<Signal>,
+    count: Arc<AtomicU64>,
+}
+
+impl SignalTx {
+    pub fn send(&self, signal: Signal) -> Result<(), SendError<Signal>> {
+        let counts = match signal {
+            Signal::Stop => true,
+            // Moving the pointer is not counted: it is the core arbiter's
+            // call, and a hand resting on a mouse would cut every line short.
+            Signal::User(e) => {
+                e.tag != EVENT_TAG
+                    && matches!(
+                        e.kind,
+                        UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll
+                    )
+            }
+        };
+        if counts {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+        self.tx.send(signal)
+    }
+}
+
+/// The thread is gone: nothing would see a stop any more.
+impl Drop for SignalTx {
+    fn drop(&mut self) {
+        self.count.store(u64::MAX, Ordering::SeqCst);
+    }
+}
+
+/// How often the user pressed, clicked, scrolled or stopped, over every
+/// monitor of the run. `u64::MAX` once one of them died.
+#[derive(Debug, Clone, Default)]
+pub struct InputCount(Vec<Arc<AtomicU64>>);
+
+impl InputCount {
+    pub fn get(&self) -> u64 {
+        self.0
+            .iter()
+            .map(|c| c.load(Ordering::SeqCst))
+            .fold(0, |a, b| a.saturating_add(b))
+    }
+}
+
 /// One OS side's channel, and whether its death was reported.
 #[derive(Debug)]
 struct Source {
     rx: Receiver<Signal>,
+    count: Arc<AtomicU64>,
     dead: bool,
 }
 
@@ -135,15 +189,28 @@ pub struct ChannelMonitor {
     sources: Vec<Source>,
     start: Instant,
     /// `idle()` keeps its own sender, so the channel never disconnects.
-    _keep: Option<Sender<Signal>>,
+    _keep: Option<SignalTx>,
+}
+
+fn source() -> (Source, SignalTx) {
+    let (tx, rx) = channel();
+    let count = Arc::new(AtomicU64::new(0));
+    (
+        Source {
+            rx,
+            count: count.clone(),
+            dead: false,
+        },
+        SignalTx { tx, count },
+    )
 }
 
 impl ChannelMonitor {
-    pub fn new() -> (ChannelMonitor, Sender<Signal>) {
-        let (tx, rx) = channel();
+    pub fn new() -> (ChannelMonitor, SignalTx) {
+        let (source, tx) = source();
         (
             ChannelMonitor {
-                sources: vec![Source { rx, dead: false }],
+                sources: vec![source],
                 start: Instant::now(),
                 _keep: None,
             },
@@ -155,9 +222,9 @@ impl ChannelMonitor {
     /// Guide) when no real monitor could start: it never reports anything,
     /// in particular never a disconnect (which would read as a stop).
     pub fn idle() -> ChannelMonitor {
-        let (tx, rx) = channel();
+        let (source, tx) = source();
         ChannelMonitor {
-            sources: vec![Source { rx, dead: false }],
+            sources: vec![source],
             start: Instant::now(),
             _keep: Some(tx),
         }
@@ -176,6 +243,11 @@ impl ChannelMonitor {
             }
         }
         Some(first)
+    }
+
+    /// The count behind this monitor, for the drive-mode input backend.
+    pub fn input_count(&self) -> InputCount {
+        InputCount(self.sources.iter().map(|s| s.count.clone()).collect())
     }
 
     /// Events since the last call, for `RunHooks.user_events`. Never blocks.
@@ -428,5 +500,32 @@ mod tests {
         assert!(bound_trigger(&[s(STOP_SHORTCUT_ID, "  ")]).is_err());
         assert!(bound_trigger(&[s("other", "Ctrl+Q")]).is_err());
         assert!(bound_trigger(&[]).is_err());
+    }
+
+    #[test]
+    fn a_line_in_progress_sees_the_user_a_stop_and_a_dead_monitor() {
+        let user = |kind, tag| Signal::User(UserEvent { kind, tag, t: 0.0 });
+        let (keys, keys_tx) = ChannelMonitor::new();
+        let (file, file_tx) = ChannelMonitor::new();
+        let m = ChannelMonitor::join(vec![keys, file]).unwrap();
+        let count = m.input_count();
+        assert_eq!(count.get(), 0);
+        let key = UserEventKind::KeyDown { escape: false };
+        keys_tx.send(user(key, EVENT_TAG)).unwrap();
+        keys_tx.send(user(UserEventKind::MouseMove, 0)).unwrap();
+        keys_tx.send(user(UserEventKind::KeyUp, 0)).unwrap();
+        assert_eq!(count.get(), 0, "the agent's own keys, moves and releases");
+        keys_tx.send(user(key, 0)).unwrap();
+        keys_tx.send(user(UserEventKind::Scroll, 0)).unwrap();
+        file_tx.send(Signal::Stop).unwrap();
+        assert_eq!(count.get(), 3);
+        drop(file_tx);
+        assert_eq!(count.get(), u64::MAX, "one of the stops is gone");
+        assert_eq!(InputCount::default().get(), 0);
+        let idle = ChannelMonitor::idle();
+        let count = idle.input_count();
+        assert_eq!(count.get(), 0);
+        drop(idle);
+        assert_eq!(count.get(), u64::MAX, "gone with its monitor");
     }
 }

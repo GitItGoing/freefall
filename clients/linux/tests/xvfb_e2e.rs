@@ -22,7 +22,7 @@ use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 use freefall_client_core::safety::{EVENT_TAG, UserEventKind};
 use freefall_linux::atspi_dbus::DbusSource;
 use freefall_linux::ax::AtspiAx;
-use freefall_linux::monitor::ChannelMonitor;
+use freefall_linux::monitor::{ChannelMonitor, InputCount};
 use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
@@ -179,7 +179,7 @@ fn xvfb_end_to_end() {
     let (mut monitor, tx) = ChannelMonitor::new();
     start_monitor(tx).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    let mut xtest = XTestInput::new(X11::connect().unwrap()).unwrap();
+    let mut xtest = XTestInput::new(X11::connect().unwrap(), InputCount::default()).unwrap();
     let esc = [
         PlannedEvent::KeyDown { key: "escape".into() },
         PlannedEvent::KeyUp { key: "escape".into() },
@@ -229,6 +229,7 @@ fn xvfb_end_to_end() {
             seconds: 20,
             yes: false,
             show_password_managers: false,
+            voice: false,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();
@@ -238,6 +239,9 @@ fn xvfb_end_to_end() {
             // Xvfb: a virtual screen, nothing of this computer.
             consent: None,
             owner_token: None,
+            confirmer: None,
+            drive: None,
+            voice: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

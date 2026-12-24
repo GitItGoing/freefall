@@ -14,6 +14,7 @@
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 
@@ -64,6 +65,7 @@ fn is_dialog_name(role_name: &str) -> bool {
 
 /// AtspiStateType bits used here.
 pub mod state {
+    pub const ACTIVE: u32 = 1;
     pub const ENABLED: u32 = 8;
     pub const FOCUSED: u32 = 12;
     pub const SENSITIVE: u32 = 24;
@@ -168,6 +170,9 @@ pub trait Source {
     /// Unix pid of the D-Bus connection that owns `bus`.
     fn pid(&mut self, bus: &str) -> Option<u32>;
     fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
+    /// Only the numeric role and the state set: never a name, a text or an
+    /// extent. Full-screen drive reads apps with nothing more than this.
+    fn role_and_states(&mut self, obj: &ObjRef) -> Result<(u32, Vec<u32>), String>;
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
     /// Text interface contents, at most `max` characters.
     fn text(&mut self, obj: &ObjRef, max: i32) -> Option<String>;
@@ -251,6 +256,89 @@ pub fn target_apps(
         }
     }
     Ok(out)
+}
+
+// ------------------------------------------------- focus without a target app
+
+/// How much of the app in front is looked through for the focused element.
+pub const FOCUS_NODES: usize = 4000;
+pub const FOCUS_TIME: Duration = Duration::from_millis(2500);
+
+/// The active windows of the applications `mine` accepts.
+fn active_frames(src: &mut dyn Source, mine: &mut dyn FnMut(Option<u32>) -> bool) -> Result<Vec<ObjRef>, String> {
+    let mut out = Vec::new();
+    for app in src.apps()? {
+        let pid = src.pid(&app.bus);
+        if !mine(pid) {
+            continue;
+        }
+        // One app that hangs or just quit does not hide the others.
+        for w in src.children(&app).unwrap_or_default() {
+            if src
+                .role_and_states(&w)
+                .is_ok_and(|(_, states)| has_state(&states, state::ACTIVE))
+            {
+                out.push(w);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The one window that says it is active. None: no app says so, or more than
+/// one does.
+pub fn active_frame(src: &mut dyn Source) -> Result<Option<ObjRef>, String> {
+    let mut frames = active_frames(src, &mut |_| true)?;
+    Ok(if frames.len() == 1 { frames.pop() } else { None })
+}
+
+/// Whether the keyboard focus is on a password field of the app in front:
+/// `front` is its pid, None where only the apps know (Wayland). Reads roles
+/// and states only. An error when no focused element is found: a toolkit
+/// without accessibility, or an app too big to look through in time.
+pub fn focus_is_secure(src: &mut dyn Source, front: Option<u32>) -> Result<bool, String> {
+    let frames = active_frames(src, &mut |pid| front.is_none() || pid == front)?;
+    let [frame] = frames.as_slice() else {
+        return Err(format!("{} windows say they are active, not one", frames.len()));
+    };
+    let deadline = Instant::now() + FOCUS_TIME;
+    let mut found = false;
+    let mut nodes = 0;
+    let mut todo = vec![(frame.clone(), 0)];
+    while let Some((obj, depth)) = todo.pop() {
+        if nodes >= FOCUS_NODES || Instant::now() > deadline {
+            return Err("the app in front is too big to look through for a password field".into());
+        }
+        nodes += 1;
+        // An element that went away meanwhile has no focus.
+        let Ok((role, states)) = src.role_and_states(&obj) else {
+            continue;
+        };
+        if depth > 0 && !has_state(&states, state::SHOWING) {
+            continue;
+        }
+        if has_state(&states, state::FOCUSED) {
+            // A container can carry the state next to the field in it, so
+            // one password field among them decides.
+            if role == ROLE_PASSWORD_TEXT {
+                return Ok(true);
+            }
+            found = true;
+        }
+        if depth < MAX_DEPTH && role != ROLE_PASSWORD_TEXT {
+            todo.extend(
+                src.children(&obj)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c, depth + 1)),
+            );
+        }
+    }
+    if found {
+        Ok(false)
+    } else {
+        Err("the app in front does not say what has the keyboard focus".into())
+    }
 }
 
 struct Walk<'a> {
@@ -532,6 +620,7 @@ pub mod tests {
         pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
         pub text_reads: Vec<ObjRef>,
         pub info_reads: Vec<ObjRef>,
+        pub state_reads: Vec<ObjRef>,
         pub acted: Vec<(String, ObjRef)>,
     }
 
@@ -720,6 +809,12 @@ pub mod tests {
         fn pid(&mut self, bus: &str) -> Option<u32> {
             self.pids.get(bus).copied()
         }
+        fn role_and_states(&mut self, o: &ObjRef) -> Result<(u32, Vec<u32>), String> {
+            self.state_reads.push(o.clone());
+            let (info, _, _) = self.nodes.get(o).ok_or("gone")?;
+            Ok((info.role, info.states.clone()))
+        }
+
         fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
             self.info_reads.push(o.clone());
             self.nodes.get(o).map(|n| n.0.clone()).ok_or("gone".into())
@@ -901,5 +996,70 @@ pub mod tests {
             ..Default::default()
         };
         assert!(info.secure(), "the numeric role wins over a translated name");
+    }
+
+    fn set(b: &mut FakeBus, bus: &str, path: &str, bits: &[u32]) {
+        let states = &mut b.nodes.get_mut(&obj(bus, path)).unwrap().0.states;
+        for bit in bits {
+            states[(bit / 32) as usize] |= 1 << (bit % 32);
+        }
+    }
+
+    #[test]
+    fn drive_learns_whether_the_focus_is_a_password_field_and_nothing_else() {
+        let root = "/org/a11y/atspi/accessible/root";
+        let mut b = FakeBus::fixture();
+        assert!(
+            focus_is_secure(&mut b, Some(10)).is_err(),
+            "no window says it is active"
+        );
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
+        assert!(focus_is_secure(&mut b, Some(10)).is_err(), "no focused element: ask");
+        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
+        assert_eq!(focus_is_secure(&mut b, Some(10)), Ok(false));
+        assert_eq!(
+            focus_is_secure(&mut b, None),
+            Ok(false),
+            "Wayland: the apps say who is active"
+        );
+        // The app in front is another one, or one without accessibility.
+        assert!(focus_is_secure(&mut b, Some(20)).is_err());
+        assert!(focus_is_secure(&mut b, Some(999)).is_err());
+        // A window that keeps the state next to the password field in it.
+        set(&mut b, ":1.5", "/w", &[state::FOCUSED]);
+        set(&mut b, ":1.5", "/pw", &[state::FOCUSED]);
+        assert_eq!(focus_is_secure(&mut b, Some(10)), Ok(true));
+        assert!(
+            b.text_reads.is_empty() && b.info_reads.is_empty(),
+            "roles and states only"
+        );
+        // A focused field in a hidden panel (another tab) is not in use.
+        let mut b = FakeBus::fixture();
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
+        set(&mut b, ":1.5", "/pw", &[state::FOCUSED]);
+        b.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.states[0] &= !(1 << state::SHOWING);
+        assert!(focus_is_secure(&mut b, Some(10)).is_err());
+        // Two windows that both say they are active: no guess.
+        let mut b = FakeBus::fixture();
+        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
+        assert_eq!(active_frame(&mut b).unwrap(), Some(obj(":1.5", "/w")));
+        let kids = &mut b.nodes.get_mut(&obj(":1.9", root)).unwrap().1;
+        kids.push(obj(":1.9", "/b"));
+        set(&mut b, ":1.9", "/b", &[state::ACTIVE]);
+        assert!(focus_is_secure(&mut b, None).is_err());
+        assert_eq!(active_frame(&mut b).unwrap(), None);
+    }
+
+    #[test]
+    fn an_app_too_big_or_looping_is_an_error_in_time() {
+        let mut b = FakeBus::fixture();
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
+        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
+        // Every button lists itself twice: the walk would never end.
+        let go = obj(":1.5", "/go");
+        b.nodes.get_mut(&go).unwrap().1 = vec![go.clone(), go.clone()];
+        assert!(focus_is_secure(&mut b, Some(10)).unwrap_err().contains("too big"));
+        assert!(b.state_reads.len() <= FOCUS_NODES + 10);
     }
 }

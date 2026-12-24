@@ -8,10 +8,9 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame, Input};
+use freefall_client_core::backend::{Capture, Frame, Input, Opened};
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo, black_out};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
@@ -28,9 +27,10 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::drive::{DriveOs, Driver};
 use crate::input::{self, Op};
-use crate::keysyms;
-use crate::monitor;
+use crate::keysyms::{self, KeyMap};
+use crate::monitor::{self, InputCount};
 use crate::pixels::{self, Canvas, PixelFormat};
 use crate::proc::ProcProbe;
 use crate::target::Candidate;
@@ -46,6 +46,7 @@ struct Atoms {
     wm_pid: u32,
     wm_state: u32,
     wm_state_hidden: u32,
+    active_window: u32,
 }
 
 /// One X connection with what every backend needs from it.
@@ -69,6 +70,7 @@ impl X11 {
             wm_pid: atom(b"_NET_WM_PID")?,
             wm_state: atom(b"_NET_WM_STATE")?,
             wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
+            active_window: atom(b"_NET_ACTIVE_WINDOW")?,
         };
         Ok(X11 {
             conn,
@@ -244,7 +246,8 @@ impl X11 {
         pixels::to_rgb(&r.data, w as u32, h as u32, stride, f)
     }
 
-    fn keyboard_map(&self) -> Result<(u8, u8, Vec<u32>), String> {
+    /// The keyboard as it is now: the keys, the active layout and Caps Lock.
+    pub fn key_map(&self) -> Result<KeyMap, String> {
         let s = self.conn.setup();
         let (min, max) = (s.min_keycode, s.max_keycode);
         let r = self
@@ -253,22 +256,70 @@ impl X11 {
             .map_err(e)?
             .reply()
             .map_err(e)?;
-        Ok((min, r.keysyms_per_keycode, r.keysyms))
+        // The core state carries the layout in bits 13 and 14 (XKB) and Caps
+        // Lock in bit 1.
+        let state = u16::from(self.conn.query_pointer(self.root).map_err(e)?.reply().map_err(e)?.mask);
+        Ok(KeyMap {
+            min_keycode: min,
+            per_keycode: r.keysyms_per_keycode,
+            syms: r.keysyms,
+            group: ((state >> 13) & 3) as u8,
+            caps_lock: state & 2 != 0,
+        })
     }
 
-    /// Keycodes whose first two columns hold `keysym`, with whether Shift is needed.
-    fn keycodes_for(&self, keysym: u32) -> Result<Vec<(u8, bool)>, String> {
-        let (min, per, syms) = self.keyboard_map()?;
-        let per = per.max(1) as usize;
-        let mut out = Vec::new();
-        for (i, chunk) in syms.chunks(per).enumerate() {
-            if chunk.first() == Some(&keysym) {
-                out.push((min + i as u8, false));
-            } else if chunk.get(1) == Some(&keysym) {
-                out.push((min + i as u8, true));
-            }
+    /// The window with the keyboard: what the window manager calls active,
+    /// or, without one, the focus window. None when it is unclear.
+    pub fn active(&self) -> Option<Window> {
+        let managed = self
+            .prop32(self.root, self.atoms.active_window, AtomEnum::WINDOW, 1)
+            .first()
+            .copied()
+            .filter(|w| *w != x11rb::NONE);
+        managed.or_else(|| {
+            let w = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
+            // 0 is no focus, 1 is "wherever the pointer is".
+            (w > 1 && w != self.root).then_some(w)
+        })
+    }
+
+    /// The app instance behind a window (a client window, a frame around one
+    /// or a window inside one).
+    fn owner_of(&self, w: Window) -> Option<TargetBinding> {
+        let frame = self.frame_of(w)?;
+        let pid = self.list().into_iter().rev().find(|x| x.frame == frame)?.pid?;
+        let start_time = ProcProbe.start_time(pid)?;
+        Some(TargetBinding { pid, start_time })
+    }
+
+    /// The process of the window with the keyboard, for reading its focus.
+    pub fn active_app(&self) -> Option<TargetBinding> {
+        self.owner_of(self.active()?)
+    }
+
+    /// Ask the window manager to give `w` the keyboard (without one, take it).
+    pub fn activate(&self, w: Window) -> Result<(), String> {
+        let current = self.active().unwrap_or(x11rb::NONE);
+        if self
+            .prop32(self.root, self.atoms.active_window, AtomEnum::WINDOW, 1)
+            .is_empty()
+        {
+            self.conn
+                .set_input_focus(xproto::InputFocus::PARENT, w, x11rb::CURRENT_TIME)
+                .map_err(e)?;
+        } else {
+            // Source 2: a pager or tool acting for the user.
+            let event = xproto::ClientMessageEvent::new(32, w, self.atoms.active_window, [2u32, 0, current, 0, 0]);
+            self.conn
+                .send_event(
+                    false,
+                    self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    event,
+                )
+                .map_err(e)?;
         }
-        Ok(out)
+        self.conn.sync().map_err(e)
     }
 
     /// The pointer position in root coordinates.
@@ -314,7 +365,7 @@ impl X11 {
     }
 
     /// WM_NAME, the title most toolkits also set (any type, read as text).
-    fn title(&self, id: Window) -> String {
+    pub fn title(&self, id: Window) -> String {
         self.conn
             .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)
             .ok()
@@ -627,33 +678,35 @@ impl Capture for X11Capture {
 
 // ------------------------------------------------------------------ drive-mode input
 
-/// XTest input for drive mode only: it moves the user's pointer and goes to
-/// the focused window. Refuses while the user holds a modifier.
-pub struct XTestInput {
-    x: X11,
+/// How long apps get to read a changed keyboard map before a key of it is
+/// sent, and the last such key before the map changes back.
+const MAP_SETTLE: Duration = Duration::from_millis(80);
+
+/// A key that is down, and the Shift pressed with it to type its character.
+#[derive(Debug, Clone, Copy)]
+struct Down {
+    code: u8,
+    shift: Option<u8>,
 }
 
-impl XTestInput {
-    pub fn new(x: X11) -> Result<XTestInput, String> {
-        x.conn
-            .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
-            .map_err(e)?
-            .ok_or("the X server lacks XTest")?;
-        Ok(XTestInput { x })
-    }
+/// XTest behind the drive rules: what is on the keyboard, which keycodes
+/// carry borrowed characters, and which window is where.
+struct XTest {
+    x: X11,
+    count: InputCount,
+    map: KeyMap,
+    /// Characters the layout lacks, on keycodes no key uses: the two columns
+    /// of each.
+    borrowed: Vec<([u32; 2], u8)>,
+    /// Every keycode that still carries something of ours: not in `map`, and
+    /// given back when the session ends.
+    lent: HashMap<u8, [u32; 2]>,
+    /// The keys of the line in progress, so a long one borrows many at a time.
+    line: Vec<u32>,
+    down: HashMap<u32, Down>,
+}
 
-    fn user_holds_modifier(&self) -> Result<bool, String> {
-        let keys = self.x.conn.query_keymap().map_err(e)?.reply().map_err(e)?.keys;
-        for sym in keysyms::MODIFIERS {
-            for (code, _) in self.x.keycodes_for(sym)? {
-                if keys[(code / 8) as usize] & (1 << (code % 8)) != 0 {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
+impl XTest {
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {
         self.x
             .conn
@@ -662,62 +715,284 @@ impl XTestInput {
         Ok(())
     }
 
-    fn key(&self, keysym: u32, press: bool) -> Result<(), String> {
+    fn key_event(&self, code: u8, press: bool) -> Result<(), String> {
         let kind = if press {
             xproto::KEY_PRESS_EVENT
         } else {
             xproto::KEY_RELEASE_EVENT
         };
-        if let Some((code, shift)) = self.x.keycodes_for(keysym)?.into_iter().min_by_key(|(_, s)| *s) {
-            let shift_code = if shift {
-                self.x.keycodes_for(0xffe1)?.first().map(|(c, _)| *c)
-            } else {
-                None
-            };
-            if let (Some(s), true) = (shift_code, press) {
-                self.fake(xproto::KEY_PRESS_EVENT, s, 0, 0)?;
+        self.fake(kind, code, 0, 0)
+    }
+
+    /// Put `pair` on `code` for every layout, so it types the same in each.
+    fn assign(&self, code: u8, pair: [u32; 2]) -> Result<(), String> {
+        let per = self.map.per_keycode.max(1);
+        let syms: Vec<u32> = pair.iter().copied().cycle().take(per as usize).collect();
+        self.x
+            .conn
+            .change_keyboard_mapping(1, code, per, &syms)
+            .map_err(e)?
+            .check()
+            .map_err(e)
+    }
+
+    /// Whether typed text (not a shortcut) comes next: no modifier is down.
+    fn typing(&self) -> bool {
+        !self.down.keys().any(|k| keysyms::is_modifier(*k))
+    }
+
+    fn lookup(&self, sym: u32) -> Option<(u8, bool)> {
+        let text = self.typing();
+        self.borrowed
+            .iter()
+            .find_map(|(pair, code)| Some((*code, self.map.pair_shift(*pair, sym, text)?)))
+            .or_else(|| self.map.find(sym, text))
+    }
+
+    /// Borrow keycodes for the characters of `wanted` the layout lacks, as
+    /// xdotool does: as many as there are spare keys, the first ones first.
+    /// Apps read a changed map late, so it changes for many characters at
+    /// once and not for each.
+    fn borrow(&mut self, wanted: &[u32]) -> Result<(), String> {
+        let in_use: Vec<u8> = self.down.values().map(|d| d.code).collect();
+        let mut spare = self.map.spare();
+        spare.retain(|c| !in_use.contains(c));
+        let pool = spare.len();
+        let text = self.typing();
+        let mut next: Vec<[u32; 2]> = Vec::new();
+        for sym in wanted {
+            let pair = keysyms::key_pair(*sym);
+            if next.len() < pool && self.map.find(*sym, text).is_none() && !next.contains(&pair) {
+                next.push(pair);
             }
-            self.fake(kind, code, 0, 0)?;
-            if let (Some(s), false) = (shift_code, press) {
-                self.fake(xproto::KEY_RELEASE_EVENT, s, 0, 0)?;
-            }
+        }
+        let missing: Vec<[u32; 2]> = next
+            .iter()
+            .filter(|p| !self.borrowed.iter().any(|(b, _)| b == *p))
+            .copied()
+            .collect();
+        if missing.is_empty() {
             return Ok(());
         }
-        // Not on the keyboard: borrow an unused keycode for this keysym, as
-        // xdotool does, and give it back after the release.
-        let (min, per, syms) = self.x.keyboard_map()?;
-        let per_n = per.max(1) as usize;
-        let spare = syms
-            .chunks(per_n)
-            .enumerate()
-            .rev()
-            .find(|(_, c)| c.iter().all(|s| *s == 0))
-            .map(|(i, _)| min + i as u8)
-            .ok_or("bad_command: no free keycode for this character")?;
-        let set = |sym: u32| -> Result<(), String> {
-            self.x
-                .conn
-                .change_keyboard_mapping(1, spare, per, &vec![sym; per_n])
-                .map_err(e)?
-                .check()
-                .map_err(e)
-        };
-        if press {
-            set(keysym)?;
+        let borrowed = &self.borrowed;
+        spare.retain(|c| !borrowed.iter().any(|(_, code)| code == c));
+        let mut free = spare;
+        if free.len() < missing.len() {
+            // The keys typed last still have to be read with the old map.
             self.x.conn.sync().map_err(e)?;
-            self.fake(kind, spare, 0, 0)?;
-        } else {
-            self.fake(kind, spare, 0, 0)?;
-            self.x.conn.sync().map_err(e)?;
-            set(0)?;
+            std::thread::sleep(MAP_SETTLE);
+            self.borrowed.retain(|(pair, code)| {
+                let keep = next.contains(pair) || in_use.contains(code);
+                if !keep {
+                    free.push(*code);
+                }
+                keep
+            });
         }
+        for (pair, code) in missing.into_iter().zip(free) {
+            // Remembered first: a change that failed half way is given back.
+            self.borrowed.push((pair, code));
+            self.lent.insert(code, pair);
+            self.assign(code, pair)?;
+        }
+        self.x.conn.sync().map_err(e)?;
+        std::thread::sleep(MAP_SETTLE);
         Ok(())
+    }
+
+    fn press(&mut self, sym: u32) -> Result<(), String> {
+        if self.lookup(sym).is_none() {
+            // What comes after it in the line is borrowed with it.
+            let rest = match self.line.iter().position(|s| *s == sym) {
+                Some(i) => self.line.split_off(i),
+                None => vec![sym],
+            };
+            self.borrow(&rest)?;
+            self.line = rest;
+        }
+        let (code, shift) = self
+            .lookup(sym)
+            .ok_or("bad_command: no free keycode for this character")?;
+        // With Shift already held (`press shift+/`) it is not pressed again:
+        // its release would end the hold.
+        let shift_held = [0xffe1, 0xffe2].iter().any(|s| self.down.contains_key(s));
+        let shift = if shift && !shift_held {
+            Some(
+                self.map
+                    .codes(0xffe1)
+                    .first()
+                    .copied()
+                    .ok_or("the keyboard has no Shift key")?,
+            )
+        } else {
+            None
+        };
+        // Known before it goes out: a press that fails half way is let go too.
+        self.down.insert(sym, Down { code, shift });
+        if let Some(s) = shift {
+            self.key_event(s, true)?;
+        }
+        self.key_event(code, true)
+    }
+
+    fn release(&mut self, sym: u32) -> Result<(), String> {
+        // The keys that went down, whatever the layout says by now.
+        let Some(d) = self.down.get(&sym).copied() else {
+            return match self.map.find(sym, false) {
+                Some((code, _)) => self.key_event(code, false),
+                None => Ok(()),
+            };
+        };
+        self.key_event(d.code, false)?;
+        if let Some(s) = d.shift {
+            self.key_event(s, false)?;
+        }
+        self.down.remove(&sym);
+        Ok(())
+    }
+
+    fn give_back(&mut self) {
+        if self.lent.is_empty() {
+            return;
+        }
+        // The keys typed last still have to be read with the old map.
+        let _ = self.x.conn.sync();
+        std::thread::sleep(MAP_SETTLE);
+        // The user may have switched layouts since: a keycode that is theirs
+        // now stays as it is.
+        let now = self.x.key_map().ok();
+        for (code, pair) in std::mem::take(&mut self.lent) {
+            if now.as_ref().is_none_or(|m| m.carries(code, pair)) {
+                let _ = self.assign(code, [0, 0]);
+            }
+        }
+        self.borrowed.clear();
+        let _ = self.x.conn.sync();
+    }
+}
+
+impl DriveOs for XTest {
+    fn send(&mut self, op: &Op) -> Result<(), String> {
+        match op {
+            Op::Motion { x, y } => self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16),
+            Op::Button { button, press } => {
+                let kind = if *press {
+                    xproto::BUTTON_PRESS_EVENT
+                } else {
+                    xproto::BUTTON_RELEASE_EVENT
+                };
+                self.fake(kind, keysyms::x_button(*button), 0, 0)
+            }
+            Op::Scroll { x_button, count } => {
+                for _ in 0..*count {
+                    self.fake(xproto::BUTTON_PRESS_EVENT, *x_button, 0, 0)?;
+                    self.fake(xproto::BUTTON_RELEASE_EVENT, *x_button, 0, 0)?;
+                }
+                Ok(())
+            }
+            Op::Key { keysym, press: true } => self.press(*keysym),
+            Op::Key { keysym, press: false } => self.release(*keysym),
+            Op::Sleep { .. } => Ok(()),
+        }
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        self.x.conn.sync().map_err(e)
+    }
+
+    fn user_holds_modifier(&mut self, _agent: &[u32]) -> Result<bool, String> {
+        // By keycode: the Shift pressed for a capital letter is the agent's too.
+        let ours: HashSet<u8> = self
+            .down
+            .values()
+            .flat_map(|d| [Some(d.code), d.shift])
+            .flatten()
+            .collect();
+        let keys = self.x.conn.query_keymap().map_err(e)?.reply().map_err(e)?.keys;
+        Ok(keysyms::MODIFIERS
+            .iter()
+            .flat_map(|sym| self.map.codes(*sym))
+            .any(|code| !ours.contains(&code) && keys[(code / 8) as usize] & (1 << (code % 8)) != 0))
+    }
+
+    fn prepare(&mut self, wanted: &[u32]) -> Result<(), String> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        // Read for every line: the user may have switched layouts, which
+        // rewrites the map. What no longer carries our character is theirs.
+        self.map = self.x.key_map()?;
+        let map = &self.map;
+        self.lent.retain(|code, pair| map.carries(*code, *pair));
+        let lent = &self.lent;
+        self.borrowed.retain(|(_, code)| lent.contains_key(code));
+        let ours: Vec<u8> = lent.keys().copied().collect();
+        self.map.blank(&ours);
+        self.line = wanted.to_vec();
+        self.borrow(wanted)
+    }
+
+    fn user_input(&self) -> u64 {
+        self.count.get()
+    }
+
+    fn pointer(&mut self) -> Result<(f64, f64), String> {
+        self.x.pointer().map(|(x, y)| (x as f64, y as f64))
+    }
+
+    fn point_on_target(&mut self, x: f64, y: f64, target: TargetBinding) -> Result<bool, String> {
+        let at = self
+            .x
+            .conn
+            .translate_coordinates(self.x.root, self.x.root, x.floor() as i16, y.floor() as i16)
+            .map_err(e)?
+            .reply()
+            .map_err(e)?
+            .child;
+        Ok(at != x11rb::NONE && self.x.owner_of(at) == Some(target))
+    }
+
+    fn keys_on_target(&mut self, target: TargetBinding) -> Result<bool, String> {
+        Ok(self.x.active().and_then(|w| self.x.owner_of(w)) == Some(target))
+    }
+}
+
+/// XTest input for drive mode only: it moves the user's pointer and goes to
+/// the focused window. The rules are in [`crate::drive`].
+pub struct XTestInput {
+    os: XTest,
+    driver: Driver,
+}
+
+impl XTestInput {
+    pub fn new(x: X11, count: InputCount) -> Result<XTestInput, String> {
+        x.conn
+            .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
+            .map_err(e)?
+            .ok_or("the X server lacks XTest")?;
+        let map = x.key_map()?;
+        Ok(XTestInput {
+            os: XTest {
+                x,
+                count,
+                map,
+                borrowed: Vec::new(),
+                lent: HashMap::new(),
+                line: Vec::new(),
+                down: HashMap::new(),
+            },
+            driver: Driver::default(),
+        })
     }
 }
 
 impl Input for XTestInput {
     fn name(&self) -> &'static str {
         "xtest"
+    }
+
+    fn open(&mut self, name: &str) -> Result<Opened, String> {
+        crate::launcher::open(name)
     }
 
     fn post(
@@ -729,54 +1004,40 @@ impl Input for XTestInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        if self.user_holds_modifier()? {
-            return Err("bad_command: the user holds a modifier key".into());
-        }
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => {
-                    self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
-                }
-                Op::Button { button, press } => {
-                    let kind = if press {
-                        xproto::BUTTON_PRESS_EVENT
-                    } else {
-                        xproto::BUTTON_RELEASE_EVENT
-                    };
-                    self.fake(kind, keysyms::x_button(button), 0, 0)?;
-                }
-                Op::Scroll { x_button, count } => {
-                    for _ in 0..count {
-                        self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
-                        self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
-                    }
-                }
-                Op::Key { keysym, press } => self.key(keysym, press)?,
-                Op::Sleep { ms } => {
-                    self.x.conn.flush().map_err(e)?;
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                }
-            }
-        }
-        self.x.conn.sync().map_err(e)?;
+        self.driver.post(&mut self.os, events, target)?;
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.driver.held()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.driver.release(&mut self.os, false)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.driver.release(&mut self.os, true)
+    }
+}
+
+impl Drop for XTestInput {
+    fn drop(&mut self) {
+        let _ = self.driver.release(&mut self.os, true);
+        self.os.give_back();
     }
 }
 
 // ------------------------------------------------------------------ monitor
 
 /// Start the XInput2 raw-event monitor on its own connection and thread.
-pub fn start_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+pub fn start_monitor(tx: monitor::SignalTx) -> Result<(), String> {
     let x = X11::connect()?;
     let v = x.conn.xinput_xi_query_version(2, 2).map_err(e)?.reply().map_err(e)?;
     if (v.major_version, v.minor_version) < (2, 0) {
         return Err("the X server lacks XInput 2".into());
     }
-    let escape: Vec<u32> = x
-        .keycodes_for(keysyms::ESCAPE)?
-        .into_iter()
-        .map(|(c, _)| c as u32)
-        .collect();
+    let escape: Vec<u32> = x.key_map()?.codes(keysyms::ESCAPE).into_iter().map(u32::from).collect();
     let devices = x
         .conn
         .xinput_xi_query_device(0u16)

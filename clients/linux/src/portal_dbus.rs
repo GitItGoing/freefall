@@ -8,10 +8,9 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use freefall_client_core::backend::{Capture, Frame, Input};
+use freefall_client_core::backend::{Capture, Frame, Input, Opened};
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
@@ -19,6 +18,7 @@ use zbus::blocking::Connection;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
+use crate::drive::{DriveOs, Driver};
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
@@ -162,6 +162,23 @@ impl Portal {
         remote: bool,
         restore_token: Option<&str>,
     ) -> Result<(PortalSession, Option<String>), String> {
+        if remote {
+            // Said before any dialog (Hyprland and Sway have no such portal).
+            self.conn
+                .call_method(
+                    Some(DESTINATION),
+                    OBJECT,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(RD, "AvailableDeviceTypes"),
+                )
+                .map_err(|err| {
+                    format!(
+                        "this desktop lets no program use the mouse and keyboard on Wayland (no RemoteDesktop \
+                         portal), so drive mode needs an X11 session here: {err}"
+                    )
+                })?;
+        }
         let session = self.create_session(if remote { RD } else { SC })?;
         let started = self.select_and_start(&session, private, remote, restore_token);
         if started.is_err() {
@@ -224,6 +241,12 @@ impl Portal {
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private {
             portal::validate_private_source(&stream)?;
+        }
+        if remote {
+            portal::validate_devices(results.get("devices").and_then(|v| match &**v {
+                Value::U32(n) => Some(*n),
+                _ => None,
+            }))?;
         }
         let new_token = results.get("restore_token").and_then(|v| match &**v {
             Value::Str(s) => Some(s.to_string()),
@@ -514,21 +537,111 @@ impl Capture for PortalCapture {
 
 // ------------------------------------------------------------------ drive-mode input
 
-/// RemoteDesktop portal input for drive mode (the user allowed it in the
-/// compositor's dialog).
-pub struct RemoteInput {
+/// The RemoteDesktop portal behind the drive rules. A Wayland client can not
+/// ask which keys are down, where the pointer is or which window has the
+/// keyboard, so Private mode has no drive here (`lib.rs` refuses it).
+struct Remote {
     session: Rc<PortalSession>,
+    count: monitor::InputCount,
+    /// Where the last move went.
+    at: (f64, f64),
+}
+
+impl DriveOs for Remote {
+    fn send(&mut self, op: &Op) -> Result<(), String> {
+        let s = &self.session;
+        let handle = ObjectPath::from(&s.handle);
+        match op {
+            Op::Motion { x, y } => {
+                // Relative to the stream's own origin.
+                let origin = s.stream.position.unwrap_or([0, 0]);
+                s.notify(
+                    "NotifyPointerMotionAbsolute",
+                    &(
+                        &handle,
+                        Options::new(),
+                        s.stream.node,
+                        x - origin[0] as f64,
+                        y - origin[1] as f64,
+                    ),
+                )?;
+                self.at = (*x, *y);
+                Ok(())
+            }
+            Op::Button { button, press } => s.notify(
+                "NotifyPointerButton",
+                &(&handle, Options::new(), keysyms::evdev_button(*button), *press as u32),
+            ),
+            Op::Scroll { x_button, count } => {
+                let axis: u32 = if *x_button >= 6 { 1 } else { 0 };
+                let steps = if *x_button == 4 || *x_button == 6 {
+                    -(*count as i32)
+                } else {
+                    *count as i32
+                };
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
+            }
+            Op::Key { keysym, press } => s.notify(
+                "NotifyKeyboardKeysym",
+                &(&handle, Options::new(), *keysym as i32, *press as u32),
+            ),
+            Op::Sleep { .. } => Ok(()),
+        }
+    }
+
+    /// Every notify waits for the portal's reply, so nothing is in flight.
+    fn sync(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn user_holds_modifier(&mut self, _agent: &[u32]) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn user_input(&self) -> u64 {
+        self.count.get()
+    }
+
+    fn pointer(&mut self) -> Result<(f64, f64), String> {
+        Ok(self.at)
+    }
+
+    fn point_on_target(&mut self, _x: f64, _y: f64, _t: TargetBinding) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn keys_on_target(&mut self, _t: TargetBinding) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+/// RemoteDesktop portal input for drive mode (the user allowed it in the
+/// compositor's dialog). The rules are in [`crate::drive`].
+pub struct RemoteInput {
+    os: Remote,
+    driver: Driver,
 }
 
 impl RemoteInput {
-    pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+    pub fn new(session: Rc<PortalSession>, count: monitor::InputCount) -> Self {
+        RemoteInput {
+            os: Remote {
+                session,
+                count,
+                at: (0.0, 0.0),
+            },
+            driver: Driver::default(),
+        }
     }
 }
 
 impl Input for RemoteInput {
     fn name(&self) -> &'static str {
         "portal-remote-desktop"
+    }
+
+    fn open(&mut self, name: &str) -> Result<Opened, String> {
+        crate::launcher::open(name)
     }
 
     fn post(
@@ -540,42 +653,26 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
-                }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
-            }
-        }
+        self.driver.post(&mut self.os, events, target)?;
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.driver.held()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.driver.release(&mut self.os, false)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.driver.release(&mut self.os, true)
+    }
+}
+
+impl Drop for RemoteInput {
+    fn drop(&mut self) {
+        let _ = self.driver.release(&mut self.os, true);
     }
 }
 
@@ -584,7 +681,7 @@ impl Input for RemoteInput {
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
 /// activations from a thread: the keys the compositor bound. Fails when the
 /// portal backend lacks it or binds no keys.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, String> {
+pub fn start_shortcut_monitor(tx: monitor::SignalTx) -> Result<String, String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     // An unsandboxed client must name an app id on the bus before it can bind
