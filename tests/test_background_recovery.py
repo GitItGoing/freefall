@@ -17,6 +17,7 @@ import asyncio
 
 import pytest
 
+from freefall.brain.loop import Brain, BrainConfig
 from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
@@ -210,9 +211,29 @@ def test_recoverable_table_and_prompts():
     assert "cmd+space opens Spotlight" in system_prompt(platform="macos")
     app = system_prompt(platform="macos", app_client=True)
     assert "Spotlight (cmd+space)" in app and "cmd+tab switches apps" not in app
-    for platform in ("windows", "linux"):
-        assert system_prompt(platform=platform, app_client=True) == system_prompt(platform=platform)
+    assert system_prompt(platform="windows", app_client=True) == system_prompt(platform="windows")
+    linux = system_prompt(platform="linux", app_client=True)
+    assert linux.count('\nopen "Name" ') == 1 and "app search" not in linux
+    assert "copy X Y W H" not in linux and "cmd+v" not in linux
+    assert "app search" in system_prompt(platform="linux") and "\nopen " not in system_prompt(platform="linux")
+    assert system_prompt(platform="linux", app_client=True, guide=True) == system_prompt(platform="linux", guide=True)
     assert system_prompt(platform="macos", app_client=True, guide=True) == system_prompt(platform="macos", guide=True)
+
+
+@pytest.mark.parametrize(
+    "platform, app_client, private, offered",
+    [
+        ("linux", True, False, True),
+        ("linux", True, True, False),
+        ("linux", False, False, False),
+        ("macos", True, True, True),
+        ("macos", True, False, True),
+    ],
+)
+def test_open_is_offered_where_the_client_can_do_it(platform, app_client, private, offered):
+    brain = Brain.__new__(Brain)
+    brain.cfg = BrainConfig(platform=platform, app_client=app_client, private_drive=private)
+    assert brain._can_open() is offered
 
 
 async def run_tasks(ws, s, texts, via="user"):

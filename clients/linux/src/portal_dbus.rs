@@ -641,7 +641,8 @@ impl Input for RemoteInput {
     }
 
     fn open(&mut self, name: &str) -> Result<Opened, String> {
-        crate::launcher::open(name)
+        // Wayland lets no client list or raise the windows of other apps.
+        crate::launcher::open(name, &mut |_| false)
     }
 
     fn post(

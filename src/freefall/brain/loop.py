@@ -1221,6 +1221,12 @@ class Brain:
                 return Verdict("confirm", why, v.risk, v.decision_ms, v.backend, force=True)
         return v
 
+    def _can_open(self) -> bool:
+        """The prompt offers `open`. The Linux client opens only the shared
+        app in Private drive, and that one is already open."""
+        private_linux = self.cfg.private_drive and resolve_platform(self.cfg.platform) == "linux"
+        return self.cfg.app_client and not private_linux
+
     def reads_tables(self) -> bool:
         """This session reads element tables from the client (it has sent
         one), so a frame without one is a failed read."""
@@ -2189,7 +2195,7 @@ class Brain:
             guide=self.cfg.guide,
             platform=self.cfg.platform,
             language=self.cfg.language,
-            app_client=self.cfg.app_client,
+            app_client=self._can_open(),
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )

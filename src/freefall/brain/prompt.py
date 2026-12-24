@@ -136,6 +136,15 @@ OPEN_COMMAND_LINE = (
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
 
+# The Linux client opens what the desktop's app menu lists, the usual folders
+# and bare site addresses (clients/linux/src/launcher.rs); it copies no pictures.
+_LINUX_SEARCH = "- Press win (the Super key) to open the app search, ctrl+l"
+_LINUX_OPEN = """- To open an app, a folder or a web site, write open "Name" (open "Firefox", open "Downloads", open "https://example.com"), never the Super key or a click on a launcher.
+- Press ctrl+l"""
+LINUX_OPEN_COMMAND = (
+    'open "Name"               (open an app from the app menu, a folder like Downloads, or a site address without a path)\n'
+)
+
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.
 BACKGROUND_HINT = (
@@ -265,7 +274,8 @@ def system_prompt(
     """The planner prompt in the coordinate space the model writes.
 
     app_client: the Freefall app executes the lines (it has `open "Name"`):
-    on macOS the prompt lists it and stops suggesting Spotlight.
+    on macOS and Linux the prompt lists it and stops suggesting the app
+    search.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
@@ -286,6 +296,8 @@ def system_prompt(
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
+    if app_client and not guide and platform == "linux":
+        prompt = prompt.replace(_LINUX_SEARCH, _LINUX_OPEN).replace("wait MS ", LINUX_OPEN_COMMAND + "wait MS ", 1)
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":

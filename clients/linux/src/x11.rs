@@ -322,6 +322,31 @@ impl X11 {
         self.conn.sync().map_err(e)
     }
 
+    /// Bring the topmost window with one of these WM_CLASS names (lowercase)
+    /// to the front, a minimized one too, and say whether it is there. Only
+    /// windows a window manager lists count.
+    pub fn bring_forward(&self, classes: &[String]) -> bool {
+        let stacked = self.prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096);
+        let Some(w) = stacked
+            .into_iter()
+            .rev()
+            .find(|w| self.classes(*w).iter().any(|c| classes.contains(&c.to_lowercase())))
+        else {
+            return false;
+        };
+        if self.activate(w).is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.active() != Some(w) {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
     /// The pointer position in root coordinates.
     pub fn pointer(&self) -> Result<(i16, i16), String> {
         let p = self.conn.query_pointer(self.root).map_err(e)?.reply().map_err(e)?;
@@ -348,20 +373,24 @@ impl X11 {
     /// The names a window's app goes by: /proc name, executable, WM_CLASS.
     fn app_names(&self, w: &X11Window) -> Vec<String> {
         let mut names = w.pid.map(crate::proc::names).unwrap_or_default();
-        let class = self
+        names.extend(self.classes(w.id));
+        names
+    }
+
+    /// WM_CLASS: the window's instance and class name.
+    fn classes(&self, id: Window) -> Vec<String> {
+        let value = self
             .conn
-            .get_property(false, w.id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
             .ok()
             .and_then(|c| c.reply().ok())
             .map(|r| r.value)
             .unwrap_or_default();
-        names.extend(
-            class
-                .split(|b| *b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned()),
-        );
-        names
+        value
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect()
     }
 
     /// WM_NAME, the title most toolkits also set (any type, read as text).
@@ -992,7 +1021,8 @@ impl Input for XTestInput {
     }
 
     fn open(&mut self, name: &str) -> Result<Opened, String> {
-        crate::launcher::open(name)
+        let x = &self.os.x;
+        crate::launcher::open(name, &mut |classes| x.bring_forward(classes))
     }
 
     fn post(

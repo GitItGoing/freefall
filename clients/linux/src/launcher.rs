@@ -183,8 +183,34 @@ fn start(program: &str, args: &[&std::ffi::OsStr]) -> std::io::Result<Option<Exi
     Ok(None)
 }
 
-/// Open `name` and say what was opened.
-pub fn open(name: &str) -> Result<Opened, String> {
+/// What the windows of a menu entry's app may call themselves (WM_CLASS): the
+/// name the entry gives for that, its own name, and its program.
+fn window_classes(id: &str, file: &str) -> Vec<String> {
+    let main = file.split("\n[").next().unwrap_or(file);
+    let value = |key: &str| {
+        main.lines()
+            .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key))
+            .map(|(_, v)| v.trim())
+    };
+    let program = value("Exec")
+        .and_then(|e| e.split_whitespace().next())
+        .and_then(|p| p.trim_matches('"').rsplit('/').next())
+        // These start many different apps.
+        .filter(|p| !["env", "sh", "bash", "flatpak", "snap", "java"].contains(p) && !p.starts_with("python"));
+    let mut out: Vec<String> = [value("StartupWMClass"), Some(id), program]
+        .into_iter()
+        .flatten()
+        .map(str::to_lowercase)
+        .filter(|c| !c.is_empty())
+        .collect();
+    out.dedup();
+    out
+}
+
+/// Open `name` and say what was opened. An app that runs already is brought
+/// to the front instead, where `bring_forward` can: it gets the names its
+/// windows may have and says whether one of them is in front now.
+pub fn open(name: &str, bring_forward: &mut dyn FnMut(&[String]) -> bool) -> Result<Opened, String> {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
     let dirs = app_dirs(&|k| std::env::var_os(k));
     let (kind, shown, tries): (_, _, Vec<(&str, Vec<std::ffi::OsString>)>) =
@@ -192,8 +218,15 @@ pub fn open(name: &str) -> Result<Opened, String> {
             Target::Site(url) => ("url", url.clone(), vec![("xdg-open", vec![url.into()])]),
             Target::Folder(path, shown) => ("folder", shown, vec![("xdg-open", vec![path.into()])]),
             Target::App(path, shown) => {
-                // gio is part of GLib; KDE without it has gtk-launch or neither.
                 let id = path.file_stem().unwrap_or_default().to_os_string();
+                let entry = std::fs::read_to_string(&path).unwrap_or_default();
+                if bring_forward(&window_classes(&id.to_string_lossy(), &entry)) {
+                    return Ok(Opened {
+                        kind: "app",
+                        name: shown,
+                    });
+                }
+                // gio is part of GLib; KDE without it has gtk-launch or neither.
                 let gio = vec!["launch".into(), path.into_os_string()];
                 ("app", shown, vec![("gio", gio), ("gtk-launch", vec![id])])
             }
@@ -303,6 +336,30 @@ mod tests {
             assert_eq!(find(name), Err(NOT_FOUND.into()), "{name}");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_running_app_is_known_by_the_names_its_windows_use() {
+        let of = |file: &str| window_classes("org.gnome.Calculator", &format!("[Desktop Entry]\n{file}"));
+        assert_eq!(
+            of("Exec=/usr/bin/gnome-calculator %U\n"),
+            ["org.gnome.calculator", "gnome-calculator"]
+        );
+        assert_eq!(
+            of("StartupWMClass=Calc\nExec=calc\n[Desktop Action a]\nExec=other\n"),
+            ["calc", "org.gnome.calculator", "calc"]
+        );
+        // A program that starts any app names none, and neither does an action.
+        for exec in [
+            "env A=1 x",
+            "/usr/bin/flatpak run x",
+            "python3 x.py",
+            "\"/bin/sh\" -c x",
+            "",
+        ] {
+            assert_eq!(of(&format!("Exec={exec}\n")), ["org.gnome.calculator"], "{exec}");
+        }
+        assert_eq!(of("Name=x\n[Desktop Action a]\nExec=other\n"), ["org.gnome.calculator"]);
     }
 
     #[test]
