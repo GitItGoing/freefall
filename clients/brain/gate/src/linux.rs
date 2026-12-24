@@ -224,10 +224,7 @@ fn tokens(segment: &str) -> Vec<&str> {
 /// denied command on Linux.
 pub fn linux_deny(text: &str) -> bool {
     let separator = |c: char| ";&|(){}!`".contains(c) || LINE_BREAKS.contains(&c);
-    DISK_WRITE.is_search(text)
-        || text
-            .split(separator)
-            .any(|segment| segment_denied(&tokens(segment)))
+    DISK_WRITE.is_search(text) || text.split(separator).any(|segment| segment_denied(&tokens(segment)))
 }
 
 #[cfg(test)]
