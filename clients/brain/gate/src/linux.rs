@@ -78,6 +78,9 @@ const LOGINCTL_VERBS: &[&str] = &[
 const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "fish", "ash"];
 
 static ASSIGNMENT: LazyLock<PyRe> = LazyLock::new(|| PyRe::plain(r"[A-Za-z_][A-Za-z0-9_]*="));
+/// A redirection may come before the command: `2>/dev/null reboot`.
+static REDIRECTION: LazyLock<PyRe> = LazyLock::new(|| PyRe::plain(r"[0-9]*(?:>>?|<)"));
+static QUOTED_ASSIGNMENT: LazyLock<PyRe> = LazyLock::new(|| PyRe::plain(r#"[A-Za-z_][A-Za-z0-9_]*=(["'])"#));
 static WORD_ARGUMENT: LazyLock<PyRe> =
     LazyLock::new(|| PyRe::plain(r"now$|[-+/~.$<>]|[0-9]+(?:$|[:<>])|.*[/.][A-Za-z0-9_]"));
 static POWER_TARGET: LazyLock<PyRe> =
@@ -96,7 +99,25 @@ fn wrapper(name: &str) -> Option<&'static [&'static str]> {
         "exec" => Some(&["-a"]),
         "time" => Some(&["-o", "--output", "-f", "--format"]),
         "nice" => Some(&["-n", "--adjustment"]),
-        "nohup" | "eval" | "command" | "setsid" | "busybox" | "then" | "do" | "else" => Some(&[]),
+        "nohup" | "eval" | "command" | "setsid" | "busybox" => Some(&[]),
+        "then" | "do" | "else" | "if" | "elif" | "while" | "until" => Some(&[]),
+        "timeout" => Some(&["-k", "--kill-after", "-s", "--signal"]),
+        "xargs" => Some(&[
+            "-a",
+            "--arg-file",
+            "-d",
+            "--delimiter",
+            "-E",
+            "-I",
+            "-L",
+            "--max-lines",
+            "-n",
+            "--max-args",
+            "-P",
+            "--max-procs",
+            "-s",
+            "--max-chars",
+        ]),
         _ => None,
     }
 }
@@ -143,6 +164,11 @@ fn segment_denied(tokens: &[&str]) -> bool {
             i += 1;
             continue;
         }
+        if let Some(redirection) = REDIRECTION.match_(tokens[i]) {
+            // `>file` is one word, `> file` two.
+            i += if redirection[0].len() == tokens[i].len() { 2 } else { 1 };
+            continue;
+        }
         let name = tokens[i].rsplit('/').next().unwrap_or_default();
         i += 1;
         if let Some(value_options) = wrapper(name) {
@@ -152,6 +178,9 @@ fn segment_denied(tokens: &[&str]) -> bool {
             while i < tokens.len() && tokens[i].starts_with('-') {
                 i += if value_options.contains(&tokens[i]) { 2 } else { 1 };
             }
+            if name == "timeout" {
+                i += 1; // the time comes before the command
+            }
         } else if SHELLS.contains(&name) {
             // `sh -c reboot` runs its argument as a command line.
             while i < tokens.len() && SHELL_COMMAND.match_(tokens[i]).is_none() {
@@ -159,10 +188,36 @@ fn segment_denied(tokens: &[&str]) -> bool {
             }
             i += 1;
         } else {
-            return command_denied(name, &tokens[i..]);
+            return command_denied(name, tokens.get(i..).unwrap_or_default());
         }
     }
     false
+}
+
+/// `_linux_tokens`: one shell command as words, without the quotes around
+/// them and up to a comment. A quoted assignment with spaces
+/// (`A="b c" reboot`) is one word.
+fn tokens(segment: &str) -> Vec<&str> {
+    let words = split(segment);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        i += 1;
+        if word.starts_with('#') {
+            break;
+        }
+        if let Some(quoted) = QUOTED_ASSIGNMENT.match_(word)
+            && !word[quoted[0].len()..].contains(&quoted[1])
+        {
+            // Never closed: read on as separate words.
+            if let Some(close) = words[i..].iter().position(|w| w.contains(&quoted[1])) {
+                i += close + 1;
+            }
+        }
+        out.push(word.trim_matches(['"', '\'']));
+    }
+    out
 }
 
 /// `linux_deny(text)`: whether shell `text` (`normalize_for_deny`) runs a
@@ -170,14 +225,9 @@ fn segment_denied(tokens: &[&str]) -> bool {
 pub fn linux_deny(text: &str) -> bool {
     let separator = |c: char| ";&|(){}!`".contains(c) || LINE_BREAKS.contains(&c);
     DISK_WRITE.is_search(text)
-        || text.split(separator).any(|segment| {
-            let tokens: Vec<&str> = split(segment)
-                .into_iter()
-                .take_while(|t| !t.starts_with('#'))
-                .map(|t| t.trim_matches(['"', '\'']))
-                .collect();
-            segment_denied(&tokens)
-        })
+        || text
+            .split(separator)
+            .any(|segment| segment_denied(&tokens(segment)))
 }
 
 #[cfg(test)]
@@ -193,6 +243,9 @@ mod tests {
             "systemctl --force reboot",
             "bash -o pipefail -c reboot",
             "cat x >| /dev/nvme0n1",
+            "timeout 5 reboot",
+            "2>/dev/null reboot",
+            "FOO=\"a b\" reboot",
         ] {
             assert!(linux_deny(yes), "{yes}");
         }
@@ -205,6 +258,10 @@ mod tests {
             "halt all work",
             "kill -1 4242",
             "env A=1",
+            "timeout",
+            "timeout 5",
+            ">",
+            "FOO=\"a reboot b\" echo ok",
         ] {
             assert!(!linux_deny(no), "{no}");
         }

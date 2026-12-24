@@ -865,7 +865,18 @@ _LINUX_WRAPPERS: dict[str, frozenset[str]] = {
     "then": frozenset(),
     "do": frozenset(),
     "else": frozenset(),
+    "if": frozenset(),
+    "elif": frozenset(),
+    "while": frozenset(),
+    "until": frozenset(),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "xargs": frozenset(
+        "-a --arg-file -d --delimiter -E -I -L --max-lines -n --max-args -P --max-procs -s --max-chars".split()
+    ),
 }
+# A redirection may come before the command: `2>/dev/null reboot`.
+_LINUX_REDIRECTION = re.compile(r"[0-9]*(?:>>?|<)")
+_LINUX_QUOTED_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=([\"'])")
 _LINUX_HARD = frozenset("pkexec doas run0 wipefs fdisk sfdisk mkswap blkdiscard".split())
 # These are English words too: denied alone or with an argument the command
 # takes (a switch, a path, a time), not in "shutdown notes for Friday".
@@ -931,6 +942,10 @@ def _linux_segment_denied(tokens: list[str]) -> bool:
         if _LINUX_ASSIGNMENT.match(tokens[i]):
             i += 1
             continue
+        if redirection := _LINUX_REDIRECTION.match(tokens[i]):
+            # `>file` is one word, `> file` two.
+            i += 2 if redirection.end() == len(tokens[i]) else 1
+            continue
         # As the shell finds it: /usr/sbin/reboot runs reboot.
         name = tokens[i].rsplit("/", 1)[-1]
         i += 1
@@ -939,6 +954,8 @@ def _linux_segment_denied(tokens: list[str]) -> bool:
                 return False  # only says what the word would run
             while i < len(tokens) and tokens[i].startswith("-"):
                 i += 2 if tokens[i] in _LINUX_WRAPPERS[name] else 1
+            if name == "timeout":
+                i += 1  # the time comes before the command
         elif name in _LINUX_SHELLS:
             # `sh -c reboot` runs its argument as a command line.
             while i < len(tokens) and not re.match(r"-[a-zA-Z]*c", tokens[i]):
@@ -949,17 +966,33 @@ def _linux_segment_denied(tokens: list[str]) -> bool:
     return False
 
 
+def _linux_tokens(segment: str) -> list[str]:
+    """One shell command as words, without the quotes around them and up to a
+    comment. A quoted assignment with spaces (`A="b c" reboot`) is one word."""
+    words = segment.split()
+    tokens = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if word.startswith("#"):
+            break
+        quoted = _LINUX_QUOTED_ASSIGNMENT.match(word)
+        if quoted and quoted[1] not in word[quoted.end() :]:
+            # Never closed: read on as separate words. That looks to the end
+            # once per kind of quote at most, so the whole stays linear.
+            close = next((j for j in range(i, len(words)) if quoted[1] in words[j]), None)
+            i = i if close is None else close + 1
+        tokens.append(word.strip("\"'"))
+    return tokens
+
+
 def linux_deny(text: str) -> bool:
     """Whether shell `text` (normalize_for_deny) typed on a Linux client runs a denied command."""
     if _LINUX_DISK_WRITE.search(text):
         return True
     for segment in _LINUX_SEPARATOR.split(text):
-        tokens = []
-        for token in segment.split():
-            if token.startswith("#"):
-                break  # a comment
-            tokens.append(token.strip("\"'"))
-        if _linux_segment_denied(tokens):
+        if _linux_segment_denied(_linux_tokens(segment)):
             return True
     return False
 
