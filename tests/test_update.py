@@ -121,6 +121,23 @@ def test_no_build_for_platform(gh, feed_dir, key):
     assert out["status"] == "no_build"
 
 
+def test_each_linux_machine_gets_its_own_appimage(gh, feed_dir, key, tmp_path):
+    priv, keys = key
+    write_release(feed_dir, "0.3.0", {"linux-x86_64": b"x86 build", "linux-aarch64": b"arm build"}, priv)
+    for plat, data in (("linux-x86_64", b"x86 build"), ("linux-aarch64", b"arm build")):
+        found = update.check("0.2.0", plat, feed(gh, keys))
+        assert found["status"] == "available" and found["asset"]["name"] == f"Freefall-{plat}.AppImage"
+        got = update.download("0.2.0", tmp_path / plat, plat, feed(gh, keys))
+        assert Path(got["path"]).read_bytes() == data
+
+
+def test_an_x86_only_release_is_no_build_for_arm(gh, feed_dir, key):
+    """Never the other machine's file."""
+    priv, keys = key
+    write_release(feed_dir, "0.3.0", {"linux-x86_64": b"x86 build"}, priv)
+    assert update.check("0.2.0", "linux-aarch64", feed(gh, keys))["status"] == "no_build"
+
+
 # --------------------------------------------------------------- signature
 def test_invalid_signature_refused(gh, feed_dir, key):
     priv, keys = key
@@ -352,6 +369,13 @@ def test_versions():
     assert update.tag_version("v0.10.0") > update.tag_version("v0.9.9")
     assert update.platform_id("Darwin", "arm64") == "macos-arm64"
     assert update.platform_id("Darwin", "x86_64") == "darwin-x86_64"
+    for machine in ("x86_64", "AMD64"):
+        assert update.platform_id("Linux", machine) == "linux-x86_64"
+    for machine in ("aarch64", "arm64"):
+        assert update.platform_id("Linux", machine) == "linux-aarch64"
+    for machine in ("armv7l", "riscv64", "aarch64_be", "i686"):
+        assert update.platform_id("Linux", machine) not in update.PLATFORMS
+    assert set(update.PLATFORMS) == set(update.ASSET_KEYS)
 
 
 # --------------------------------------------------------------------- CLI

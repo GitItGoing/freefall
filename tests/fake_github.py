@@ -30,6 +30,7 @@ NAMES = {
     "macos-arm64": "Freefall-macOS.dmg",
     "windows-x64": "Freefall-windows-x64.msi",
     "linux-x86_64": "Freefall-linux-x86_64.AppImage",
+    "linux-aarch64": "Freefall-linux-aarch64.AppImage",
 }
 
 

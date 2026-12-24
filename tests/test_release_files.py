@@ -29,6 +29,7 @@ def make(dist: Path, names: list[str], sums: dict[str, str] | None = None) -> Pa
 RELEASE = [
     "Freefall-macOS.dmg",
     "Freefall-linux-x86_64.AppImage",
+    "Freefall-linux-aarch64.AppImage",
     "Freefall-windows-x64.msi",
     "freefall-sbom.spdx.json",
 ]
@@ -46,7 +47,14 @@ def test_one_installer_is_enough(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "extra", ["freefall-logo-light.png", "freefall-hook-talk-small.gif", "build.log", "Freefall.dmg"]
+    "extra",
+    [
+        "freefall-logo-light.png",
+        "freefall-hook-talk-small.gif",
+        "build.log",
+        "Freefall.dmg",
+        "Freefall-aarch64.AppImage",
+    ],
 )
 def test_any_other_file_fails(tmp_path, extra):
     dist = make(tmp_path / "dist", RELEASE + [extra])

@@ -55,7 +55,7 @@ MAX_REDIRECTS = 5
 GITHUB_HOSTS = frozenset(
     {"github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 )
-PLATFORMS = ("macos-arm64", "windows-x64", "linux-x86_64")
+PLATFORMS = ("macos-arm64", "windows-x64", "linux-x86_64", "linux-aarch64")
 KEYS_FILE = Path(__file__).with_name("update_keys.json")
 
 # End to end tests only (app/scripts/e2e_update.sh): a fake GitHub on this
@@ -73,6 +73,9 @@ ASSET_KEYS = {
     "macos-arm64": {"name", "sha256", "size", "team_id"},
     "windows-x64": {"name", "sha256", "size", "publisher"},
     "linux-x86_64": {"name", "sha256", "size"},
+    # Builds up to v0.3.1 refuse a manifest that names this one; they have no
+    # update key, so they never read a manifest.
+    "linux-aarch64": {"name", "sha256", "size"},
 }
 
 
@@ -245,6 +248,8 @@ def platform_id(system: str | None = None, machine: str | None = None) -> str:
         return "windows-x64"
     if system == "linux" and machine in ("x86_64", "amd64"):
         return "linux-x86_64"
+    if system == "linux" and machine in ("aarch64", "arm64"):
+        return "linux-aarch64"
     return f"{system}-{machine}"
 
 
