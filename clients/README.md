@@ -55,23 +55,24 @@ names this flag.
 | Part | X11 | Wayland |
 |---|---|---|
 | Full screen (default) | root window, RandR monitors | ScreenCast portal, monitor source, PipeWire (`pipewire` feature) |
-| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
+| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize), and since any window last moved, came or went while it waited. An app that sets no `_NET_WM_PID` (older Tk and Xt programs) is never shown | ScreenCast portal, window source (the compositor streams that one window) |
 | Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | not hidden: the portal hands over finished frames and lists no windows |
 | Accessibility | Private mode: AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only). Full-screen drive: only which text field of the app in front has the focus, see "Drive mode". Other full-screen runs never touch AT-SPI | same; the app in front is the one window that says it is active |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
 | Drive mode | XTest (refused while the user holds a modifier); using the mouse or keyboard takes over | RemoteDesktop portal; using the mouse or keyboard does not stop it; refused with `--private` |
 | Questions before risky steps | desktop notification with Allow and Deny; a yes brings the window back first | same; a yes counts only if that window is still in front |
-| Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc, on GNOME Ctrl+Super+Esc because GNOME keeps Super+Esc for itself), stops everything at once; counts only when the compositor reports the keys it bound |
+| Esc twice | XInput2 raw events; what drive mode itself presses through XTest is tagged as the agent's, other XTest input (x11vnc, Barrier, an on-screen keyboard) is the user's | GlobalShortcuts portal stop shortcut (default Super+Esc, on GNOME Ctrl+Super+Esc because GNOME keeps Super+Esc for itself), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
 ### Drive mode
 
 `--mode drive` uses the real mouse and keyboard in any app. It asks for a
 typed `yes` on every run (`--yes` does not cover it), and works only with a
-brain that this launch started, as the AppImage does. On Wayland the desktop
-then asks what to share: turn on "Allow Remote Interaction" (GNOME's name for
-it) before you share, or only the screen is shared and the run ends. Hyprland
-and Sway have no RemoteDesktop portal, so drive needs an X11 session there.
+brain that this launch started, as the AppImage does, or one whose own config
+sets `drive_allowed`. On Wayland the desktop asks what to share before that
+question: turn on "Allow Remote Interaction" (GNOME's name for it) before you
+share, or only the screen is shared and the run ends. Hyprland and Sway have
+no RemoteDesktop portal, so drive needs an X11 session there.
 
 - The brain asks before risky steps (Return in a chat, deleting, paying, a
   password). The question is a desktop notification. Only its Allow button
@@ -81,13 +82,25 @@ and Sway have no RemoteDesktop portal, so drive needs an X11 session there.
   appearing asks again.
 - For the safety check, the client asks the app in front which text field has
   the focus and reports its role and name (or the title of the dialog around
-  it), never what is in it. This turns accessibility on in that app. When the
-  app does not say, or the field is a password field, typing asks first.
+  it), never what is in it. This turns accessibility on for every app on the
+  desktop, and it stays on after the run. When the app does not say, or the
+  field is a password field, typing asks first.
+- Text: on X11 a character that the keyboard layout lacks is typed with a
+  spare key. On Wayland the desktop types only what the layout has, accent keys
+  included. The client reads the layout from Xwayland and refuses a text with
+  any other character (an emoji, a curly quote, another alphabet) before it
+  types any of it. Two cases it can not see: without Xwayland, and with
+  several layouts set up while the one in use is not the text's, such
+  characters are missing from the text.
 - `open "Name"` opens what the desktop's app menu lists, the usual folders of
-  the home folder, or a site address without a path. On X11 an app that runs
-  already comes to the front; on Wayland it may open a second window.
+  the home folder, or a site address without a path. Menu entries that log
+  out, lock or switch off are not opened. On X11 an app that runs already
+  comes to the front; on Wayland it may open a second window.
 - A drive run ends after 10 minutes unless `--seconds` says otherwise; the
   time a question is open does not count.
+
+Ctrl+C, `kill` and closing the terminal stop a run too, and let go of any key
+or button it holds (a run started with `nohup` outlives the terminal).
 
 If the Wayland stop shortcut is removed or loses its keys, its session
 closes, or the portal ends or restarts, the client prints why and stops the
