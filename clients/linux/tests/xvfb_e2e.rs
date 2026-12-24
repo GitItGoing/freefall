@@ -23,9 +23,13 @@ use freefall_client_core::safety::{EVENT_TAG, UserEventKind};
 use freefall_linux::atspi_dbus::DbusSource;
 use freefall_linux::ax::AtspiAx;
 use freefall_linux::monitor::{ChannelMonitor, InputCount};
+use freefall_linux::pixels::Canvas;
 use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _};
+use x11rb::rust_connection::RustConnection;
 
 fn enabled() -> bool {
     if std::env::var("FREEFALL_LINUX_E2E").as_deref() == Ok("1") {
@@ -57,6 +61,96 @@ fn binding(var: &str) -> TargetBinding {
         pid,
         start_time: ProcProbe.start_time(pid).expect("fixture is running"),
     }
+}
+
+/// Stops a process, and lets it go on when dropped (a failed test too).
+struct Frozen(u32);
+impl Frozen {
+    fn new(pid: u32) -> Frozen {
+        signal(pid, "-STOP");
+        Frozen(pid)
+    }
+}
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        signal(self.0, "-CONT");
+    }
+}
+
+fn signal(pid: u32, name: &str) {
+    let sent = Command::new("kill").args([name, &pid.to_string()]).status();
+    assert!(sent.is_ok_and(|s| s.success()), "kill {name} {pid}");
+}
+
+/// The Private frame, or None while no window of the target may be shown.
+fn private_canvas(c: &mut X11Capture, target: TargetBinding) -> Option<Canvas> {
+    let windows = c.windows();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    windows.iter().find(|w| w.owner == target && w.on_screen)?;
+    let plan = plan_capture(&scope, c.display_bounds(1).unwrap(), &windows).ok()?;
+    c.grab_canvas(1, &plan).ok().map(|(canvas, _)| canvas)
+}
+
+fn a_frozen_app_never_shows(target: TargetBinding) {
+    let never = |c: &mut X11Capture, when: &str| {
+        let until = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < until {
+            if let Some(canvas) = private_canvas(c, target) {
+                let red = canvas.rgb.chunks(3).filter(|p| is_red(p)).count();
+                panic!("{when}: a frame of an app that drew nothing, {red} pixels of the other app in it");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let shows = |c: &mut X11Capture, when: &str| {
+        let mut shown = None;
+        wait_for(when, || {
+            shown = private_canvas(c, target);
+            shown.is_some()
+        });
+        let red = shown.unwrap().rgb.chunks(3).filter(|p| is_red(p)).count();
+        assert_eq!(red, 0, "{when}: pixels of the other app");
+    };
+
+    let win = X11::connect()
+        .unwrap()
+        .list()
+        .into_iter()
+        .find(|w| w.pid == Some(target.pid) && w.viewable)
+        .unwrap();
+    let (conn, _) = RustConnection::connect(None).unwrap();
+    let resize = |w: i32, h: i32| {
+        let size = ConfigureWindowAux::new().width(w as u32).height(h as u32);
+        conn.configure_window(win.id, &size).unwrap().check().unwrap();
+        conn.flush().unwrap();
+    };
+
+    let mut c;
+    {
+        let _frozen = Frozen::new(target.pid);
+        c = X11Capture::new(X11::connect().unwrap(), Some(target)).unwrap();
+        never(&mut c, "just redirected");
+    }
+    shows(&mut c, "after the app went on");
+    {
+        let _frozen = Frozen::new(target.pid);
+        resize(win.rect[2] + 40, win.rect[3] + 40);
+        let now = X11::connect()
+            .unwrap()
+            .list()
+            .into_iter()
+            .find(|w| w.id == win.id)
+            .unwrap();
+        assert_eq!(now.rect[2], win.rect[2] + 40, "the window has its new size");
+        never(&mut c, "just resized");
+    }
+    shows(&mut c, "after the resized app went on");
+    resize(win.rect[2], win.rect[3]);
+    shows(&mut c, "back at its size");
 }
 
 fn is_red(p: &[u8]) -> bool {
@@ -99,6 +193,11 @@ fn xvfb_end_to_end() {
     );
     let frame = full.grab(1, &plan).unwrap();
     assert_eq!(&frame.jpeg[..2], &[0xff, 0xd8]);
+
+    // An app that cannot draw (stopped) never shows: the server fills a newly
+    // redirected or resized window with a copy of the screen, the other app
+    // on top included, and reports the whole window as changed on its own.
+    a_frozen_app_never_shows(target);
 
     // 3. Private mode: only the target's own pixels, even where the other
     //    window covers it; black everywhere else.
@@ -229,7 +328,6 @@ fn xvfb_end_to_end() {
             seconds: 20,
             yes: false,
             show_password_managers: false,
-            voice: false,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();
@@ -241,7 +339,6 @@ fn xvfb_end_to_end() {
             owner_token: None,
             confirmer: None,
             drive: None,
-            voice: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

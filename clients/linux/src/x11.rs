@@ -2,9 +2,8 @@
 //! root window, Private-mode capture from the target's own window pixmaps
 //! (Composite), XTest input for drive mode and the XInput2 monitor.
 //!
-//! Never run on real Linux by its author: built and cross-checked from macOS
-//! (`cargo check --target x86_64-unknown-linux-gnu`); the Xvfb end-to-end test
-//! (`clients/linux/scripts/e2e.sh`) exercises it on a Linux runner.
+//! The Xvfb end-to-end tests (`clients/linux/scripts/e2e.sh`) exercise it on a
+//! Linux runner.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -427,14 +426,18 @@ impl X11 {
 
 // ------------------------------------------------------------------ capture
 
+/// Windows inside one app window that are asked to repaint. More than any
+/// real app has; one that has more stays unpainted, so it is not shown.
+const MAX_EXPOSED: usize = 2000;
+
 pub struct X11Capture {
     x: X11,
     probe: ProcProbe,
     /// Private mode: the only app instance frames may be built from.
     target: Option<TargetBinding>,
-    /// Frames this capture redirected (Automatic) with their Damage object;
-    /// unredirected and destroyed on drop.
-    redirected: RefCell<HashMap<Window, u32>>,
+    /// Frames this capture redirected (Automatic) with their Damage object
+    /// and the app's own window inside; unredirected and destroyed on drop.
+    redirected: RefCell<HashMap<Window, (u32, Window)>>,
     /// Which redirected frames hold only their app's own pixels.
     paint: RefCell<PaintTracker>,
     private_ok: bool,
@@ -499,13 +502,13 @@ impl X11Capture {
                 &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
             )
             .map_err(e)?;
-            // Created after the redirect: the server's seed copy is never
-            // reported, only drawing that happens from now on.
+            // The exact parts drawn, each reported once: a bounding box would
+            // cover pixels between two drawings that nobody drew, and raw
+            // rectangles would pile up while no frame is taken.
             let damage = c.generate_id().map_err(e)?;
-            c.damage_create(damage, w.frame, damage::ReportLevel::BOUNDING_BOX)
+            c.damage_create(damage, w.frame, damage::ReportLevel::DELTA_RECTANGLES)
                 .map_err(e)?;
-            c.clear_area(true, w.id, 0, 0, 0, 0).map_err(e)?;
-            self.redirected.borrow_mut().insert(w.frame, damage);
+            self.redirected.borrow_mut().insert(w.frame, (damage, w.id));
             self.paint
                 .borrow_mut()
                 .track(w.frame, client, [geo.width as i32, geo.height as i32]);
@@ -513,10 +516,51 @@ impl X11Capture {
         Ok(())
     }
 
+    /// For each frame with a new pixmap: empty its Damage object (the server
+    /// fills it when it is made, and it reports each part only once), and have
+    /// the app draw everything again. Only reports after that count.
+    fn ask_to_repaint(&self) -> Result<(), String> {
+        let waiting = self.paint.borrow().waiting();
+        for frame in waiting {
+            let Some((damage, window)) = self.redirected.borrow().get(&frame).copied() else {
+                continue;
+            };
+            let emptied = self
+                .x
+                .conn
+                .damage_subtract(damage, x11rb::NONE, x11rb::NONE)
+                .map_err(e)?
+                .sequence_number();
+            self.expose(window)?;
+            self.paint.borrow_mut().count_from(frame, emptied);
+        }
+        Ok(())
+    }
+
+    /// Expose a window and every window inside it: clearing one leaves out the
+    /// parts its children cover, and some apps draw in children only. A window
+    /// that is gone or takes no drawing answers with an error, which means it
+    /// just stays unpainted.
+    fn expose(&self, window: Window) -> Result<(), String> {
+        let c = &self.x.conn;
+        let mut todo = vec![window];
+        let mut done = 0;
+        while let Some(w) = todo.pop() {
+            c.clear_area(true, w, 0, 0, 0, 0).map_err(e)?;
+            done += 1;
+            if done + todo.len() < MAX_EXPOSED
+                && let Ok(tree) = c.query_tree(w).map_err(e)?.reply()
+            {
+                todo.extend(tree.children);
+            }
+        }
+        Ok(())
+    }
+
     /// Apply every pending Damage, map and configure event.
     fn pump(&self) -> Result<(), String> {
         self.x.conn.sync().map_err(e)?;
-        while let Some(event) = self.x.conn.poll_for_event().map_err(e)? {
+        while let Some((event, sequence)) = self.x.conn.poll_for_event_with_sequence().map_err(e)? {
             let mut paint = self.paint.borrow_mut();
             match event {
                 Event::DamageNotify(d) => {
@@ -528,9 +572,8 @@ impl X11Capture {
                             d.area.width as i32,
                             d.area.height as i32,
                         ],
+                        sequence,
                     );
-                    // Re-arm: with a bounding-box level the next report comes only after a subtract.
-                    let _ = self.x.conn.damage_subtract(d.damage, x11rb::NONE, x11rb::NONE);
                 }
                 Event::MapNotify(m) => paint.on_map_change(m.window),
                 Event::UnmapNotify(u) => paint.on_map_change(u.window),
@@ -542,6 +585,7 @@ impl X11Capture {
                 _ => {}
             }
         }
+        self.ask_to_repaint()?;
         self.x.conn.flush().map_err(e)
     }
 
@@ -643,7 +687,7 @@ impl X11Capture {
 
 impl Drop for X11Capture {
     fn drop(&mut self) {
-        for (w, damage) in self.redirected.borrow_mut().drain() {
+        for (w, (damage, _)) in self.redirected.borrow_mut().drain() {
             let _ = self.x.conn.damage_destroy(damage);
             let _ = self
                 .x
