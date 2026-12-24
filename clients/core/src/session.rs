@@ -57,6 +57,9 @@ impl ClientConfig {
     }
 }
 
+/// The result of a line that the user's own input or a stop kept back.
+const INTERRUPTED: &str = "bad_command: interrupted by the user";
+
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
      this launch started, so nothing was sent. Another program may hold the port; close Freefall and start it again";
@@ -699,9 +702,11 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            // Taken off first: a stop seen while it is checked reports the
+            // rest of the queue, and this one reports itself.
+            self.queue.pop_front();
             let result = self.execute(&c);
             self.finished.push(result);
-            self.queue.pop_front();
         }
         self.send_results()
     }
@@ -745,6 +750,10 @@ impl<T: Transport> Client<T> {
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
+        // The brain sent this before it heard that the user took over.
+        if self.taken_over && !matches!(line, Line::Release { .. }) {
+            return Err(INTERRUPTED.into());
+        }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         // Letting go is always allowed; nothing else happens while the user
@@ -757,6 +766,7 @@ impl<T: Transport> Client<T> {
             self.approved = None;
             if let Some(confirmer) = self.confirmer.as_mut() {
                 confirmer.ready()?;
+                self.still_ours()?;
             }
         }
         if line.is_element() {
@@ -797,6 +807,10 @@ impl<T: Transport> Client<T> {
         {
             return Err(privacy::SECURE_FIELD.into());
         }
+        // Reading the focus can take seconds.
+        if into_focused_field(&line) {
+            self.still_ours()?;
+        }
         let via = self.post(&c.cmd_id, &events, target)?;
         match line {
             Line::Click { x, y, .. } | Line::Double { x, y } => {
@@ -806,6 +820,19 @@ impl<T: Transport> Client<T> {
             _ => {}
         }
         Ok(json!({ "via": via }))
+    }
+
+    /// Between a slow check and the input it was for: a stop or a takeover
+    /// meanwhile ends the line before anything of it goes out.
+    fn still_ours(&mut self) -> Result<(), String> {
+        self.poll_user()?;
+        if self.stopped {
+            return Err("bad_command: stopped by the user".into());
+        }
+        if self.taken_over {
+            return Err(INTERRUPTED.into());
+        }
+        Ok(())
     }
 
     fn post(
@@ -1083,6 +1110,8 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
+        // Reading the app's elements again can take seconds.
+        self.still_ours()?;
         // Focus moves to this element (or stays where it was if acting fails).
         self.clicked = None;
         let secure = current.role == privacy::SECURE_ROLE;
@@ -1147,7 +1176,7 @@ impl<T: Transport> Client<T> {
             cmd_id: id.clone(),
             ok: false,
             at,
-            error: Some("bad_command: interrupted by the user".into()),
+            error: Some(INTERRUPTED.into()),
             observed: None,
         }));
         let nack = InputNack {

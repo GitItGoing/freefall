@@ -400,3 +400,41 @@ fn a_brain_this_launch_did_not_start_is_named_unverified() {
         "{out:?}"
     );
 }
+
+/// What the brain really answers a drive session it does not allow, and that
+/// the run says why in words the user can act on.
+#[test]
+fn drive_with_a_brain_this_launch_did_not_start_says_so() {
+    use freefall_client_core::consent::DriveGate;
+    use freefall_client_core::runner::{Args, DRIVE_NOT_OURS, FAKE_TARGET, RunHooks, parse_args_full, run_with};
+
+    let Some(b) = brain() else { return };
+    let args = |more: &[&str]| -> Args {
+        let mut line = vec!["--brain", &b.url, "--mode", "drive"];
+        line.extend(more);
+        parse_args_full(&line.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    };
+    let hooks = |answer: Option<&'static str>| RunHooks {
+        target: FAKE_TARGET,
+        user_events: Box::new(Vec::new),
+        consent: None,
+        owner_token: None,
+        confirmer: None,
+        drive: answer.map(|a| DriveGate::new("Drive.", Box::new(move |_| Some(a.to_string())))),
+    };
+    let (backends, h) = fakes::backends(None);
+    let asked = run_with(
+        "freefall-test/0.1",
+        &args(&["--text", "hi"]),
+        backends,
+        hooks(Some("yes")),
+    );
+    assert_eq!(asked, Err(DRIVE_NOT_OURS.to_string()));
+    assert_eq!(*h.grabs.borrow(), 0);
+    // Without a request nobody is asked and nothing is refused: the run only
+    // checks the connection, as in every other mode.
+    let (backends, h) = fakes::backends(None);
+    let checked = run_with("freefall-test/0.1", &args(&[]), backends, hooks(None)).unwrap();
+    assert!(checked.iter().any(|l| l.contains("connected")), "{checked:?}");
+    assert_eq!(*h.grabs.borrow(), 0);
+}

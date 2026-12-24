@@ -275,7 +275,10 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
-    cfg.mode = a.mode;
+    // Without a request the run only checks the connection: nobody was asked
+    // about drive, and the brain refuses it without that yes.
+    let checks_only = a.mode == Mode::Drive && !a.has_request();
+    cfg.mode = if checks_only { Mode::DryRun } else { a.mode };
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -302,8 +305,9 @@ pub fn run_with_output(
         c.set_confirmer(confirmer);
     }
     let created = c.start(Duration::from_secs(5)).map_err(|e| {
-        // The brain refuses drive to a program that did not start it.
-        if c.log.iter().any(|l| l.contains("drive requires explicit app consent")) {
+        // The brain refuses drive to a program that did not start it, and
+        // says only this. The yes was sent, so it is not the consent.
+        if a.mode == Mode::Drive && !verified && e.contains("missing consent") {
             DRIVE_NOT_OURS.to_string()
         } else {
             e

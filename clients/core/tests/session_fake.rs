@@ -935,7 +935,9 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let refused = brain.expect("computer.command.results")["results"].clone();
     assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
 
-    // The brain ends the task: nothing is sent back, and Shift comes up.
+    // The next task. The brain ends it: nothing is sent back, and Shift comes up.
+    c.send_text("again").unwrap();
+    brain.expect("input.text.append");
     brain.say("computer.commands", batch);
     c.pump(T).unwrap();
     brain.expect("computer.command.results");
@@ -1568,6 +1570,70 @@ fn in_drive_a_click_between_two_commands_takes_over_but_an_answer_does_not() {
     // A click after it is a takeover again.
     c.set_user_monitor(monitor(vec![vec![CLICK]]));
     assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+}
+
+/// Reading the focus, the app's elements or the window in front takes up to
+/// seconds. What the user does in that time counts before the first key.
+#[test]
+fn a_stop_or_a_click_during_the_check_before_a_line_keeps_the_line_back() {
+    let batch = || json!([cmd("c1", "type \"a long line\""), cmd("c2", "press a")]);
+    for (during, error, scope) in [
+        (vec![esc(1.0), esc(1.2)], "bad_command: stopped by the user", "escape"),
+        (vec![CLICK], "bad_command: interrupted by the user", "user-input"),
+    ] {
+        let (mut c, mut brain, h) = drive_session();
+        *h.focus.borrow_mut() = Some(Focus {
+            secure: false,
+            field: None,
+        });
+        c.send_text("write it").unwrap();
+        brain.expect("input.text.append");
+        // Nothing when the line starts, then this while the focus is read.
+        c.set_user_monitor(monitor(vec![vec![], during]));
+        brain.say("computer.commands", json!({ "cmds": batch() }));
+        c.pump(T).unwrap();
+        // The first Esc takes over like any key, and the second is the stop.
+        let (mut heard, mut results) = (Vec::new(), Vec::new());
+        while results.len() < 2 || heard.last() != Some(&json!(scope)) {
+            let (kind, data) = brain.next();
+            match kind.as_str() {
+                "computer.input.nack" => heard.push(data["scope"].clone()),
+                "computer.command.results" => results.extend(data["results"].as_array().unwrap().clone()),
+                other => panic!("{other}: {data}"),
+            }
+        }
+        let of = |id: &str| results.iter().find(|r| r["cmd_id"] == json!(id)).unwrap()["error"].clone();
+        assert_eq!(of("c1"), json!(error));
+        assert_eq!(of("c2"), json!("bad_command: interrupted by the user"));
+        assert_eq!(results.len(), 2, "each once: {results:?}");
+        assert!(h.posted.borrow().is_empty(), "no key went out");
+    }
+}
+
+#[test]
+fn a_command_sent_before_the_brain_heard_of_the_takeover_never_runs() {
+    let (mut c, mut brain, h) = drive_session();
+    c.send_text("do it").unwrap();
+    brain.expect("input.text.append");
+    // Both arrive while the client takes a picture; the click is read first.
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "click 10 10"), cmd("c2", "open \"Notes\""), cmd("c3", "release all")]}),
+    );
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+    brain.expect("computer.input.nack");
+    c.pump(T).unwrap();
+    let r = brain.expect("computer.command.results")["results"].clone();
+    assert_eq!(r[0]["error"], json!("bad_command: interrupted by the user"));
+    assert_eq!(r[1]["error"], json!("bad_command: interrupted by the user"));
+    assert_eq!(r[2]["ok"], json!(true), "letting go is always allowed");
+    assert!(h.posted.borrow().is_empty() && h.opened.borrow().is_empty());
+    // The user's next request is a new start.
+    c.send_text("again").unwrap();
+    brain.expect("input.text.append");
+    let r = command(&mut brain, &mut c, json!([cmd("c4", "click 10 10")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }
 
 #[test]
