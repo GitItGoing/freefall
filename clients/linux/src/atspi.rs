@@ -342,8 +342,8 @@ const MAX_NAME: usize = 200;
 
 /// What has the keyboard focus in the app in front: `front` is its pid, None
 /// where only the apps know (Wayland). It looks for the element by roles and
-/// states alone, and then reads the name of that one field (or of the nearest
-/// named thing around it), never a text. An error when no focused element is
+/// states alone, and then reads the name of that one field (or of the dialog
+/// around it), never a text. An error when no focused element is
 /// found: a toolkit without accessibility, or an app too big to look through
 /// in time.
 pub fn focus(src: &mut dyn Source, front: Option<u32>) -> Result<Focus, String> {
@@ -412,7 +412,13 @@ fn field_name(src: &mut dyn Source, seen: &[(ObjRef, Option<usize>)], at: usize)
     while name.is_none()
         && let Some(i) = around
     {
-        name = src.info(&seen[i].0).ok().as_ref().and_then(named);
+        // Else the dialog it is in. Never a window or a tab: some editors
+        // name those after the first line of the text.
+        let parent = src.info(&seen[i].0).ok();
+        name = parent
+            .filter(|p| is_dialog(p.role, &p.role_name))
+            .as_ref()
+            .and_then(named);
         around = seen[i].1;
     }
     let name = name.unwrap_or_default().chars().take(MAX_NAME).collect();
@@ -1123,8 +1129,13 @@ pub mod tests {
         // The app in front is another one, or one without accessibility.
         assert!(focus(&mut b, Some(20)).is_err());
         assert!(focus(&mut b, Some(999)).is_err());
-        // A field without a name takes the one of the window around it.
+        // A field without a name does not take the window's: an editor's
+        // title can be the first line of the text.
         b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0.name = " ".into();
+        assert_eq!(focus(&mut b, Some(10)), field(""));
+        // It takes the one of a dialog around it.
+        b.nodes.get_mut(&obj(":1.5", "/w")).unwrap().0.role_name = "dialog".into();
+        b.nodes.get_mut(&obj(":1.5", "/w")).unwrap().0.role = ROLE_DIALOG;
         assert_eq!(focus(&mut b, Some(10)), field("Freefall Fixture"));
         // Two at once: no guess.
         set(&mut b, ":1.5", "/go", &[state::FOCUSED]);

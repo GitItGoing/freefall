@@ -488,7 +488,7 @@ impl<T: Transport> Client<T> {
                 frame: size,
             },
         ));
-        while self.frames.len() > KEEP_FRAMES {
+        while self.frames.len() > KEEP_FRAMES && !self.answer_pending() {
             self.frames.pop_front();
         }
         if let Some(target) = self.binding() {
@@ -519,7 +519,7 @@ impl<T: Transport> Client<T> {
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
         self.tables.push_back((table.clone(), elements.clone()));
-        while self.tables.len() > KEEP_TABLES {
+        while self.tables.len() > KEEP_TABLES && !self.answer_pending() {
             self.tables.pop_front();
         }
         self.last_table = Some((elements.clone(), size));
@@ -685,6 +685,13 @@ impl<T: Transport> Client<T> {
         self.answered = Some(Instant::now());
         self.approved = q.cmd_id.filter(|_| approved);
         self.reply(&q.confirm_id, approved, why)
+    }
+
+    /// A question is open, or its yes has not run yet. The command it is about
+    /// was planned on a frame (and table) from before it, however long the
+    /// user reads, so none is dropped meanwhile.
+    fn answer_pending(&self) -> bool {
+        self.asking.is_some() || self.approved.is_some()
     }
 
     fn close_question(&mut self) {

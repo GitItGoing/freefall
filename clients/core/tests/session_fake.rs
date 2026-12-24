@@ -1414,6 +1414,29 @@ fn the_users_answer_goes_back_and_a_yes_runs_that_one_command() {
 }
 
 #[test]
+fn a_yes_after_a_long_read_still_finds_the_picture_it_was_about() {
+    let (mut c, mut brain, _h, user) = asking_session();
+    let pictures = |c: &mut Client<MemTransport>, brain: &mut Brain| {
+        for _ in 0..40 {
+            assert!(c.capture_once().unwrap());
+            while !brain.idle() {}
+        }
+    };
+    question(&mut brain, &mut c, 1, json!(60.0));
+    pictures(&mut c, &mut brain);
+    *user.answer.borrow_mut() = Some(Ok(true));
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(true));
+    pictures(&mut c, &mut brain);
+    let r = command(&mut brain, &mut c, json!([confirmed("c1", "click 5 5")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    // With nothing left to answer, old pictures go again.
+    pictures(&mut c, &mut brain);
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "click 5 5")]));
+    assert_eq!(r[0]["error"], json!("no_frame_mapping"));
+}
+
+#[test]
 fn a_yes_is_void_when_the_window_changed() {
     let (mut c, mut brain, h, user) = asking_session();
     question(&mut brain, &mut c, 1, json!(60.0));
