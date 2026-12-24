@@ -235,7 +235,8 @@ and `freefall-brain.cmd` run by hand do not add the flag.
 
 On Linux, if `--brain URL` selects an endpoint other than the default
 `ws://127.0.0.1:8765/v1/session`, the AppImage connects the client directly.
-Start the brain at that endpoint separately.
+Start the brain at that endpoint separately. The client says that brain is
+not verified, as for any brain this launch did not start.
 
 Consent before the first frame: a run without `--text` connects, prints
 "connected, no screen sent" and exits. It sends no frame, and the client
