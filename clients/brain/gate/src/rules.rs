@@ -16,6 +16,7 @@ use crate::deny::{
     DEFENDER_REASON, ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, windows_asks,
     windows_deny_text,
 };
+use crate::linux::linux_deny;
 
 /// The client's OS (session.create `platform`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +124,34 @@ const WINDOWS_SEND_COMBOS: &[&[&str]] = &[&["control", "return"], &["option", "s
 // any command typed into it, and Win+L locks the PC. Both ask, like a send.
 const WINDOWS_SYSTEM_COMBOS: &[&[&str]] = &[&["cmd", "r"], &["cmd", "l"]];
 pub const SYSTEM_REASON: &str = "opens Run or locks the PC";
+// Linux (the Super key is `cmd`): these end the session or restart the
+// computer, which loses unsaved work, so they ask like closing a window, also
+// with confirmations off.
+const LINUX_CLOSE_COMBOS: &[&[&str]] = &[
+    &["control", "option", "delete"],
+    &["control", "option", "forwarddelete"],
+    &["control", "option", "shift", "pageup"],
+    &["control", "option", "shift", "pagedown"],
+];
+// Linux: locking the screen and switching to another virtual terminal ask
+// like Win+L.
+const LINUX_SYSTEM_COMBOS: &[&[&str]] = &[
+    &["cmd", "l"],
+    &["control", "option", "l"],
+    &["control", "option", "f1"],
+    &["control", "option", "f2"],
+    &["control", "option", "f3"],
+    &["control", "option", "f4"],
+    &["control", "option", "f5"],
+    &["control", "option", "f6"],
+    &["control", "option", "f7"],
+    &["control", "option", "f8"],
+    &["control", "option", "f9"],
+    &["control", "option", "f10"],
+    &["control", "option", "f11"],
+    &["control", "option", "f12"],
+];
+pub const LINUX_SYSTEM_REASON: &str = "locks the screen or leaves the desktop";
 // Navigation, clipboard and view combos that cannot send, delete or buy.
 const SAFE_COMBOS: &[&[&str]] = &[
     &["cmd", "l"],
@@ -266,18 +295,23 @@ impl Rules {
 
     fn close_combos(&self) -> impl Iterator<Item = &'static [&'static str]> {
         let pc: &[&[&str]] = if self.pc() { WINDOWS_CLOSE_COMBOS } else { &[] };
-        CLOSE_COMBOS.iter().chain(pc).copied()
+        let linux: &[&[&str]] = if self.platform == Platform::Linux {
+            LINUX_CLOSE_COMBOS
+        } else {
+            &[]
+        };
+        CLOSE_COMBOS.iter().chain(pc).chain(linux).copied()
     }
 
     fn send_combos(&self) -> &'static [&'static [&'static str]] {
         if self.pc() { WINDOWS_SEND_COMBOS } else { SEND_COMBOS }
     }
 
-    fn system_combos(&self) -> &'static [&'static [&'static str]] {
-        if self.platform == Platform::Windows {
-            WINDOWS_SYSTEM_COMBOS
-        } else {
-            &[]
+    fn system_combos(&self) -> (&'static [&'static [&'static str]], &'static str) {
+        match self.platform {
+            Platform::Windows => (WINDOWS_SYSTEM_COMBOS, SYSTEM_REASON),
+            Platform::Linux => (LINUX_SYSTEM_COMBOS, LINUX_SYSTEM_REASON),
+            Platform::Macos => (&[], SYSTEM_REASON),
         }
     }
 
@@ -318,8 +352,9 @@ impl Rules {
         if self.send_combos().iter().any(|c| subset(c, keys)) {
             return Some(Verdict::new(Action::Confirm, format!("sends: {combo}")));
         }
-        if self.system_combos().iter().any(|c| subset(c, keys)) {
-            return Some(Verdict::new(Action::Confirm, format!("{SYSTEM_REASON}: {combo}")));
+        let (system, reason) = self.system_combos();
+        if system.iter().any(|c| subset(c, keys)) {
+            return Some(Verdict::new(Action::Confirm, format!("{reason}: {combo}")));
         }
         None
     }
@@ -328,17 +363,18 @@ impl Rules {
     /// also reads the text joined the shell's way after a backslash before a
     /// line break (`su\` Return `do ls` is `sudo ls`).
     pub fn text_rules(&self, text: &str) -> Option<Verdict> {
+        let denied = |t: &str| {
+            let t = normalize_for_deny(t);
+            deny_text(&t) || (self.platform == Platform::Linux && linux_deny(&t))
+        };
         // An engine error while joining denies, as every deny check does.
         let joined_denied = match join_continuations(text) {
-            Some(joined) => joined != text && deny_text(&normalize_for_deny(&joined)),
+            Some(joined) => joined != text && denied(&joined),
             None => true,
         };
         // The Windows check reads the raw text: normalize_for_deny drops
         // backslashes, which are path separators on Windows.
-        if deny_text(&normalize_for_deny(text))
-            || joined_denied
-            || (self.platform == Platform::Windows && windows_deny_text(text))
-        {
+        if denied(text) || joined_denied || (self.platform == Platform::Windows && windows_deny_text(text)) {
             return Some(Verdict::new(Action::Deny, "dangerous shell text"));
         }
         let agent = starts_freefall_agent(text);

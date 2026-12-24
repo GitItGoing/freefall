@@ -72,7 +72,7 @@ def test_a_held_modifier_then_q_or_w_asks_too(monkeypatch, platform):
         ("windows", "ctrl+t"),
         ("windows", "win+e"),
         ("linux", "ctrl+l"),
-        ("linux", "super+l"),
+        ("linux", "super+e"),
     ],
 )
 def test_other_shortcuts_do_not_ask_by_rule(monkeypatch, platform, combo):

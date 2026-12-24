@@ -11,6 +11,7 @@
 pub mod agent;
 pub mod deny;
 pub mod keys;
+pub mod linux;
 #[rustfmt::skip]
 pub mod pypatterns;
 pub mod rules;
