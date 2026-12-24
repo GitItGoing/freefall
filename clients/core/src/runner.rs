@@ -375,6 +375,8 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
+    // The first turn may type at once.
+    c.report_focus()?;
     match &a.text {
         Some(text) => c.send_text(text)?,
         None => c.end_audio()?,
@@ -511,6 +513,7 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
+        c.report_focus()?;
         let event = c.pump(remaining.min(Duration::from_millis(100)))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran

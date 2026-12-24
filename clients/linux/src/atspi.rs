@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use freefall_client_core::backend::Focus;
 use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
@@ -292,26 +293,33 @@ pub fn active_frame(src: &mut dyn Source) -> Result<Option<ObjRef>, String> {
     Ok(if frames.len() == 1 { frames.pop() } else { None })
 }
 
-/// Whether the keyboard focus is on a password field of the app in front:
-/// `front` is its pid, None where only the apps know (Wayland). Reads roles
-/// and states only. An error when no focused element is found: a toolkit
-/// without accessibility, or an app too big to look through in time.
-pub fn focus_is_secure(src: &mut dyn Source, front: Option<u32>) -> Result<bool, String> {
+/// The longest field name reported.
+const MAX_NAME: usize = 200;
+
+/// What has the keyboard focus in the app in front: `front` is its pid, None
+/// where only the apps know (Wayland). It looks for the element by roles and
+/// states alone, and then reads the name of that one field (or of the nearest
+/// named thing around it), never a text. An error when no focused element is
+/// found: a toolkit without accessibility, or an app too big to look through
+/// in time.
+pub fn focus(src: &mut dyn Source, front: Option<u32>) -> Result<Focus, String> {
     let frames = active_frames(src, &mut |pid| front.is_none() || pid == front)?;
     let [frame] = frames.as_slice() else {
         return Err(format!("{} windows say they are active, not one", frames.len()));
     };
     let deadline = Instant::now() + FOCUS_TIME;
-    let mut found = false;
-    let mut nodes = 0;
-    let mut todo = vec![(frame.clone(), 0)];
-    while let Some((obj, depth)) = todo.pop() {
-        if nodes >= FOCUS_NODES || Instant::now() > deadline {
+    // Every element looked at, with the index of the one it is in.
+    let mut seen: Vec<(ObjRef, Option<usize>)> = Vec::new();
+    let mut focused: Vec<(usize, usize)> = Vec::new();
+    let mut todo = vec![(frame.clone(), None, 0)];
+    while let Some((obj, parent, depth)) = todo.pop() {
+        if seen.len() >= FOCUS_NODES || Instant::now() > deadline {
             return Err("the app in front is too big to look through for a password field".into());
         }
-        nodes += 1;
+        let me = seen.len();
+        seen.push((obj, parent));
         // An element that went away meanwhile has no focus.
-        let Ok((role, states)) = src.role_and_states(&obj) else {
+        let Ok((role, states)) = src.role_and_states(&seen[me].0) else {
             continue;
         };
         if depth > 0 && !has_state(&states, state::SHOWING) {
@@ -321,24 +329,48 @@ pub fn focus_is_secure(src: &mut dyn Source, front: Option<u32>) -> Result<bool,
             // A container can carry the state next to the field in it, so
             // one password field among them decides.
             if role == ROLE_PASSWORD_TEXT {
-                return Ok(true);
+                return Ok(Focus {
+                    secure: true,
+                    field: None,
+                });
             }
-            found = true;
+            focused.push((depth, me));
         }
-        if depth < MAX_DEPTH && role != ROLE_PASSWORD_TEXT {
-            todo.extend(
-                src.children(&obj)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|c| (c, depth + 1)),
-            );
+        if depth < MAX_DEPTH {
+            let kids = src.children(&seen[me].0).unwrap_or_default();
+            todo.extend(kids.into_iter().map(|c| (c, Some(me), depth + 1)));
         }
     }
-    if found {
-        Ok(false)
-    } else {
-        Err("the app in front does not say what has the keyboard focus".into())
+    let deepest = *focused
+        .iter()
+        .max_by_key(|(depth, _)| *depth)
+        .ok_or("the app in front does not say what has the keyboard focus")?;
+    // Two of them next to each other: no guess which one gets the keys.
+    let one = focused.iter().filter(|(depth, _)| *depth == deepest.0).count() == 1;
+    Ok(Focus {
+        secure: false,
+        field: if one { field_name(src, &seen, deepest.1) } else { None },
+    })
+}
+
+/// The role and name of a focused text field; None when it is something else.
+fn field_name(src: &mut dyn Source, seen: &[(ObjRef, Option<usize>)], at: usize) -> Option<(String, String)> {
+    let info = src.info(&seen[at].0).ok()?;
+    let (role, _) = role(&info.role_name);
+    if !matches!(role, "field" | "combobox" | "document" | "terminal") {
+        return None;
     }
+    let named = |i: &NodeInfo| some(&i.name).or_else(|| some(&i.description));
+    let mut name = named(&info);
+    let mut around = seen[at].1;
+    while name.is_none()
+        && let Some(i) = around
+    {
+        name = src.info(&seen[i].0).ok().as_ref().and_then(named);
+        around = seen[i].1;
+    }
+    let name = name.unwrap_or_default().chars().take(MAX_NAME).collect();
+    Some((role.to_string(), name))
 }
 
 struct Walk<'a> {
@@ -1005,40 +1037,62 @@ pub mod tests {
         }
     }
 
+    fn field(name: &str) -> Result<Focus, String> {
+        Ok(Focus {
+            secure: false,
+            field: Some(("field".into(), name.into())),
+        })
+    }
+
     #[test]
-    fn drive_learns_whether_the_focus_is_a_password_field_and_nothing_else() {
+    fn drive_learns_which_field_has_the_focus_and_no_text() {
         let root = "/org/a11y/atspi/accessible/root";
+        let secure = Ok(Focus {
+            secure: true,
+            field: None,
+        });
         let mut b = FakeBus::fixture();
-        assert!(
-            focus_is_secure(&mut b, Some(10)).is_err(),
-            "no window says it is active"
-        );
+        assert!(focus(&mut b, Some(10)).is_err(), "no window says it is active");
         set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        assert!(focus_is_secure(&mut b, Some(10)).is_err(), "no focused element: ask");
+        assert!(focus(&mut b, Some(10)).is_err(), "no focused element: ask");
+        assert!(b.info_reads.is_empty(), "no name is read on the way");
         set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
-        assert_eq!(focus_is_secure(&mut b, Some(10)), Ok(false));
+        assert_eq!(focus(&mut b, Some(10)), field("Name"));
+        assert_eq!(b.info_reads, [obj(":1.5", "/name")], "the name of that one field");
         assert_eq!(
-            focus_is_secure(&mut b, None),
-            Ok(false),
+            focus(&mut b, None),
+            field("Name"),
             "Wayland: the apps say who is active"
         );
         // The app in front is another one, or one without accessibility.
-        assert!(focus_is_secure(&mut b, Some(20)).is_err());
-        assert!(focus_is_secure(&mut b, Some(999)).is_err());
+        assert!(focus(&mut b, Some(20)).is_err());
+        assert!(focus(&mut b, Some(999)).is_err());
+        // A field without a name takes the one of the window around it.
+        b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0.name = " ".into();
+        assert_eq!(focus(&mut b, Some(10)), field("Freefall Fixture"));
+        // Two at once: no guess.
+        set(&mut b, ":1.5", "/go", &[state::FOCUSED]);
+        assert_eq!(focus(&mut b, Some(10)), Ok(Focus::default()));
         // A window that keeps the state next to the password field in it.
         set(&mut b, ":1.5", "/w", &[state::FOCUSED]);
         set(&mut b, ":1.5", "/pw", &[state::FOCUSED]);
-        assert_eq!(focus_is_secure(&mut b, Some(10)), Ok(true));
+        b.info_reads.clear();
+        assert_eq!(focus(&mut b, Some(10)), secure);
         assert!(
             b.text_reads.is_empty() && b.info_reads.is_empty(),
-            "roles and states only"
+            "nothing of a password field"
         );
+        // A button: Space would press it, and its name alone is not enough.
+        let mut b = FakeBus::fixture();
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE, state::FOCUSED]);
+        set(&mut b, ":1.5", "/go", &[state::FOCUSED]);
+        assert_eq!(focus(&mut b, Some(10)), Ok(Focus::default()));
         // A focused field in a hidden panel (another tab) is not in use.
         let mut b = FakeBus::fixture();
         set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
         set(&mut b, ":1.5", "/pw", &[state::FOCUSED]);
         b.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.states[0] &= !(1 << state::SHOWING);
-        assert!(focus_is_secure(&mut b, Some(10)).is_err());
+        assert!(focus(&mut b, Some(10)).is_err());
         // Two windows that both say they are active: no guess.
         let mut b = FakeBus::fixture();
         set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
@@ -1047,7 +1101,7 @@ pub mod tests {
         let kids = &mut b.nodes.get_mut(&obj(":1.9", root)).unwrap().1;
         kids.push(obj(":1.9", "/b"));
         set(&mut b, ":1.9", "/b", &[state::ACTIVE]);
-        assert!(focus_is_secure(&mut b, None).is_err());
+        assert!(focus(&mut b, None).is_err());
         assert_eq!(active_frame(&mut b).unwrap(), None);
     }
 
@@ -1059,7 +1113,7 @@ pub mod tests {
         // Every button lists itself twice: the walk would never end.
         let go = obj(":1.5", "/go");
         b.nodes.get_mut(&go).unwrap().1 = vec![go.clone(), go.clone()];
-        assert!(focus_is_secure(&mut b, Some(10)).unwrap_err().contains("too big"));
+        assert!(focus(&mut b, Some(10)).unwrap_err().contains("too big"));
         assert!(b.state_reads.len() <= FOCUS_NODES + 10);
     }
 }

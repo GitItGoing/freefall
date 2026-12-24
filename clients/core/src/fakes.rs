@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Confirmer, Frame, Input, Opened};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Confirmer, Focus, Frame, Input, Opened};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, ConfirmRequest, DisplayInfo, Mode};
@@ -103,14 +103,13 @@ pub struct FakeAccessibility {
     /// Every tree read fails with this error while it is set (a timeout, a
     /// dead AT-SPI bus).
     pub fail: Rc<RefCell<Option<String>>>,
-    /// Full screen: whether the focus is on a password field. None: the
-    /// desktop does not say.
-    pub focus_secure: Rc<RefCell<Option<bool>>>,
+    /// Drive: what has the focus. None: the desktop does not say.
+    pub focus: Rc<RefCell<Option<Focus>>>,
 }
 
 impl Accessibility for FakeAccessibility {
-    fn focus_is_secure(&mut self) -> Result<bool, String> {
-        self.focus_secure.borrow().ok_or("no focused element (fake)".into())
+    fn focus(&mut self) -> Result<Focus, String> {
+        self.focus.borrow().clone().ok_or("no focused element (fake)".into())
     }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
@@ -270,7 +269,7 @@ pub struct FakeHandles {
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
-    pub focus_secure: Rc<RefCell<Option<bool>>>,
+    pub focus: Rc<RefCell<Option<Focus>>>,
     pub opened: Rc<RefCell<Vec<String>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
@@ -305,7 +304,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),
-        focus_secure: ax.focus_secure.clone(),
+        focus: ax.focus.clone(),
         opened: input.opened.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),

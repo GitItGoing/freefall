@@ -198,7 +198,9 @@ fn drive_end_to_end() {
         &format!("{many}{many}"),
         "borrowing more keys than there are",
     );
-    assert_eq!(focus.focus_is_secure(), Ok(false), "the name field has the focus");
+    let on = focus.focus().unwrap();
+    assert_eq!(on.field, Some(("field".into(), "Name".into())));
+    assert!(!on.secure);
 
     // 2. Other layouts and Caps Lock: the same text.
     let (conn, _) = x11rb::connect(None).unwrap();
@@ -278,10 +280,11 @@ fn drive_end_to_end() {
     let v = app.wait("the stop", |v| downs(v) == 2);
     assert_eq!(mouse(&v).last().unwrap()[1], ax - 100, "let go where it began: {v}");
 
-    // 6. The password field: seen as one, by its role alone.
+    // 6. The password field: seen as one, by its role alone, without its name.
     click(&mut input, app.middle("password"));
     app.wait("the password focus", |v| v["focus"] == "Password");
-    assert_eq!(focus.focus_is_secure(), Ok(true));
+    let on = focus.focus().unwrap();
+    assert!(on.secure && on.field.is_none());
 
     // 7. Private mode: only on that app's windows, only while it is in front.
     let other = freefall_linux::proc::ProcProbe

@@ -657,6 +657,10 @@ impl Input for RemoteInput {
         Ok("hid-events")
     }
 
+    fn pointer(&mut self) -> Option<[f64; 2]> {
+        Some([self.os.at.0, self.os.at.1])
+    }
+
     fn held(&self) -> Vec<String> {
         self.driver.held()
     }

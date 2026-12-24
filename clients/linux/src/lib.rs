@@ -22,8 +22,9 @@
 //!   Action, EditableText and Component.GrabFocus, never the pointer. Password
 //!   text is never read: the field is listed by role and frame only, and only
 //!   focused by element. Full-screen sessions do not touch AT-SPI, but for
-//!   one question in drive mode, before typing: is the focus on a password
-//!   field? It reads roles and states of the app in front, no name or text.
+//!   one question in drive mode: which text field of the app in front has the
+//!   focus, and is it a password field? The answer is its role and name, for
+//!   the safety gate; no text is read.
 //! - Drive mode ([`drive`]): the real mouse and keyboard in any app, after a
 //!   typed yes on every run. The safety gate's questions are notifications
 //!   with Allow and Deny ([`confirm`]); `open` starts apps ([`launcher`]).
@@ -92,7 +93,7 @@ pub fn disclosure(a: &Args, stops: &StopMethods) -> String {
     // Drive asks the accessibility bus about the focus, which switches
     // accessibility on for every app.
     let focus = if a.mode == Mode::Drive && a.private.is_none() {
-        " Before it types, it asks the app in front whether the cursor is in a password field; it reads no names or text."
+        " For its safety check it asks the app in front which field the cursor is in: the field's name, never what is in it."
     } else {
         ""
     };

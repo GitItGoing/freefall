@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::{AxAction, Focus, Input};
 use freefall_client_core::fakes::{self, FakeConfirmer, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -1573,7 +1573,8 @@ fn drive_opens_apps_and_other_modes_do_not() {
 #[test]
 fn full_screen_drive_types_freely_unless_the_focus_is_or_may_be_a_password_field() {
     let (mut c, mut brain, h) = drive_session();
-    *h.focus_secure.borrow_mut() = Some(false);
+    let on = |secure| Focus { secure, field: None };
+    *h.focus.borrow_mut() = Some(on(false));
     let r = command(
         &mut brain,
         &mut c,
@@ -1581,8 +1582,8 @@ fn full_screen_drive_types_freely_unless_the_focus_is_or_may_be_a_password_field
     );
     assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
     let typed = h.posted.borrow().len();
-    for (n, focus) in [Some(true), None].into_iter().enumerate() {
-        *h.focus_secure.borrow_mut() = focus;
+    for (n, focus) in [Some(on(true)), None].into_iter().enumerate() {
+        *h.focus.borrow_mut() = focus.clone();
         let r = command(&mut brain, &mut c, json!([cmd(&format!("s{n}"), "type \"x\"")]));
         assert_eq!(r[0]["error"], json!("secure_field"), "{focus:?}");
     }
@@ -1590,4 +1591,46 @@ fn full_screen_drive_types_freely_unless_the_focus_is_or_may_be_a_password_field
     assert!(h.ax_reads.borrow().is_empty(), "no app's tree is read");
     let r = command(&mut brain, &mut c, json!([confirmed("y1", "type \"x\"")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+}
+
+#[test]
+fn drive_reports_the_focused_field_for_the_safety_gate() {
+    let (mut c, mut brain, h) = drive_session();
+    *h.focus.borrow_mut() = Some(Focus {
+        secure: false,
+        field: Some(("field".into(), "Message".into())),
+    });
+    c.report_focus().unwrap();
+    let state = brain.expect("client.state");
+    assert_eq!(state["ax_focus"], json!({"role": "field", "title": "Message"}));
+    assert_eq!(
+        state["drive_consent"],
+        json!(true),
+        "a report does not take the consent back"
+    );
+    c.report_focus().unwrap();
+    assert!(brain.idle(), "not on every look");
+    // After input it is read again, once the brain would believe it.
+    *h.focus.borrow_mut() = Some(Focus {
+        secure: true,
+        field: None,
+    });
+    command(&mut brain, &mut c, json!([cmd("c7", "press tab")]));
+    c.report_focus().unwrap();
+    assert!(brain.idle(), "too soon: the focus may still move");
+    std::thread::sleep(Duration::from_millis(1350));
+    c.report_focus().unwrap();
+    assert_eq!(
+        brain.expect("client.state")["ax_focus"],
+        json!({"role": "password", "title": "", "after_cmd": "c7"})
+    );
+    // The desktop does not say any more: the old answer must not stay.
+    *h.focus.borrow_mut() = None;
+    std::thread::sleep(Duration::from_millis(2050));
+    c.report_focus().unwrap();
+    assert!(brain.expect("client.state").get("ax_focus").is_none());
+    // Other modes never read it.
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.report_focus().unwrap();
+    assert!(brain.idle());
 }

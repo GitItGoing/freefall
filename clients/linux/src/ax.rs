@@ -2,7 +2,7 @@
 //! act on its elements without the pointer (Action, Component.GrabFocus,
 //! EditableText). Generic over the D-Bus seam so it is tested on any OS.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, Focus};
 use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
@@ -67,8 +67,8 @@ impl<S: Source> Accessibility for AtspiAx<S> {
 }
 
 /// Full-screen drive: no app is bound, so no tree is ever listed. The one
-/// question it answers is whether the keyboard focus is on a password field
-/// (`atspi::focus_is_secure`: roles and states, never names or text).
+/// question it answers is which text field has the keyboard focus, and
+/// whether it is a password field (`atspi::focus`: never a text).
 pub struct FocusOnly<S: Source> {
     /// Err: why the accessibility bus could not be reached.
     src: Result<S, String>,
@@ -92,9 +92,9 @@ impl<S: Source> Accessibility for FocusOnly<S> {
     fn act(&mut self, _t: TargetBinding, _e: &AxElement, _a: &AxAction) -> Result<&'static str, String> {
         Err("no_target_app".into())
     }
-    fn focus_is_secure(&mut self) -> Result<bool, String> {
+    fn focus(&mut self) -> Result<Focus, String> {
         let front = (self.front)().ok_or("no app in front is known")?;
-        atspi::focus_is_secure(self.src.as_mut().map_err(|e| e.clone())?, front)
+        atspi::focus(self.src.as_mut().map_err(|e| e.clone())?, front)
     }
 }
 
@@ -167,10 +167,10 @@ mod tests {
         let target = TargetBinding { pid: 10, start_time: 1 };
         let mut f = FocusOnly::new(Ok(FakeBus::fixture()), Box::new(|| Some(Some(10))));
         assert_eq!(f.tree(target, [0.0, 0.0, 10.0, 10.0], [10, 10]), Ok(Vec::new()));
-        assert!(f.focus_is_secure().is_err());
+        assert!(f.focus().is_err());
         let mut none = FocusOnly::new(Ok(FakeBus::fixture()), Box::new(|| None));
-        assert!(none.focus_is_secure().unwrap_err().contains("no app in front"));
+        assert!(none.focus().unwrap_err().contains("no app in front"));
         let mut dead = FocusOnly::<FakeBus>::new(Err("no bus".into()), Box::new(|| Some(None)));
-        assert_eq!(dead.focus_is_secure(), Err("no bus".into()));
+        assert_eq!(dead.focus(), Err("no bus".into()));
     }
 }

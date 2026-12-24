@@ -21,9 +21,13 @@
 //! new run by itself.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    sync::{OnceLock, atomic::AtomicU64},
+    time::Instant,
+};
 
 use crate::monitor::{Signal, SignalTx};
 
@@ -230,6 +234,8 @@ pub fn watch(path: PathBuf, signal: bool, tx: SignalTx) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::monitor::ChannelMonitor;
+    #[cfg(not(unix))]
+    use std::time::Instant;
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("freefall-stopfile-{name}-{}", std::process::id()));

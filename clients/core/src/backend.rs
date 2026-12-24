@@ -56,13 +56,23 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
-    /// Whether the keyboard focus is on a password field, in a full-screen
-    /// drive session (no bound target). Reads that one element's role and
-    /// state, never a name or text. An error, also when the desktop does not
-    /// say what has the focus, counts as a password field.
-    fn focus_is_secure(&mut self) -> Result<bool, String> {
+    /// What has the keyboard focus, in drive mode: that one element, never
+    /// its text. An error, also when the desktop does not say, counts as a
+    /// password field, and the brain asks before it types or presses Return.
+    fn focus(&mut self) -> Result<Focus, String> {
         Err("this client does not read what has the keyboard focus".into())
     }
+}
+
+/// The element with the keyboard focus.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Focus {
+    /// A password field.
+    pub secure: bool,
+    /// The normalized role and the name of a text field. None for anything
+    /// else (a button, a list): Space or Return would press it, and without
+    /// the dialog around it the safety gate could not tell what that does.
+    pub field: Option<(String, String)>,
 }
 
 /// Asks the user the safety gate's questions (`confirm.request`). The session
@@ -107,6 +117,10 @@ pub trait Input {
     /// mode only). `open_not_found` when nothing has that name.
     fn open(&mut self, _name: &str) -> Result<Opened, String> {
         Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+    /// The pointer in global points, where the backend knows it.
+    fn pointer(&mut self) -> Option<[f64; 2]> {
+        None
     }
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its

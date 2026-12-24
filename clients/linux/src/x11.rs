@@ -1008,6 +1008,11 @@ impl Input for XTestInput {
         Ok("hid-events")
     }
 
+    fn pointer(&mut self) -> Option<[f64; 2]> {
+        let (x, y) = self.os.x.pointer().ok()?;
+        Some([x as f64, y as f64])
+    }
+
     fn held(&self) -> Vec<String> {
         self.driver.held()
     }

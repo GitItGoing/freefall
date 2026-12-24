@@ -143,6 +143,10 @@ const ANSWER_GRACE: Duration = Duration::from_secs(1);
 /// How long an app gets to move the keyboard focus after the last input,
 /// before the session reads where it is.
 const FOCUS_SETTLE: Duration = Duration::from_millis(300);
+/// The brain believes a focus report only this long after the last input
+/// (its FOCUS_REPORT_LAG_S is 1.2 s), and how often it is read again.
+const FOCUS_REPORT_AFTER: Duration = Duration::from_millis(1300);
+const FOCUS_REPORT_EVERY: Duration = Duration::from_secs(2);
 /// The label that says the brain waits for `confirm.reply`.
 const WAITING_LABEL: &str = "Waiting for you";
 
@@ -224,6 +228,10 @@ pub struct Client<T: Transport> {
     taken_over: bool,
     /// When input last went out, for reading the focus after it settled.
     posted_at: Option<Instant>,
+    /// The last command that ran, and when the focus was last reported.
+    last_cmd: Option<String>,
+    reported: Option<Instant>,
+    report_every: Duration,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -269,6 +277,9 @@ impl<T: Transport> Client<T> {
             task_active: false,
             taken_over: false,
             posted_at: None,
+            last_cmd: None,
+            reported: None,
+            report_every: FOCUS_REPORT_EVERY,
             clicked: None,
             secure_focus: false,
             log: Vec::new(),
@@ -714,6 +725,7 @@ impl<T: Transport> Client<T> {
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         let outcome = self.run(c);
+        self.last_cmd = Some(c.cmd_id.clone());
         let at = self.now();
         match outcome {
             Ok(observed) => CommandResult {
@@ -870,11 +882,55 @@ impl<T: Transport> Client<T> {
         if let Some(t) = self.posted_at {
             std::thread::sleep(FOCUS_SETTLE.saturating_sub(t.elapsed()));
         }
-        self.b.ax.focus_is_secure().unwrap_or_else(|e| {
+        self.b.ax.focus().map(|f| f.secure).unwrap_or_else(|e| {
             self.log
                 .push(format!("focus read failed, counted as a password field: {e}"));
             true
         })
+    }
+
+    /// Drive mode: tell the brain's safety gate which text field has the
+    /// focus, so it asks before typing only when that is unknown or risky.
+    /// Called often; it reads the focus once it settled after the last input
+    /// (the brain waits as long before it believes a report), then now and
+    /// then, since a page can move it by itself.
+    pub fn report_focus(&mut self) -> Result<(), String> {
+        if self.cfg.mode != Mode::Drive || self.stopped || self.asking.is_some() || !self.queue.is_empty() {
+            return Ok(());
+        }
+        let since = |t: Option<Instant>| t.map_or(Duration::MAX, |t| t.elapsed());
+        let moved = self.reported.is_none_or(|r| self.posted_at.is_some_and(|p| p > r));
+        let due = if moved {
+            since(self.posted_at) >= FOCUS_REPORT_AFTER
+        } else {
+            since(self.reported) >= self.report_every
+        };
+        if !due {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let focus = self.b.ax.focus().unwrap_or_default();
+        // Reading a big page must not take the session's time.
+        self.report_every = FOCUS_REPORT_EVERY.max(start.elapsed() * 10);
+        self.reported = Some(start);
+        let field = if focus.secure {
+            Some((privacy::SECURE_ROLE.to_string(), String::new()))
+        } else {
+            focus.field
+        };
+        let [x, y] = self.b.input.pointer().unwrap_or_default();
+        let state = ClientState {
+            held: self.b.input.held(),
+            frontmost_app: None,
+            pointer: Point { x, y },
+            drive_consent: Some(self.cfg.drive_consent),
+            ax_focus: field.map(|(role, title)| AxFocus {
+                role,
+                title,
+                after_cmd: self.last_cmd.clone(),
+            }),
+        };
+        self.send(ev::CLIENT_STATE, &state)
     }
 
     /// Let go of every key and button the agent holds (drive mode), as a stop
@@ -1117,6 +1173,7 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: None,
         };
         self.send(ev::CLIENT_STATE, &state)
     }
