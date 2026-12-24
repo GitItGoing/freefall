@@ -19,6 +19,7 @@ use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState, Window,
 };
@@ -29,10 +30,11 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::drive::{DriveOs, Driver};
 use crate::input::{self, Op};
 use crate::keysyms::{self, KeyMap};
-use crate::monitor::{self, InputCount};
+use crate::monitor::{self, InputCount, Posted};
 use crate::pixels::{self, Canvas, PixelFormat};
 use crate::proc::ProcProbe;
 use crate::target::Candidate;
+use crate::wayland_keys::{Cap, Layout};
 use crate::windows::{self, Owned, PaintTracker, X11Window};
 
 fn e<E: std::fmt::Display>(err: E) -> String {
@@ -46,6 +48,9 @@ struct Atoms {
     wm_state: u32,
     wm_state_hidden: u32,
     active_window: u32,
+    net_wm_name: u32,
+    net_wm_ping: u32,
+    wm_protocols: u32,
 }
 
 /// One X connection with what every backend needs from it.
@@ -70,6 +75,9 @@ impl X11 {
             wm_state: atom(b"_NET_WM_STATE")?,
             wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
             active_window: atom(b"_NET_ACTIVE_WINDOW")?,
+            net_wm_name: atom(b"_NET_WM_NAME")?,
+            net_wm_ping: atom(b"_NET_WM_PING")?,
+            wm_protocols: atom(b"WM_PROTOCOLS")?,
         };
         Ok(X11 {
             conn,
@@ -267,6 +275,101 @@ impl X11 {
         })
     }
 
+    /// The desktop's keyboard layouts, when this is Xwayland. Which of them
+    /// is active is only told to the window with the keyboard.
+    pub fn wayland_layout(&self) -> Result<Option<Layout>, String> {
+        if self.conn.extension_information("XWAYLAND").map_err(e)?.is_none() {
+            return Ok(None);
+        }
+        self.conn.xkb_use_extension(1, 0).map_err(e)?.reply().map_err(e)?;
+        let (none, no_mods) = (xkb::MapPart::default(), xkb::VMod::default());
+        let map = self
+            .conn
+            .xkb_get_map(
+                u16::from(xkb::ID::USE_CORE_KBD),
+                xkb::MapPart::KEY_SYMS,
+                none,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                no_mods,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            .map_err(e)?
+            .reply()
+            .map_err(e)?;
+        let keys = map.map.syms_rtrn.ok_or("the X server lists no keys")?;
+        let cap = |(i, k): (usize, xkb::KeySymMap)| Cap {
+            // An X keycode is the kernel's plus 8.
+            place: i32::from(map.first_key_sym) + i as i32 - 8,
+            // The low half of group_info is how many layouts the key has.
+            layouts: k
+                .syms
+                .chunks(usize::from(k.width.max(1)))
+                .take(usize::from(k.group_info & 0x0f))
+                .map(<[u32]>::to_vec)
+                .collect(),
+        };
+        Ok(Some(Layout(keys.into_iter().enumerate().map(cap).collect())))
+    }
+
+    /// The app window around `w` that answers _NET_WM_PING, if it says so.
+    fn pingable(&self, mut w: Window) -> Option<Window> {
+        while w != self.root && w != x11rb::NONE {
+            let protocols = self.prop32(w, self.atoms.wm_protocols, AtomEnum::ATOM, 64);
+            if !protocols.is_empty() {
+                return protocols.contains(&self.atoms.net_wm_ping).then_some(w);
+            }
+            w = self.conn.query_tree(w).ok()?.reply().ok()?.parent;
+        }
+        None
+    }
+
+    /// Ask `window` whether its app is there, and wait for the answer: it
+    /// comes once the app handled every event sent to it before. False: none
+    /// within `wait`.
+    fn ping(&self, window: Window, wait: Duration) -> Result<bool, String> {
+        // Any number: the answer repeats it.
+        let id = self.conn.generate_id().map_err(e)?;
+        let listen = |mask: EventMask| -> Result<(), String> {
+            let on_root = ChangeWindowAttributesAux::new().event_mask(mask);
+            self.conn.change_window_attributes(self.root, &on_root).map_err(e)?;
+            Ok(())
+        };
+        listen(EventMask::SUBSTRUCTURE_NOTIFY)?;
+        let data = [self.atoms.net_wm_ping, id, window, 0, 0];
+        let question = xproto::ClientMessageEvent::new(32, window, self.atoms.wm_protocols, data);
+        self.conn
+            .send_event(false, window, EventMask::NO_EVENT, question)
+            .map_err(e)?;
+        self.conn.flush().map_err(e)?;
+        let deadline = Instant::now() + wait;
+        let mut answered = false;
+        while !answered && Instant::now() < deadline {
+            match self.conn.poll_for_event().map_err(e)? {
+                Some(Event::ClientMessage(m)) => {
+                    answered = m.window == self.root && m.format == 32 && m.data.as_data32()[..2] == data[..2];
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        listen(EventMask::NO_EVENT)?;
+        self.conn.sync().map_err(e)?;
+        while self.conn.poll_for_event().map_err(e)?.is_some() {}
+        Ok(answered)
+    }
+
     /// The window with the keyboard: what the window manager calls active,
     /// or, without one, the focus window. None when it is unclear.
     pub fn active(&self) -> Option<Window> {
@@ -402,6 +505,29 @@ impl X11 {
             .unwrap_or_default()
     }
 
+    /// The title as the user sees it, for a question to them: _NET_WM_NAME
+    /// (UTF-8), then WM_NAME, which is Latin-1 when its type says STRING.
+    pub fn shown_title(&self, id: Window) -> String {
+        let named = self
+            .conn
+            .get_property(false, id, self.atoms.net_wm_name, AtomEnum::ANY, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .filter(|r| !r.value.is_empty());
+        if let Some(r) = named {
+            return String::from_utf8_lossy(&r.value).into_owned();
+        }
+        self.conn
+            .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| match r.type_ == u32::from(AtomEnum::STRING) {
+                true => r.value.iter().map(|b| char::from(*b)).collect(),
+                false => String::from_utf8_lossy(&r.value).into_owned(),
+            })
+            .unwrap_or_default()
+    }
+
     /// The visible parts of password manager windows
     /// (windows::password_manager_rects). A window above covers one only
     /// when the window manager manages it (not a popup or an overlay) and
@@ -460,6 +586,18 @@ impl X11Capture {
                 .is_some();
         if target.is_some() && !private_ok {
             return Err("Private mode needs the X Composite and Damage extensions, which this X server lacks".into());
+        }
+        if target.is_some() {
+            // Every top-level window that moves, comes or goes: see
+            // `PaintTracker::on_uncovered`.
+            x.conn
+                .change_window_attributes(
+                    x.root,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+                )
+                .map_err(e)?
+                .check()
+                .map_err(e)?;
         }
         Ok(X11Capture {
             x,
@@ -562,6 +700,19 @@ impl X11Capture {
         self.x.conn.sync().map_err(e)?;
         while let Some((event, sequence)) = self.x.conn.poll_for_event_with_sequence().map_err(e)? {
             let mut paint = self.paint.borrow_mut();
+            // Sent before the server's own damage reports about it.
+            if matches!(
+                event,
+                Event::ConfigureNotify(_)
+                    | Event::MapNotify(_)
+                    | Event::UnmapNotify(_)
+                    | Event::DestroyNotify(_)
+                    | Event::ReparentNotify(_)
+                    | Event::GravityNotify(_)
+                    | Event::CirculateNotify(_)
+            ) {
+                paint.on_uncovered();
+            }
             match event {
                 Event::DamageNotify(d) => {
                     paint.on_damage(
@@ -754,6 +905,8 @@ impl Capture for X11Capture {
 /// How long apps get to read a changed keyboard map before a key of it is
 /// sent, and the last such key before the map changes back.
 const MAP_SETTLE: Duration = Duration::from_millis(80);
+/// How long a busy app may take to read what was typed.
+const APP_WAIT: Duration = Duration::from_secs(5);
 
 /// A key that is down, and the Shift pressed with it to type its character.
 #[derive(Debug, Clone, Copy)]
@@ -767,6 +920,7 @@ struct Down {
 struct XTest {
     x: X11,
     count: InputCount,
+    posted: Posted,
     map: KeyMap,
     /// Characters the layout lacks, on keycodes no key uses: the two columns
     /// of each.
@@ -781,6 +935,12 @@ struct XTest {
 
 impl XTest {
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {
+        // The monitor must know it as the agent's before it can arrive.
+        match kind {
+            xproto::KEY_PRESS_EVENT => self.posted.press(monitor::XI_RAW_KEY_PRESS, detail.into()),
+            xproto::BUTTON_PRESS_EVENT => self.posted.press(monitor::XI_RAW_BUTTON_PRESS, detail.into()),
+            _ => {}
+        }
         self.x
             .conn
             .xtest_fake_input(kind, detail, 0, self.x.root, x, y, 0)
@@ -815,11 +975,34 @@ impl XTest {
     }
 
     fn lookup(&self, sym: u32) -> Option<(u8, bool)> {
+        // The real key, whatever the layout in use: only that one is a
+        // modifier to the server.
+        if keysyms::is_modifier(sym) {
+            return self.map.modifier(sym).map(|code| (code, false));
+        }
         let text = self.typing();
         self.borrowed
             .iter()
             .find_map(|(pair, code)| Some((*code, self.map.pair_shift(*pair, sym, text)?)))
             .or_else(|| self.map.find(sym, text))
+    }
+
+    /// Wait until the app in front has read the keys typed so far: a key read
+    /// after its keycode got another character types that one. An app answers
+    /// _NET_WM_PING after all that came before it; one that does not know it
+    /// gets a moment.
+    fn keys_read(&self) -> Result<(), String> {
+        self.x.conn.sync().map_err(e)?;
+        let answered = match self.x.active().and_then(|w| self.x.pingable(w)) {
+            Some(window) => self.x.ping(window, APP_WAIT)?,
+            None => true,
+        };
+        std::thread::sleep(MAP_SETTLE);
+        if answered {
+            Ok(())
+        } else {
+            Err("bad_command: the app in front does not respond, so typing stopped".into())
+        }
     }
 
     /// Borrow keycodes for the characters of `wanted` the layout lacks, as
@@ -835,7 +1018,11 @@ impl XTest {
         let mut next: Vec<[u32; 2]> = Vec::new();
         for sym in wanted {
             let pair = keysyms::key_pair(*sym);
-            if next.len() < pool && self.map.find(*sym, text).is_none() && !next.contains(&pair) {
+            if next.len() < pool
+                && !keysyms::is_modifier(*sym)
+                && self.map.find(*sym, text).is_none()
+                && !next.contains(&pair)
+            {
                 next.push(pair);
             }
         }
@@ -851,9 +1038,7 @@ impl XTest {
         spare.retain(|c| !borrowed.iter().any(|(_, code)| code == c));
         let mut free = spare;
         if free.len() < missing.len() {
-            // The keys typed last still have to be read with the old map.
-            self.x.conn.sync().map_err(e)?;
-            std::thread::sleep(MAP_SETTLE);
+            self.keys_read()?;
             self.borrowed.retain(|(pair, code)| {
                 let keep = next.contains(pair) || in_use.contains(code);
                 if !keep {
@@ -875,6 +1060,9 @@ impl XTest {
 
     fn press(&mut self, sym: u32) -> Result<(), String> {
         if self.lookup(sym).is_none() {
+            if keysyms::is_modifier(sym) {
+                return Err("bad_command: this keyboard has no such modifier key".into());
+            }
             // What comes after it in the line is borrowed with it.
             let rest = match self.line.iter().position(|s| *s == sym) {
                 Some(i) => self.line.split_off(i),
@@ -890,13 +1078,7 @@ impl XTest {
         // its release would end the hold.
         let shift_held = [0xffe1, 0xffe2].iter().any(|s| self.down.contains_key(s));
         let shift = if shift && !shift_held {
-            Some(
-                self.map
-                    .codes(0xffe1)
-                    .first()
-                    .copied()
-                    .ok_or("the keyboard has no Shift key")?,
-            )
+            Some(self.map.modifier(0xffe1).ok_or("the keyboard has no Shift key")?)
         } else {
             None
         };
@@ -928,9 +1110,7 @@ impl XTest {
         if self.lent.is_empty() {
             return;
         }
-        // The keys typed last still have to be read with the old map.
-        let _ = self.x.conn.sync();
-        std::thread::sleep(MAP_SETTLE);
+        let _ = self.keys_read();
         // The user may have switched layouts since: a keycode that is theirs
         // now stays as it is.
         let now = self.x.key_map().ok();
@@ -1038,7 +1218,8 @@ pub struct XTestInput {
 }
 
 impl XTestInput {
-    pub fn new(x: X11, count: InputCount) -> Result<XTestInput, String> {
+    /// `posted` is shared with the monitor ([`start_monitor`]).
+    pub fn new(x: X11, count: InputCount, posted: Posted) -> Result<XTestInput, String> {
         x.conn
             .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
             .map_err(e)?
@@ -1048,6 +1229,7 @@ impl XTestInput {
             os: XTest {
                 x,
                 count,
+                posted,
                 map,
                 borrowed: Vec::new(),
                 lent: HashMap::new(),
@@ -1110,7 +1292,8 @@ impl Drop for XTestInput {
 // ------------------------------------------------------------------ monitor
 
 /// Start the XInput2 raw-event monitor on its own connection and thread.
-pub fn start_monitor(tx: monitor::SignalTx) -> Result<(), String> {
+/// `posted`: what the agent itself presses, which is not the user's.
+pub fn start_monitor(tx: monitor::SignalTx, posted: Posted) -> Result<(), String> {
     let x = X11::connect()?;
     let v = x.conn.xinput_xi_query_version(2, 2).map_err(e)?.reply().map_err(e)?;
     if (v.major_version, v.minor_version) < (2, 0) {
@@ -1162,8 +1345,10 @@ pub fn start_monitor(tx: monitor::SignalTx) -> Result<(), String> {
                     }
                     _ => None,
                 };
+                let ours = |kind, detail, source| xtest.contains(&source) && posted.is_ours(kind, detail);
                 if let Some((kind, detail, source)) = raw
-                    && let Some(u) = monitor::from_raw(kind, detail, source, &escape, &xtest, t)
+                    && let agent = if ours(kind, detail, source) { &xtest[..] } else { &[] }
+                    && let Some(u) = monitor::from_raw(kind, detail, source, &escape, agent, t)
                     && tx.send(monitor::Signal::User(u)).is_err()
                 {
                     return; // the session ended

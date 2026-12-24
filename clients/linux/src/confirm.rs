@@ -73,8 +73,9 @@ pub trait Notifier {
     /// Show it, replacing nothing; returns its id.
     fn show(&mut self, title: &str, body: &str) -> Result<u32, String>;
     fn close(&mut self, id: u32);
-    /// Buttons pressed since the last call. An error: the service went away.
-    fn pressed(&mut self) -> Result<Vec<(u32, Button)>, String>;
+    /// Buttons pressed since the last call, and when. An error: the service
+    /// went away.
+    fn pressed(&mut self) -> Result<Vec<(u32, Button, Instant)>, String>;
 }
 
 struct Open {
@@ -165,10 +166,13 @@ impl Confirmer for Notifications {
         let Some(open) = &self.open else {
             return Ok(None);
         };
-        let Some((_, button)) = pressed.into_iter().find(|(id, _)| *id == open.id) else {
+        let Some((_, button, at)) = pressed.into_iter().find(|(id, ..)| *id == open.id) else {
             return Ok(None);
         };
-        let (fast, text) = (open.shown.elapsed() < TOO_FAST, open.body.clone());
+        // When it was pressed, not when it is read: a screenshot in between
+        // must not turn an accidental click into a yes.
+        let fast = at.saturating_duration_since(open.shown) < TOO_FAST;
+        let text = open.body.clone();
         self.open = None;
         if button == Button::Deny {
             return Ok(Some(false));
@@ -240,7 +244,7 @@ mod desktop {
         proxy: Proxy<'static>,
         markup: bool,
         /// Buttons; None: the service went away, and its questions with it.
-        rx: Receiver<Option<(u32, Button)>>,
+        rx: Receiver<Option<(u32, Button, Instant)>>,
     }
 
     /// The button a signal of the service stands for. None: no answer (a
@@ -293,8 +297,8 @@ mod desktop {
                 .name("freefall-notification".into())
                 .spawn(move || {
                     for msg in signals {
-                        if let Some(b) = button(&msg)
-                            && tx.send(Some(b)).is_err()
+                        if let Some((id, b)) = button(&msg)
+                            && tx.send(Some((id, b, Instant::now()))).is_err()
                         {
                             return;
                         }
@@ -341,7 +345,7 @@ mod desktop {
             let _ = self.proxy.call::<_, _, ()>("CloseNotification", &(id,));
         }
 
-        fn pressed(&mut self) -> Result<Vec<(u32, Button)>, String> {
+        fn pressed(&mut self) -> Result<Vec<(u32, Button, Instant)>, String> {
             let mut out = Vec::new();
             loop {
                 match self.rx.try_recv() {
@@ -383,7 +387,7 @@ mod desktop {
                 .ok_or("no window has the keyboard, so an answer would not say where it goes")?;
             Ok(Front::Window {
                 id: id.to_string(),
-                title: Some(self.0.title(id)),
+                title: Some(self.0.shown_title(id)),
             })
         }
 
@@ -433,7 +437,7 @@ mod tests {
     struct Screen {
         shown: Vec<String>,
         closed: Vec<u32>,
-        pressed: Vec<(u32, Button)>,
+        pressed: Vec<(u32, Button, Instant)>,
         gone: bool,
         /// Window in front; whether another can be brought back.
         front: Option<&'static str>,
@@ -455,7 +459,7 @@ mod tests {
         fn close(&mut self, id: u32) {
             self.0.borrow_mut().closed.push(id);
         }
-        fn pressed(&mut self) -> Result<Vec<(u32, Button)>, String> {
+        fn pressed(&mut self) -> Result<Vec<(u32, Button, Instant)>, String> {
             let mut s = self.0.borrow_mut();
             if s.gone {
                 return Err("no service".into());
@@ -501,7 +505,7 @@ mod tests {
     }
 
     fn press(f: &Fake, id: u32, b: Button) {
-        f.0.borrow_mut().pressed.push((id, b));
+        f.0.borrow_mut().pressed.push((id, b, Instant::now()));
     }
 
     #[test]
@@ -533,6 +537,13 @@ mod tests {
         n.open.as_mut().unwrap().shown = Instant::now() - TOO_FAST;
         press(&f, 2, Button::Allow);
         assert_eq!(n.answer(), Ok(Some(true)));
+        // Read late, after a slow screenshot: it was still pressed too fast.
+        let (mut n, f) = asked("w1");
+        let shown = Instant::now() - 4 * TOO_FAST;
+        n.open.as_mut().unwrap().shown = shown;
+        f.0.borrow_mut().pressed.push((1, Button::Allow, shown + TOO_FAST / 2));
+        assert_eq!(n.answer(), Ok(None));
+        assert_eq!(f.0.borrow().shown.len(), 2, "shown again");
         // A no is never too fast.
         let (mut n, f) = asked("w1");
         n.open.as_mut().unwrap().shown = Instant::now();

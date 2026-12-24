@@ -2,9 +2,10 @@
 //! `RunHooks.user_events`.
 //!
 //! X11: XInput2 raw events on the root window (every key, button and motion,
-//! whatever window has focus). Events from an XTest device are the agent's
-//! own (drive mode posts through XTest), so they carry `EVENT_TAG` and the
-//! arbiter ignores them.
+//! whatever window has focus). Drive mode posts through XTest, and what it
+//! posted ([`Posted`]) carries `EVENT_TAG`, so the arbiter ignores it. Other
+//! XTest input is the user's: a remote desktop (x11vnc), a shared keyboard
+//! (Barrier) or an on-screen one sends it too.
 //!
 //! Wayland: a client can not see global keys. The GlobalShortcuts portal
 //! binds a stop shortcut the user confirms in the compositor; any activation
@@ -15,9 +16,10 @@
 //!
 //! The OS side runs on its own thread and sends here through a channel.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SendError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use freefall_client_core::safety::{EVENT_TAG, UserEvent, UserEventKind};
@@ -46,6 +48,37 @@ pub fn from_raw(evtype: u16, detail: u32, sourceid: u16, escape: &[u32], xtest: 
     };
     let tag = if xtest.contains(&sourceid) { EVENT_TAG } else { 0 };
     Some(UserEvent { kind, tag, t })
+}
+
+/// The keys and buttons drive mode pressed through XTest that the monitor has
+/// not heard of yet.
+#[derive(Debug, Clone, Default)]
+pub struct Posted(Arc<Mutex<HashMap<(u16, u32), u32>>>);
+
+impl Posted {
+    fn with<T>(&self, f: impl FnOnce(&mut HashMap<(u16, u32), u32>) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Called before the press goes out, so the monitor can not be first.
+    pub fn press(&self, evtype: u16, detail: u32) {
+        self.with(|m| *m.entry((evtype, detail)).or_default() += 1);
+    }
+
+    /// Whether this XTest event is one of them. Only a press can stop or
+    /// interrupt the agent, so any release or motion passes as its own.
+    pub fn is_ours(&self, evtype: u16, detail: u32) -> bool {
+        if !matches!(evtype, XI_RAW_KEY_PRESS | XI_RAW_BUTTON_PRESS) {
+            return true;
+        }
+        self.with(|m| match m.get_mut(&(evtype, detail)) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        })
+    }
 }
 
 /// XTest devices are named "Virtual core XTEST pointer" / "... keyboard".
@@ -425,6 +458,24 @@ mod tests {
         assert_eq!(from_raw(2, 0, 3, &esc, &[], 1.0), None);
         assert!(is_xtest_device("Virtual core XTEST keyboard"));
         assert!(!is_xtest_device("AT Translated Set 2 keyboard"));
+    }
+
+    #[test]
+    fn only_the_presses_drive_mode_posted_are_its_own() {
+        let agent = Posted::default();
+        let monitor = agent.clone();
+        assert!(!monitor.is_ours(XI_RAW_KEY_PRESS, 9), "Esc over a remote desktop");
+        agent.press(XI_RAW_KEY_PRESS, 9);
+        assert!(!monitor.is_ours(XI_RAW_KEY_PRESS, 10), "another key");
+        assert!(!monitor.is_ours(XI_RAW_BUTTON_PRESS, 9), "a button, not a key");
+        assert!(monitor.is_ours(XI_RAW_KEY_PRESS, 9));
+        assert!(!monitor.is_ours(XI_RAW_KEY_PRESS, 9), "each one once");
+        for _ in 0..2 {
+            agent.press(XI_RAW_BUTTON_PRESS, 4);
+        }
+        assert!(monitor.is_ours(XI_RAW_BUTTON_PRESS, 4) && monitor.is_ours(XI_RAW_BUTTON_PRESS, 4));
+        assert!(!monitor.is_ours(XI_RAW_BUTTON_PRESS, 4));
+        assert!(monitor.is_ours(XI_RAW_KEY_RELEASE, 9) && monitor.is_ours(XI_RAW_MOTION, 0));
     }
 
     fn kills(events: &[UserEvent], arbiter: &mut InputArbiter) -> bool {

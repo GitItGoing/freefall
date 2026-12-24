@@ -47,6 +47,7 @@ pub mod frames;
 pub mod input;
 pub mod keysyms;
 pub mod launcher;
+pub mod legacy_keysyms;
 pub mod monitor;
 pub mod pixels;
 pub mod portal;
@@ -54,6 +55,7 @@ pub mod proc;
 pub mod restore;
 pub mod stopfile;
 pub mod target;
+pub mod wayland_keys;
 pub mod windows;
 
 #[cfg(target_os = "linux")]
@@ -89,10 +91,11 @@ pub fn disclosure(a: &Args, stops: &StopMethods) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
-    // Drive asks the accessibility bus about the focus, which switches
-    // accessibility on for every app.
+    // Asking switches accessibility on for the whole desktop, and nothing
+    // switches it off again: another program may need it by then.
     let focus = if a.mode == Mode::Drive && a.private.is_none() {
-        " For its safety check it asks the app in front which field the cursor is in: the field's name, never what is in it."
+        " For its safety check it asks the app in front which field the cursor is in: the field's name, never what is in it. \
+         This turns on the desktop's accessibility setting, and it stays on."
     } else {
         ""
     };
@@ -380,7 +383,7 @@ pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::monitor::InputCount;
+    use crate::monitor::{InputCount, Posted};
     use freefall_client_core::backend::{Accessibility, AxAction, Input};
     use freefall_client_core::privacy::{AxNode, ProcessProbe};
     use freefall_client_core::protocol::AxElement;
@@ -440,7 +443,8 @@ mod linux {
                     _ => None,
                 };
                 let capture = x11::X11Capture::new(x, target)?;
-                match x11::start_monitor(tx) {
+                let posted = Posted::default();
+                match x11::start_monitor(tx, posted.clone()) {
                     Ok(()) => {
                         stops.esc_twice = true;
                         monitors.push(keys_monitor);
@@ -450,7 +454,7 @@ mod linux {
                 add_stop_file(stopfile::default_path(), true, &mut stops, &mut monitors);
                 let (monitor, monitor_error) = joined(monitors, &stops);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(x11::XTestInput::new(x11::X11::connect()?, count(&monitor))?)
+                    Box::new(x11::XTestInput::new(x11::X11::connect()?, count(&monitor), posted)?)
                 } else {
                     Box::new(input::ElementsOnly)
                 };

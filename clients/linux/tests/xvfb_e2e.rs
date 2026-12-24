@@ -22,13 +22,16 @@ use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 use freefall_client_core::safety::{EVENT_TAG, UserEventKind};
 use freefall_linux::atspi_dbus::DbusSource;
 use freefall_linux::ax::AtspiAx;
-use freefall_linux::monitor::{ChannelMonitor, InputCount};
+use freefall_linux::monitor::{ChannelMonitor, InputCount, Posted};
 use freefall_linux::pixels::Canvas;
 use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _};
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, WindowClass,
+};
+use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 fn enabled() -> bool {
@@ -151,6 +154,50 @@ fn a_frozen_app_never_shows(target: TargetBinding) {
     shows(&mut c, "after the resized app went on");
     resize(win.rect[2], win.rect[3]);
     shows(&mut c, "back at its size");
+
+    // A window that moves, and one that another window uncovers: the server
+    // reports both as changed although nobody drew.
+    let cover = conn.generate_id().unwrap();
+    let (root, [l, t, w, h]) = (conn.setup().roots[0].root, win.rect);
+    let look = CreateWindowAux::new().background_pixel(0xff0000).override_redirect(1);
+    let class = WindowClass::INPUT_OUTPUT;
+    conn.create_window(
+        0,
+        cover,
+        root,
+        l as i16,
+        t as i16,
+        w as u16 + 60,
+        h as u16 + 60,
+        0,
+        class,
+        0,
+        &look,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    conn.map_window(cover).unwrap().check().unwrap();
+    drop(c); // its pixmap goes, so the next capture gets a new one
+    {
+        let _frozen = Frozen::new(target.pid);
+        c = X11Capture::new(X11::connect().unwrap(), Some(target)).unwrap();
+        never(&mut c, "covered by the other app");
+        let to = |x: i32, y: i32| {
+            conn.configure_window(win.frame, &ConfigureWindowAux::new().x(x).y(y))
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        to(l + 30, t + 30);
+        never(&mut c, "just moved");
+        to(l, t);
+        never(&mut c, "moved back");
+        conn.unmap_window(cover).unwrap().check().unwrap();
+        never(&mut c, "just uncovered");
+    }
+    shows(&mut c, "after the uncovered app went on");
+    conn.destroy_window(cover).unwrap().check().unwrap();
 }
 
 fn is_red(p: &[u8]) -> bool {
@@ -280,9 +327,10 @@ fn xvfb_end_to_end() {
     // 6. Esc twice monitor: XInput2 raw events arrive, and XTest (agent)
     //    input is tagged so it never counts as the user's.
     let (mut monitor, tx) = ChannelMonitor::new();
-    start_monitor(tx).unwrap();
+    let posted = Posted::default();
+    start_monitor(tx, posted.clone()).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    let mut xtest = XTestInput::new(X11::connect().unwrap(), InputCount::default()).unwrap();
+    let mut xtest = XTestInput::new(X11::connect().unwrap(), InputCount::default(), posted).unwrap();
     let esc = [
         PlannedEvent::KeyDown { key: "escape".into() },
         PlannedEvent::KeyUp { key: "escape".into() },
@@ -297,6 +345,20 @@ fn xvfb_end_to_end() {
         seen.iter().all(|u| u.tag == EVENT_TAG),
         "XTest input is tagged as the agent's: {seen:?}"
     );
+    // The same key from another program that uses XTest, as x11vnc does for
+    // the user who sits at the other end.
+    let (remote, _) = RustConnection::connect(None).unwrap();
+    let escape = x.key_map().unwrap().codes(0xff1b)[0];
+    for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+        remote.xtest_fake_input(kind, escape, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    }
+    remote.flush().unwrap();
+    wait_for("the user's Escape over XTest", || {
+        monitor
+            .drain()
+            .iter()
+            .any(|u| u.kind == UserEventKind::KeyDown { escape: true } && u.tag == 0)
+    });
 
     // 7. The whole client against the real brain (fake model), Private mode.
     if let Ok(python) = std::env::var("FREEFALL_PYTHON") {

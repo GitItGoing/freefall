@@ -4,8 +4,8 @@
 //!
 //! Only what the user could pick in the desktop's own menu (its .desktop
 //! entries), the usual folders of the home folder, and bare `http(s)://host`
-//! addresses: no path or query, so nothing can be smuggled out in one. No
-//! shell is involved.
+//! addresses: no path or query, so no page text can go out in one (a host
+//! name alone can still say a little). No shell is involved.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,35 @@ pub enum Target {
 }
 
 const NOT_FOUND: &str = "open_not_found";
-const FOLDERS: [&str; 6] = ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"];
+/// The usual folders, and what user-dirs.dirs calls them: their real names are
+/// in the user's language.
+const FOLDERS: [(&str, &str); 6] = [
+    ("Desktop", "XDG_DESKTOP_DIR"),
+    ("Documents", "XDG_DOCUMENTS_DIR"),
+    ("Downloads", "XDG_DOWNLOAD_DIR"),
+    ("Music", "XDG_MUSIC_DIR"),
+    ("Pictures", "XDG_PICTURES_DIR"),
+    ("Videos", "XDG_VIDEOS_DIR"),
+];
+/// Programs a menu entry can start that log out, lock or switch off: not
+/// opening an app, and nobody is asked first.
+const LEAVES: [&str; 15] = [
+    "cinnamon-session-quit",
+    "gnome-session-quit",
+    "halt",
+    "loginctl",
+    "lxde-logout",
+    "lxqt-leave",
+    "lxsession-logout",
+    "mate-session-save",
+    "pkill",
+    "poweroff",
+    "reboot",
+    "shutdown",
+    "systemctl",
+    "xfce4-session-logout",
+    "xflock4",
+];
 /// How long a starter gets to fail before it counts as started: `gio launch`
 /// returns at once, `xdg-open` can live as long as the browser.
 const START_WAIT: Duration = Duration::from_millis(1500);
@@ -57,25 +85,70 @@ fn app_dirs(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The user's folders: the English name, and where it is.
+fn folders(home: &Path, user_dirs: &str) -> Vec<(&'static str, PathBuf)> {
+    let set = |key: &str| {
+        let value = user_dirs
+            .lines()
+            .filter_map(|l| l.trim().split_once('='))
+            .rfind(|(k, _)| *k == key)?
+            .1
+            .trim()
+            .trim_matches('"');
+        let path = match value.strip_prefix("$HOME") {
+            Some(rest) => home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(value),
+        };
+        path.is_absolute().then_some(path)
+    };
+    FOLDERS
+        .iter()
+        .map(|(name, key)| (*name, set(key).unwrap_or_else(|| home.join(name))))
+        // Set to the home folder itself: the user has no such folder.
+        .filter(|(_, path)| path.components().ne(home.components()))
+        .collect()
+}
+
+/// The keys and values of an entry itself, not of its extra actions. A
+/// comment may come before it.
+fn entry_keys(file: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut inside = false;
+    file.lines().filter_map(move |line| {
+        if line.starts_with('[') {
+            inside = line.trim() == "[Desktop Entry]";
+            return None;
+        }
+        let (key, value) = line.split_once('=').filter(|_| inside)?;
+        Some((key.trim(), value.trim()))
+    })
+}
+
+/// The program an Exec line starts, without its folder.
+fn exec_program(exec: &str) -> Option<&str> {
+    exec.split_whitespace()
+        .next()
+        .and_then(|p| p.trim_matches('"').rsplit('/').next())
+}
+
 /// The names one menu entry answers to, the shown one first. None for an
-/// entry the menu does not show or that needs a terminal.
-fn entry_names(id: &str, file: &str) -> Option<Vec<String>> {
+/// entry the menu of this desktop (`XDG_CURRENT_DESKTOP`) does not show, that
+/// needs a terminal, or that ends the session.
+fn entry_names(id: &str, file: &str, desktop: &str) -> Option<Vec<String>> {
+    let here = |list: &str| {
+        list.split(';')
+            .any(|d| !d.is_empty() && desktop.split(':').any(|n| n == d))
+    };
     let mut shown = None;
     let mut others = vec![id.to_string()];
     others.extend(id.rsplit('.').next().map(String::from));
-    let mut inside = false;
-    for line in file.lines() {
-        if line.starts_with('[') {
-            inside = line.trim() == "[Desktop Entry]";
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=').filter(|_| inside) else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim() {
+    for (key, value) in entry_keys(file) {
+        match key {
             "NoDisplay" | "Hidden" | "Terminal" if value == "true" => return None,
             "Type" if value != "Application" => return None,
+            "OnlyShowIn" if !here(value) => return None,
+            "NotShowIn" if here(value) => return None,
+            "Categories" if value.split(';').any(|c| c.eq_ignore_ascii_case("X-Leave")) => return None,
+            "Exec" if exec_program(value).is_some_and(|p| LEAVES.contains(&p)) => return None,
             "Name" => shown = Some(value.to_string()),
             // The model reads the screen in the user's language.
             k if k.starts_with("Name[") || k == "GenericName" => others.push(value.to_string()),
@@ -87,7 +160,12 @@ fn entry_names(id: &str, file: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-pub fn resolve(name: &str, dirs: &[PathBuf], home: Option<&Path>) -> Result<Target, String> {
+pub fn resolve(
+    name: &str,
+    dirs: &[PathBuf],
+    folders: &[(&'static str, PathBuf)],
+    desktop: &str,
+) -> Result<Target, String> {
     let name = name.trim();
     if name.contains("://") {
         return bare_site(name)
@@ -119,7 +197,10 @@ pub fn resolve(name: &str, dirs: &[PathBuf], home: Option<&Path>) -> Result<Targ
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let Some(names) = std::fs::read_to_string(&path).ok().and_then(|f| entry_names(&id, &f)) else {
+            let Some(names) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|f| entry_names(&id, &f, desktop))
+            else {
                 continue;
             };
             let exact = names[0].to_lowercase() == wanted;
@@ -133,13 +214,19 @@ pub fn resolve(name: &str, dirs: &[PathBuf], home: Option<&Path>) -> Result<Targ
     if let Some((_, app)) = best {
         return Ok(app);
     }
-    if let (Some(home), Some(folder)) = (home, FOLDERS.iter().find(|f| f.to_lowercase() == wanted)) {
-        let path = home.join(folder);
-        if path.is_dir() {
-            return Ok(Target::Folder(path, folder.to_string()));
-        }
-    }
-    Err(NOT_FOUND.into())
+    // By the name it has on this computer, or the English one.
+    let real = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    folders
+        .iter()
+        .find(|(_, path)| real(path).to_lowercase() == wanted)
+        .or_else(|| folders.iter().find(|(name, _)| name.to_lowercase() == wanted))
+        .filter(|(_, path)| path.is_dir())
+        .map(|(_, path)| Target::Folder(path.clone(), real(path)))
+        .ok_or_else(|| NOT_FOUND.into())
 }
 
 /// Whether an environment variable must not reach a started app: the token
@@ -184,20 +271,19 @@ fn start(program: &str, args: &[&std::ffi::OsStr]) -> std::io::Result<Option<Exi
 }
 
 /// What the windows of a menu entry's app may call themselves (WM_CLASS): the
-/// name the entry gives for that, its own name, and its program.
+/// name the entry gives for that and its own name. Its program only when the
+/// entry gives none and starts it with nothing but the file to open: with
+/// other arguments (`steam steam://rungameid/1`, `chrome --app-id=x`) the
+/// program's windows are not this app's.
 fn window_classes(id: &str, file: &str) -> Vec<String> {
-    let main = file.split("\n[").next().unwrap_or(file);
-    let value = |key: &str| {
-        main.lines()
-            .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key))
-            .map(|(_, v)| v.trim())
-    };
+    let value = |key: &str| entry_keys(file).find(|(k, _)| *k == key).map(|(_, v)| v);
+    let class = value("StartupWMClass").filter(|c| !c.is_empty());
     let program = value("Exec")
-        .and_then(|e| e.split_whitespace().next())
-        .and_then(|p| p.trim_matches('"').rsplit('/').next())
+        .filter(|e| class.is_none() && e.split_whitespace().skip(1).all(|a| a.starts_with('%')))
+        .and_then(exec_program)
         // These start many different apps.
         .filter(|p| !["env", "sh", "bash", "flatpak", "snap", "java"].contains(p) && !p.starts_with("python"));
-    let mut out: Vec<String> = [value("StartupWMClass"), Some(id), program]
+    let mut out: Vec<String> = [class, Some(id), program]
         .into_iter()
         .flatten()
         .map(str::to_lowercase)
@@ -213,8 +299,18 @@ fn window_classes(id: &str, file: &str) -> Vec<String> {
 pub fn open(name: &str, bring_forward: &mut dyn FnMut(&[String]) -> bool) -> Result<Opened, String> {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
     let dirs = app_dirs(&|k| std::env::var_os(k));
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(home.as_ref()?.join(".config")));
+    // Without the file the folders have their English names.
+    let user_dirs = config
+        .and_then(|c| std::fs::read_to_string(c.join("user-dirs.dirs")).ok())
+        .unwrap_or_default();
+    let folders = home.as_deref().map(|h| folders(h, &user_dirs)).unwrap_or_default();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let (kind, shown, tries): (_, _, Vec<(&str, Vec<std::ffi::OsString>)>) =
-        match resolve(name, &dirs, home.as_deref())? {
+        match resolve(name, &dirs, &folders, &desktop)? {
             Target::Site(url) => ("url", url.clone(), vec![("xdg-open", vec![url.into()])]),
             Target::Folder(path, shown) => ("folder", shown, vec![("xdg-open", vec![path.into()])]),
             Target::App(path, shown) => {
@@ -251,7 +347,7 @@ mod tests {
 
     #[test]
     fn only_bare_sites() {
-        let site = |u: &str| resolve(u, &[], None);
+        let site = |u: &str| resolve(u, &[], &[], "");
         assert_eq!(
             site("https://youtube.com"),
             Ok(Target::Site("https://youtube.com".into()))
@@ -305,7 +401,8 @@ mod tests {
         fs::write(system.join("broken.desktop"), [0xff, 0xfe, 0x00]).unwrap();
         fs::create_dir_all(root.join("Downloads")).unwrap();
         let dirs = [mine, system.clone(), root.join("missing")];
-        let find = |n: &str| resolve(n, &dirs, Some(&root));
+        let folders = folders(&root, "");
+        let find = |n: &str| resolve(n, &dirs, &folders, "");
         let calc = Target::App(system.join("org.gnome.Calculator.desktop"), "Calculator".into());
         for name in ["Calculator", "calculadora", "org.gnome.calculator", " calculator "] {
             assert_eq!(find(name).as_ref(), Ok(&calc), "{name}");
@@ -339,6 +436,53 @@ mod tests {
     }
 
     #[test]
+    fn folders_have_the_users_own_names() {
+        let root = std::env::temp_dir().join(format!("freefall-folders-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Téléchargements")).unwrap();
+        fs::create_dir_all(root.join("Music")).unwrap();
+        let text = "# XDG_DOWNLOAD_DIR=\"$HOME/old\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n\
+                    XDG_DESKTOP_DIR=\"$HOME/\"\nXDG_VIDEOS_DIR=\"relative\"\nXDG_PICTURES_DIR=\"/nowhere/Bilder\"\nbroken\n";
+        let folders = folders(&root, text);
+        let find = |n: &str| resolve(n, &[], &folders, "");
+        let downloads = Target::Folder(root.join("Téléchargements"), "Téléchargements".into());
+        assert_eq!(find("Downloads").as_ref(), Ok(&downloads));
+        assert_eq!(find("téléchargements").as_ref(), Ok(&downloads));
+        assert!(find("Music").is_ok(), "not in the file: its English name");
+        assert_eq!(find("Desktop"), Err(NOT_FOUND.into()), "the home folder itself");
+        for gone in ["Videos", "Pictures", "Bilder", "old", ""] {
+            assert_eq!(find(gone), Err(NOT_FOUND.into()), "{gone}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn entries_of_another_desktop_or_that_end_the_session_are_not_apps() {
+        let shown = |file: &str, desktop: &str| {
+            entry_names(
+                "x",
+                &format!("#!/usr/bin/env xdg-open\n[Desktop Entry]\nName=X\n{file}\n"),
+                desktop,
+            )
+            .is_some()
+        };
+        assert!(shown("Exec=x", ""));
+        assert!(shown("OnlyShowIn=XFCE;GNOME;", "ubuntu:GNOME"));
+        assert!(!shown("OnlyShowIn=XFCE;", "ubuntu:GNOME"));
+        assert!(!shown("OnlyShowIn=XFCE;", ""));
+        assert!(!shown("NotShowIn=KDE;GNOME", "ubuntu:GNOME"));
+        assert!(shown("NotShowIn=KDE;", "") && shown("NotShowIn=", "GNOME"));
+        for leaves in [
+            "Exec=xfce4-session-logout",
+            "Exec=/usr/bin/lxqt-leave --reboot",
+            "Exec=\"/usr/bin/systemctl\" poweroff",
+            "Exec=x\nCategories=System;X-LEAVE;",
+        ] {
+            assert!(!shown(leaves, "XFCE"), "{leaves}");
+        }
+    }
+
+    #[test]
     fn a_running_app_is_known_by_the_names_its_windows_use() {
         let of = |file: &str| window_classes("org.gnome.Calculator", &format!("[Desktop Entry]\n{file}"));
         assert_eq!(
@@ -347,8 +491,21 @@ mod tests {
         );
         assert_eq!(
             of("StartupWMClass=Calc\nExec=calc\n[Desktop Action a]\nExec=other\n"),
-            ["calc", "org.gnome.calculator", "calc"]
+            ["calc", "org.gnome.calculator"]
         );
+        assert_eq!(
+            window_classes("a", "#!/usr/bin/env xdg-open\n\n[Desktop Entry]\nExec=b %f\n"),
+            ["a", "b"],
+            "a comment first"
+        );
+        // One program that shows many apps: its other windows are not this one.
+        for shared in [
+            "Exec=steam steam://rungameid/1",
+            "Exec=/opt/google/chrome/google-chrome --app-id=abc",
+            "StartupWMClass=org.gnome.Calculator\nExec=soffice",
+        ] {
+            assert_eq!(of(&format!("{shared}\n")), ["org.gnome.calculator"], "{shared}");
+        }
         // A program that starts any app names none, and neither does an action.
         for exec in [
             "env A=1 x",

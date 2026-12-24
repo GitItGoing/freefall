@@ -383,15 +383,26 @@ pub fn focus(src: &mut dyn Source, front: Option<u32>) -> Result<Focus, String> 
     let mut seen: Vec<(ObjRef, Option<usize>)> = Vec::new();
     let mut focused: Vec<(usize, usize)> = Vec::new();
     let mut todo = vec![(frame.clone(), None, 0)];
+    // A part that could not be read may hold the password field itself.
+    let mut unread = None;
     while let Some((obj, parent, depth)) = todo.pop() {
         if seen.len() >= FOCUS_NODES || Instant::now() > deadline {
             return Err("the app in front is too big to look through for a password field".into());
         }
         let me = seen.len();
         seen.push((obj, parent));
-        // An element that went away meanwhile has no focus.
-        let Ok((role, states)) = src.role_and_states(&seen[me].0) else {
-            continue;
+        // Asked twice: an element that just went away is not a part of the
+        // app that can not be read.
+        let state = match src.role_and_states(&seen[me].0) {
+            Err(_) => src.role_and_states(&seen[me].0),
+            ok => ok,
+        };
+        let (role, states) = match state {
+            Ok(s) => s,
+            Err(why) => {
+                unread = Some(why);
+                continue;
+            }
         };
         if depth > 0 && !has_state(&states, state::SHOWING) {
             continue;
@@ -407,10 +418,15 @@ pub fn focus(src: &mut dyn Source, front: Option<u32>) -> Result<Focus, String> 
             }
             focused.push((depth, me));
         }
-        if depth < MAX_DEPTH {
-            let kids = src.children(&seen[me].0).unwrap_or_default();
-            todo.extend(kids.into_iter().map(|c| (c, Some(me), depth + 1)));
+        match src.children(&seen[me].0) {
+            Ok(kids) if kids.is_empty() => {}
+            Ok(_) if depth >= MAX_DEPTH => unread = Some("it is nested too deep".into()),
+            Ok(kids) => todo.extend(kids.into_iter().map(|c| (c, Some(me), depth + 1))),
+            Err(why) => unread = Some(why),
         }
+    }
+    if let Some(why) = unread {
+        return Err(format!("a part of the app in front could not be read: {why}"));
     }
     let deepest = *focused
         .iter()
@@ -425,16 +441,20 @@ pub fn focus(src: &mut dyn Source, front: Option<u32>) -> Result<Focus, String> 
 }
 
 /// The role and name of a focused text field; None when it is something else.
+/// A terminal is reported as a field: the safety gate asks before Return in a
+/// field, and in a terminal Return runs the command.
 fn field_name(src: &mut dyn Source, seen: &[(ObjRef, Option<usize>)], at: usize) -> Option<(String, String)> {
     let info = src.info(&seen[at].0).ok()?;
     let role = match role(known_name(info.role, &info.role_name)).0 {
-        role @ ("field" | "combobox" | "terminal") => role,
+        role @ ("field" | "combobox") => role,
+        "terminal" => "field",
         // A page of a word processor, a text area a web page made itself.
         _ if has_state(&info.states, state::EDITABLE) => "field",
         _ => return None,
     };
-    let named = |i: &NodeInfo| some(&i.name).or_else(|| some(&i.description));
-    let mut name = named(&info);
+    // Its name only. LibreOffice puts the text of a paragraph in the
+    // description, and Qt names a drop-down list after the chosen entry.
+    let mut name = some(&info.name).filter(|_| role != "combobox" || has_state(&info.states, state::EDITABLE));
     let mut around = seen[at].1;
     while name.is_none()
         && let Some(i) = around
@@ -444,8 +464,7 @@ fn field_name(src: &mut dyn Source, seen: &[(ObjRef, Option<usize>)], at: usize)
         let parent = src.info(&seen[i].0).ok();
         name = parent
             .filter(|p| is_dialog(p.role, &p.role_name))
-            .as_ref()
-            .and_then(named);
+            .and_then(|p| some(&p.name).or_else(|| some(&p.description)));
         around = seen[i].1;
     }
     let name = name.unwrap_or_default().chars().take(MAX_NAME).collect();
@@ -1283,6 +1302,31 @@ pub mod tests {
         set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
         set(&mut b, ":1.5", "/go", &[state::FOCUSED, state::EDITABLE]);
         assert!(matches!(focus(&mut b, Some(10)), Ok(Focus { field: Some((r, _)), .. }) if r == "field"));
+        // A terminal: Return runs the command there, as in any field.
+        b.nodes.get_mut(&obj(":1.5", "/go")).unwrap().0.role_name = "terminal".into();
+        assert!(matches!(focus(&mut b, Some(10)), Ok(Focus { field: Some((r, _)), .. }) if r == "field"));
+        // LibreOffice describes a paragraph with its text: not a name.
+        let mut b = FakeBus::fixture();
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
+        set(&mut b, ":1.5", "/name", &[state::FOCUSED, state::EDITABLE]);
+        let info = &mut b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0;
+        info.name = String::new();
+        info.description = "Dear Ada, the diagnosis".into();
+        assert_eq!(focus(&mut b, Some(10)), field(""));
+        // A drop-down list is named after what is chosen in it, unless one
+        // can type in it.
+        let info = &mut b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0;
+        (info.role_name, info.name) = ("combo box".into(), "Divorced".into());
+        info.description = String::new();
+        let combo = |name: &str| {
+            Ok(Focus {
+                secure: false,
+                field: Some(("combobox".into(), name.into())),
+            })
+        };
+        assert_eq!(focus(&mut b, Some(10)), combo("Divorced"), "editable: a real name");
+        b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0.states[0] &= !(1 << state::EDITABLE);
+        assert_eq!(focus(&mut b, Some(10)), combo(""));
         // A button: Space would press it, and its name alone is not enough.
         let mut b = FakeBus::fixture();
         set(&mut b, ":1.5", "/w", &[state::ACTIVE, state::FOCUSED]);
@@ -1304,6 +1348,30 @@ pub mod tests {
         set(&mut b, ":1.9", "/b", &[state::ACTIVE]);
         assert!(focus(&mut b, None).is_err());
         assert_eq!(active_frame(&mut b).unwrap(), None);
+    }
+
+    #[test]
+    fn a_part_that_can_not_be_read_may_hold_the_password_field() {
+        let mut b = FakeBus::fixture();
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
+        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
+        assert_eq!(focus(&mut b, Some(10)), field("Name"));
+        let kids = &mut b.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1;
+        kids.push(obj(":1.5", "/ghost"));
+        assert!(focus(&mut b, Some(10)).unwrap_err().contains("could not be read"));
+        // The password field itself was found all the same.
+        set(&mut b, ":1.5", "/pw", &[state::FOCUSED]);
+        assert!(focus(&mut b, Some(10)).unwrap().secure);
+        // So may a part below the depth it looks at.
+        let mut b = FakeBus::fixture();
+        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
+        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
+        let deep = |i: usize| obj(":1.5", &format!("/deep{i}"));
+        for i in 0..=MAX_DEPTH {
+            b.add(deep(i), "panel", 39, "", [0, 0, 10, 10], vec![deep(i + 1)], None);
+        }
+        b.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.push(deep(0));
+        assert!(focus(&mut b, Some(10)).unwrap_err().contains("too deep"));
     }
 
     #[test]

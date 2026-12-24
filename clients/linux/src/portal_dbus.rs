@@ -23,10 +23,12 @@ use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use crate::drive::{DriveOs, Driver};
 use crate::input::{self, Op};
 use crate::keysyms;
+use crate::legacy_keysyms::layout_keysym;
 use crate::monitor;
 use crate::pixels::{self, Canvas};
 use crate::portal::{self, DESTINATION, OBJECT, Stream};
 use crate::restore;
+use crate::wayland_keys::{self, Key, Layout, Stroke};
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("portal: {err}")
@@ -568,6 +570,74 @@ struct Remote {
     count: monitor::InputCount,
     /// Where the last move went.
     at: (f64, f64),
+    /// The keyboard layouts, read for every line that types; None: unknown.
+    layout: Option<Layout>,
+    /// The keys that are down, and how each went out.
+    down: Vec<(u32, Key)>,
+}
+
+impl Remote {
+    /// How `sym` goes out now. A shortcut goes by the key's place where that
+    /// is safe; without a known layout everything goes as it is.
+    fn stroke(&self, sym: u32) -> Result<Stroke, String> {
+        let Some(layout) = &self.layout else {
+            return Ok(Key::Keysym(layout_keysym(sym)).into());
+        };
+        let shortcut = |k: &u32| keysyms::is_modifier(*k) && !matches!(k, 0xffe1 | 0xffe2);
+        if self.down.iter().any(|(k, _)| shortcut(k))
+            && let Some(key) = layout.shortcut(sym)
+        {
+            return Ok(key.into());
+        }
+        layout.stroke(sym).ok_or_else(|| wayland_keys::NOT_ON_LAYOUT.into())
+    }
+
+    fn key(&self, key: Key, press: bool) -> Result<(), String> {
+        let handle = ObjectPath::from(&self.session.handle);
+        let send = |method: &str, key: i32| {
+            self.session
+                .notify(method, &(&handle, Options::new(), key, press as u32))
+        };
+        match key {
+            // The compositor looks for the key that has this keysym in the
+            // active layout, and says nothing when there is none.
+            Key::Keysym(sym) => send("NotifyKeyboardKeysym", sym as i32),
+            Key::Place(code, hold) => {
+                if press {
+                    hold.iter()
+                        .flatten()
+                        .try_for_each(|m| send("NotifyKeyboardKeycode", *m))?;
+                    return send("NotifyKeyboardKeycode", code);
+                }
+                // Each one is let go, also when another fails.
+                let up = send("NotifyKeyboardKeycode", code);
+                let ups = hold.iter().flatten().map(|m| send("NotifyKeyboardKeycode", *m));
+                ups.fold(up, Result::and)
+            }
+        }
+    }
+
+    fn press(&mut self, sym: u32) -> Result<(), String> {
+        let stroke = self.stroke(sym)?;
+        if let Some(accent) = stroke.accent {
+            let down = self.key(accent, true);
+            self.key(accent, false).and(down)?;
+        }
+        // Known before it goes out, so a press that fails is let go.
+        self.down.push((sym, stroke.key));
+        self.key(stroke.key, true)
+    }
+
+    fn release(&mut self, sym: u32) -> Result<(), String> {
+        // As it went down, whatever the layout says by now.
+        let at = self.down.iter().rposition(|(k, _)| *k == sym);
+        let key = at.map_or(Key::Keysym(layout_keysym(sym)), |i| self.down[i].1);
+        self.key(key, false)?;
+        if let Some(i) = at {
+            self.down.remove(i);
+        }
+        Ok(())
+    }
 }
 
 impl DriveOs for Remote {
@@ -604,10 +674,8 @@ impl DriveOs for Remote {
                 };
                 s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
             }
-            Op::Key { keysym, press } => s.notify(
-                "NotifyKeyboardKeysym",
-                &(&handle, Options::new(), *keysym as i32, *press as u32),
-            ),
+            Op::Key { keysym, press: true } => self.press(*keysym),
+            Op::Key { keysym, press: false } => self.release(*keysym),
             Op::Sleep { .. } => Ok(()),
         }
     }
@@ -619,6 +687,23 @@ impl DriveOs for Remote {
 
     fn user_holds_modifier(&mut self, _agent: &[u32]) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// Before anything goes out: a character that no key types is an error,
+    /// not a gap in the text.
+    fn prepare(&mut self, wanted: &[u32]) -> Result<(), String> {
+        if !wanted.iter().any(|k| keysyms::keysym_char(*k).is_some()) {
+            return Ok(());
+        }
+        self.layout = wayland_keys::read();
+        let missing = |l: &Layout| wanted.iter().filter(|k| l.stroke(**k).is_none()).count();
+        match self.layout.as_ref().map_or(0, missing) {
+            0 => Ok(()),
+            n => Err(format!(
+                "{} ({n} of them, such as an emoji, a curly quote or another alphabet)",
+                wayland_keys::NOT_ON_LAYOUT
+            )),
+        }
     }
 
     fn user_input(&self) -> u64 {
@@ -652,6 +737,8 @@ impl RemoteInput {
                 session,
                 count,
                 at: (0.0, 0.0),
+                layout: None,
+                down: Vec::new(),
             },
             driver: Driver::default(),
         }

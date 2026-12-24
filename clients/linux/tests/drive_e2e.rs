@@ -21,13 +21,14 @@ use freefall_linux::atspi_dbus::DbusSource;
 use freefall_linux::ax::FocusOnly;
 use freefall_linux::confirm::{Desktop, Notifications, X11Windows};
 use freefall_linux::drive;
-use freefall_linux::monitor::{ChannelMonitor, Signal};
+use freefall_linux::monitor::{ChannelMonitor, Posted, Signal};
 use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, XTestInput};
 use serde_json::Value;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
 use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::wrapper::ConnectionExt as _;
 
 struct Fixture {
     child: Child,
@@ -168,7 +169,7 @@ fn drive_end_to_end() {
 
     let (monitor, user) = ChannelMonitor::new();
     let keyboard = x.key_map().unwrap();
-    let mut input = XTestInput::new(X11::connect().unwrap(), monitor.input_count()).unwrap();
+    let mut input = XTestInput::new(X11::connect().unwrap(), monitor.input_count(), Posted::default()).unwrap();
     let mut focus = FocusOnly::new(DbusSource::connect(), {
         let x = X11::connect().unwrap();
         Box::new(move || x.active_app().map(|a| Some(a.pid)))
@@ -198,6 +199,30 @@ fn drive_end_to_end() {
         &format!("{many}{many}"),
         "borrowing more keys than there are",
     );
+    // The same while the app stops, again and again, for longer than it takes
+    // to use all spare keys up: it reads the keys late, but as they were.
+    let pid = target.pid.to_string();
+    let signal = |name: &str| assert!(Command::new("kill").args([name, &pid]).status().unwrap().success());
+    clear(&mut input);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..4 {
+                signal("-STOP");
+                std::thread::sleep(Duration::from_millis(1500));
+                signal("-CONT");
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        go(&mut input, &format!("type {}", serde_json::to_string(&many).unwrap()));
+    });
+    app.wait("the characters a slow app reads late", |v| v["name"] == many.as_str());
+    // One that does not come back: typing stops, and says why.
+    clear(&mut input);
+    signal("-STOP");
+    let line = format!("type {}", serde_json::to_string(&many).unwrap());
+    let error = post(&mut input, &line, None).unwrap_err();
+    signal("-CONT");
+    assert!(error.contains("does not respond"), "{error}");
     let on = focus.focus().unwrap();
     assert_eq!(on.field, Some(("field".into(), "Name".into())));
     assert!(!on.secure);
@@ -213,6 +238,17 @@ fn drive_end_to_end() {
     user_key(&conn, switch, false);
     assert_eq!(x.key_map().unwrap().group, 1);
     types(&mut input, "Hello привет 12;,", "with the Russian layout active");
+    user_key(&conn, switch, true);
+    user_key(&conn, switch, false);
+    // The fourth of four: the core protocol lists only two, and shortcuts
+    // (`clear` presses Ctrl+A) still need the real Ctrl.
+    setxkbmap(&["-layout", "us,ru,de,fr", "-option", "grp:caps_toggle"]);
+    for _ in 0..3 {
+        user_key(&conn, switch, true);
+        user_key(&conn, switch, false);
+    }
+    assert_eq!(x.key_map().unwrap().group, 3);
+    types(&mut input, "Hello wörld aA 1!", "with the fourth layout active");
     user_key(&conn, switch, true);
     user_key(&conn, switch, false);
     setxkbmap(&["-layout", "us", "-option", ""]);
@@ -304,7 +340,26 @@ fn drive_end_to_end() {
     post(&mut input, &on_button, Some(target)).unwrap();
     app.wait("the click in Private mode", |v| v["pressed"] == 2);
 
-    // 8. The question: a notification that names the window.
+    // 8. The question: a notification that names the window, as the user
+    //    reads its title.
+    let own = X11::connect().unwrap();
+    let id = conn.generate_id().unwrap();
+    let root = conn.setup().roots[0].root;
+    let class = x11rb::protocol::xproto::WindowClass::INPUT_ONLY;
+    conn.create_window(0, id, root, 0, 0, 1, 1, 0, class, 0, &Default::default())
+        .unwrap();
+    let set = |name: u32, kind: u32, value: &[u8]| {
+        conn.change_property8(x11rb::protocol::xproto::PropMode::REPLACE, id, name, kind, value)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let atom = |name: &str| conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+    assert_eq!(own.shown_title(id), "");
+    set(39, 31, b"Caf\xe9"); // WM_NAME, STRING
+    assert_eq!(own.shown_title(id), "Café");
+    set(atom("_NET_WM_NAME"), atom("UTF8_STRING"), "Письмо · Mail".as_bytes());
+    assert_eq!(own.shown_title(id), "Письмо · Mail");
     let service = start("notify_fixture.py", &[], scratch().join("notify.log"));
     let answers = scratch().join("notify.log.answer");
     let ask = |word: &str| {

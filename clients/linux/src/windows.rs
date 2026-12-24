@@ -230,7 +230,8 @@ impl PaintTracker {
     }
 
     /// The Damage object was emptied by request `sequence`, and the app is
-    /// asked to repaint after it: reports from there on are its drawing.
+    /// asked to repaint after it: reports from there on are its drawing, as
+    /// long as no window moves ([`Self::on_uncovered`]).
     pub fn count_from(&mut self, frame: u32, sequence: u64) {
         if let Some(p) = self.frames.get_mut(&frame) {
             p.missing = vec![p.client];
@@ -269,7 +270,8 @@ impl PaintTracker {
         }
     }
 
-    /// ConfigureNotify: a new size means a new pixmap; a move does not.
+    /// ConfigureNotify: a new size means a new pixmap; a move does not
+    /// (but see [`Self::on_uncovered`]).
     pub fn on_configure(&mut self, frame: u32, width: i32, height: i32) {
         if let Some(p) = self.frames.get_mut(&frame) {
             if p.size != [width, height] {
@@ -277,6 +279,18 @@ impl PaintTracker {
             }
             p.size = [width, height];
         }
+    }
+
+    /// A top-level window (this one or another) moved, came, went or changed
+    /// its place in the stack. The server reports a window that moved, and
+    /// what another one uncovers of it, without any drawing: the ones still
+    /// waiting for their app start over. Not known here: a window that only
+    /// changes its shape, which the server tells too late.
+    pub fn on_uncovered(&mut self) {
+        self.frames
+            .values_mut()
+            .filter(|p| !p.missing.is_empty())
+            .for_each(Self::reset);
     }
 
     pub fn painted(&self, frame: u32) -> bool {
@@ -399,6 +413,7 @@ mod tests {
         assert!(t.painted(7), "the whole client area drawn");
         t.on_configure(7, 400, 320);
         t.on_configure(7, 400, 320);
+        t.on_uncovered();
         assert!(t.painted(7), "a move or a repeated size keeps it");
         t.on_configure(7, 500, 320);
         assert!(!t.painted(7), "resized: new pixmap");
@@ -416,6 +431,13 @@ mod tests {
         assert!(t.painted(7), "same client area");
         t.update_client(7, [0, 20, 410, 300]);
         assert!(!t.painted(7), "client area changed");
+        assert_eq!(t.waiting(), vec![7]);
+        // Half drawn, then something moves: the server reports the window.
+        t.count_from(7, 40);
+        t.on_damage(7, [0, 20, 410, 150], 41);
+        t.on_uncovered();
+        t.on_damage(7, [0, 0, 500, 320], 42);
+        assert!(!t.painted(7), "nobody drew that");
         assert_eq!(t.waiting(), vec![7]);
         t.forget(7);
         assert!(!t.tracked(7));

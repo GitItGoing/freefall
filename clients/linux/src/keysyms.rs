@@ -114,7 +114,7 @@ pub struct KeyMap {
 }
 
 /// The character a keysym types, for the characters `char_keysym` makes.
-fn keysym_char(sym: u32) -> Option<char> {
+pub fn keysym_char(sym: u32) -> Option<char> {
     match sym {
         0x20..=0x7e | 0xa0..=0xff => char::from_u32(sym),
         0x0100_0100..=0x0110_ffff => char::from_u32(sym - 0x0100_0000),
@@ -200,6 +200,14 @@ impl KeyMap {
             .filter(|(_, chunk)| sym != 0 && chunk.contains(&sym))
             .map(|(code, _)| code)
             .collect()
+    }
+
+    /// The key of a modifier: one that is nothing else without Shift first.
+    pub fn modifier(&self, sym: u32) -> Option<u8> {
+        self.chunks()
+            .filter(|(_, chunk)| sym != 0 && chunk.contains(&sym))
+            .min_by_key(|(_, chunk)| chunk[0] != sym)
+            .map(|(code, _)| code)
     }
 
     /// Whether `code` still types what we lent it, and nothing else.
@@ -395,6 +403,17 @@ mod tests {
         lent.blank(&[10, 200]);
         assert_eq!((lent.spare(), lent.find(0x31, true)), (vec![12, 10, 8], None));
         assert_eq!(m.codes(0xffe7), [13]);
+        // Ctrl+C in a third layout needs the real Ctrl.
+        let mut third = two_layouts();
+        third.group = 2;
+        third.syms[4..8].copy_from_slice(&[0x62, 0xffe1, 0, 0]);
+        assert_eq!(
+            third.modifier(0xffe1),
+            Some(11),
+            "Shift itself, not a key with it as second"
+        );
+        assert_eq!(third.modifier(0xffe9), Some(13));
+        assert_eq!((third.modifier(0xffe3), third.modifier(0)), (None, None));
         assert!(m.codes(0).is_empty(), "an empty column is no key");
         assert_eq!(m.find(0, true), None);
         assert_eq!(KeyMap::default().find(0x61, true), None);
