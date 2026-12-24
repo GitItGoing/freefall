@@ -151,19 +151,3 @@ pub struct Backends {
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
 }
-
-/// What the microphone delivered since the last look.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Heard {
-    /// PCM16 little endian, 24 kHz, mono; any number of bytes.
-    pub pcm: Vec<u8>,
-    /// The user is done speaking.
-    pub done: bool,
-}
-
-/// Records a spoken request. An error ends it, and nothing is transcribed.
-pub trait Voice {
-    fn start(&mut self) -> Result<(), String>;
-    /// Never waits.
-    fn poll(&mut self) -> Result<Heard, String>;
-}

@@ -2,8 +2,7 @@
 //! pid behind each connection, and per-object Accessible, Component, Text,
 //! Action and EditableText calls. The walk rules live in `atspi`.
 //!
-//! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
-//! end-to-end test exercises it against at-spi2-core and a GTK app.
+//! The Xvfb end-to-end tests exercise it against at-spi2-core and a GTK app.
 
 use std::time::Duration;
 

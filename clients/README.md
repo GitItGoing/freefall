@@ -33,14 +33,14 @@ cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text 
 
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
-acting command itself) and drive (needs the app's consent flow, so the
-headless binaries refuse it).
+acting command itself) and drive (the real mouse and keyboard: Linux only,
+after a typed yes on every run; the Windows client refuses it).
 
 ## Linux client
 
 ```
-freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
-               [--max-width N]
+freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive]
+               [--private NAME|pid:N] [--max-width N]
 freefall-linux stop     stop the running client (see "Stop on any desktop")
 ```
 
@@ -57,11 +57,37 @@ names this flag.
 | Full screen (default) | root window, RandR monitors | ScreenCast portal, monitor source, PipeWire (`pipewire` feature) |
 | Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
 | Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | not hidden: the portal hands over finished frames and lists no windows |
-| Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only); full-screen runs never touch AT-SPI | same |
+| Accessibility | Private mode: AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only). Full-screen drive: only which text field of the app in front has the focus, see "Drive mode". Other full-screen runs never touch AT-SPI | same; the app in front is the one window that says it is active |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
-| Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
+| Drive mode | XTest (refused while the user holds a modifier); using the mouse or keyboard takes over | RemoteDesktop portal; using the mouse or keyboard does not stop it; refused with `--private` |
+| Questions before risky steps | desktop notification with Allow and Deny; a yes brings the window back first | same; a yes counts only if that window is still in front |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
+
+### Drive mode
+
+`--mode drive` uses the real mouse and keyboard in any app. It asks for a
+typed `yes` on every run (`--yes` does not cover it), and works only with a
+brain that this launch started, as the AppImage does. On Wayland the desktop
+then asks what to share: turn on "Allow Remote Interaction" (GNOME's name for
+it) before you share, or only the screen is shared and the run ends. Hyprland
+and Sway have no RemoteDesktop portal, so drive needs an X11 session there.
+
+- The brain asks before risky steps (Return in a chat, deleting, paying, a
+  password). The question is a desktop notification. Only its Allow button
+  allows: Deny, closing it, no answer within the time the brain gives (60 s),
+  or a desktop without notification buttons all mean no. Nothing is clicked or
+  typed while a question is open, and an Allow within half a second of it
+  appearing asks again.
+- For the safety check, the client asks the app in front which text field has
+  the focus and reports its role and name (or the title of the dialog around
+  it), never what is in it. This turns accessibility on in that app. When the
+  app does not say, or the field is a password field, typing asks first.
+- `open "Name"` opens what the desktop's app menu lists, the usual folders of
+  the home folder, or a site address without a path. On X11 an app that runs
+  already comes to the front; on Wayland it may open a second window.
+- A drive run ends after 10 minutes unless `--seconds` says otherwise; the
+  time a question is open does not count.
 
 Every run prints at its start which stops are active, for example
 `stop: press the stop shortcut (Super+Escape); or run freefall-linux stop ...;
@@ -139,13 +165,20 @@ What has run where:
   `make check-linux` type-checks and clippy-checks all Linux code except the
   `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
-  passes, and `pw.rs` type-checks against libpipewire. The AppImage script
-  has run there (see the PR).
+  passes: background mode, and drive with the results read from the app's own
+  window (clicks, drags, emoji and non-Latin text, German and Russian
+  layouts, Caps Lock, a stop in the middle of a line).
+- Drive with a real model on this computer (Qwen3-VL-4B), Ubuntu 24.04 on
+  ARM64 in a virtual machine: XFCE on X11, and GNOME 46 on Wayland (headless,
+  one virtual monitor). Typing, clicking, opening apps, Allow, Deny, no
+  answer, and stop. A 4B model is too small to finish many tasks well.
+- Not yet run: drive on KDE, more than one monitor or fractional scaling with
+  drive on Wayland, and hosted models with drive.
 - Real Wayland, reported by the contributors of the first-frame fix (#967)
   on their branches: Hyprland 0.56.2 with PipeWire 1.6.8 (Arch/Omarchy),
   full-screen and window capture against a loopback stub; GNOME (Ubuntu), a
-  full-screen dry run against the brain with the fake model. KDE, wlroots
-  and the RemoteDesktop portal still need live runs.
+  full-screen dry run against the brain with the fake model. KDE and wlroots
+  still need live runs.
 - Wayland Private mode: requires the portal to report a window `source_type`
   (ScreenCast v3+); streams with a monitor or omitted `source_type` are refused.
   No frame of the picked window is sent until it is drawn: frames that are all

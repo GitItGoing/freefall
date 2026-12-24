@@ -2,9 +2,9 @@
 //! (frames from PipeWire), RemoteDesktop input for drive mode, and the
 //! GlobalShortcuts stop shortcut.
 //!
-//! Never run on real Linux by its author: cross-checked from macOS. Needs a
-//! portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames, the
-//! `pipewire` feature.
+//! Needs a portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames, the
+//! `pipewire` feature. No automatic test runs it: what has been tried by hand
+//! is in `clients/README.md`.
 
 use std::collections::HashMap;
 use std::rc::Rc;

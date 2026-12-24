@@ -199,7 +199,6 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
-    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -259,7 +258,6 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
-            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -303,11 +301,6 @@ impl<T: Transport> Client<T> {
     /// Whether a question waits for the user's answer.
     pub fn asking(&self) -> bool {
         self.asking.is_some()
-    }
-
-    /// Whether the request was spoken.
-    pub fn spoke(&self) -> bool {
-        self.audio_seq > 0
     }
 
     /// Whether the user took over with the mouse or keyboard, which ends the
@@ -414,20 +407,6 @@ impl<T: Transport> Client<T> {
         self.task_active = true;
         self.taken_over = false;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
-    }
-
-    /// Send recorded speech: PCM16 24 kHz mono, whole samples.
-    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
-        self.audio_seq += 1;
-        self.t
-            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm))
-    }
-
-    /// The spoken request is complete: the brain transcribes and starts it.
-    pub fn end_audio(&mut self) -> Result<(), String> {
-        self.task_active = true;
-        self.taken_over = false;
-        self.send(ev::INPUT_AUDIO_END, &json!({}))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's

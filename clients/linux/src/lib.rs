@@ -47,7 +47,6 @@ pub mod frames;
 pub mod input;
 pub mod keysyms;
 pub mod launcher;
-pub mod mic;
 pub mod monitor;
 pub mod pixels;
 pub mod portal;
@@ -66,7 +65,7 @@ pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
-use freefall_client_core::backend::{Backends, Confirmer, Voice};
+use freefall_client_core::backend::{Backends, Confirmer};
 use freefall_client_core::consent::{DriveGate, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
@@ -203,8 +202,7 @@ pub const MAX_WIDTH_USAGE: &str = "       [--max-width N]  scale screenshots dow
 
 /// What only this client has, after the shared flags in `--help`.
 pub const LINUX_USAGE: &str = "       [--mode drive]  use the real mouse and keyboard in any app; asks for a typed yes on \
-     every run (on X11 also with --private NAME)\n       \
-     [--voice]  speak the request instead of --text; press Enter when you are done";
+     every run (on X11 also with --private NAME)";
 
 /// `freefall-linux stop`, after the flags in `--help`.
 pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on any desktop (or kill -USR1 <pid>)";
@@ -242,12 +240,6 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
-    // Before any dialog of the desktop: a voice run without a recorder ends here.
-    let voice = if a.voice {
-        Some(Box::new(mic::Microphone::terminal()?) as Box<dyn Voice>)
-    } else {
-        None
-    };
     let real = real_backends(a.mode, a.private.as_deref())?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
@@ -276,7 +268,6 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a, &real.stops))),
         owner_token: None,
         confirmer,
-        voice,
         drive: (a.mode == Mode::Drive).then(|| DriveGate::terminal(&drive_question(a, &real.stops))),
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)

@@ -217,19 +217,6 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
-/// Speech in the pieces the test gives, one per look; the last one ends it.
-pub struct FakeVoice(pub Vec<Result<crate::backend::Heard, String>>);
-
-impl crate::backend::Voice for FakeVoice {
-    fn start(&mut self) -> Result<(), String> {
-        self.0.reverse();
-        Ok(())
-    }
-    fn poll(&mut self) -> Result<crate::backend::Heard, String> {
-        self.0.pop().expect("polled after the end")
-    }
-}
-
 /// A user who answers when the test says so.
 #[derive(Default, Clone)]
 pub struct FakeConfirmer {
