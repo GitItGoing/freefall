@@ -108,3 +108,15 @@ def test_release_yml_releases_dist_only_after_the_check():
     for use in ("subject-path: dist/*", 'gh release upload "$TAG" dist/*', 'gh release create "$TAG" dist/*'):
         assert check < job.index(use), use
     assert "path: dist" in job
+
+
+def test_release_yml_builds_each_linux_appimage_on_a_fixed_runner():
+    """ubuntu-latest would move the AppImage's oldest glibc without a change here."""
+    text = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+    job = re.search(r"(?ms)^  appimage:\n(.*?)(?=^  [\w-]+:\n)", text).group(1)
+    builds = dict(re.findall(r"- \{ arch: (\w+), os: ([\w.-]+) \}", job))
+    assert builds == {"x86_64": "ubuntu-24.04", "aarch64": "ubuntu-24.04-arm"}
+    names = {n for n in release_files.INSTALLERS if n.endswith(".AppImage")}
+    assert {f"Freefall-linux-{arch}.AppImage" for arch in builds} == names
+    # One artifact per build: two with one name would fail the second upload.
+    assert "name: release-appimage-${{ matrix.arch }}" in job and "ubuntu-latest" not in job
