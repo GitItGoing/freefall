@@ -159,7 +159,8 @@ jobs:
           { grep -rls 'packages\.microsoft\.com' /etc/apt/sources.list.d || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb at-spi2-core dbus dbus-x11 \
-            python3-gi gir1.2-gtk-3.0 libpipewire-0.3-dev clang
+            python3-gi gir1.2-gtk-3.0 libpipewire-0.3-dev clang \
+            pipewire-bin gstreamer1.0-pipewire gstreamer1.0-plugins-base gir1.2-gstreamer-1.0
       - name: Install the brain for the client run
         run: |
           python -m pip install --disable-pip-version-check -e ".[dev]"
@@ -170,8 +171,11 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - name: Real X11 and AT-SPI backends against Xvfb and two GTK windows
         run: clients/linux/scripts/e2e.sh
-      - name: Wayland capture build (PipeWire)
-        run: cargo build --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
+      - name: Wayland capture (PipeWire), unit tests and a private server with a moving picture
+        run: |
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
+          # The system's Python: the script needs its GStreamer bindings.
+          /usr/bin/python3 clients/linux/scripts/pipewire_e2e.py
       - name: AppImage with the bundled brain (built, never uploaded)
         run: clients/linux/packaging/build-appimage.sh
       - name: Start the AppImage offline (demo model, simulated screen)
