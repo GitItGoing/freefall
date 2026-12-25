@@ -172,9 +172,11 @@ does not, capture is refused; it never falls back to another node, such as
 a camera.
 Frames come as 32-bit RGB in shared memory or, for compositors that share
 only DMA-BUFs and require a modifier (niri), as linear DMA-BUFs, which the
-CPU reads directly. Tiled DMA-BUF layouts are not offered. If the compositor
-and Freefall find no format in common, PipeWire's error ("no more input
-formats") stops capture at once instead of after the 5 seconds.
+CPU reads directly. Only when neither matches does the client offer the tiled
+layouts the GPU can import, once, and read those frames back through EGL and
+GLES (libEGL.so.1 and libGLESv2.so.2, loaded then and not before). If there is
+still no format in common, PipeWire's error ("no more input formats") stops
+capture at once instead of after the 5 seconds.
 
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
 AT-SPI application name; two running instances are refused (use `pid:N`).
@@ -196,7 +198,7 @@ What has run where:
   ARM64 in a virtual machine: XFCE on X11, and GNOME 46 on Wayland (headless,
   one virtual monitor). Typing, clicking, opening apps, answering yes,
   no and not at all, and stop. A 4B model is too small to finish many tasks well.
-- Not yet run: drive on KDE, more than one monitor or fractional scaling with
+- Not yet run: tiled DMA-BUF frames from a real compositor and GPU, drive on KDE, more than one monitor or fractional scaling with
   drive on Wayland, and hosted models with drive.
 - Real Wayland, reported by the contributors of the first-frame fix (#967)
   on their branches: Hyprland 0.56.2 with PipeWire 1.6.8 (Arch/Omarchy),
@@ -215,7 +217,10 @@ To test frame delivery without a desktop, run
 `python3 clients/linux/scripts/pipewire_e2e.py` on Linux. It builds the test
 offline and connects the client to a moving GStreamer pattern on a private
 PipeWire server. It checks that frames change, a paused stream resumes
-with fresh pixels, and a closed source or server leaves no stale frame.
+with fresh pixels, a closed source or server leaves no stale frame, and a
+stream without a common format asks once for tiled DMA-BUFs and then ends.
+Set `FREEFALL_GPU_TEST=1` for the unit tests that read a buffer back through
+EGL (Mesa's software renderer will do).
 It skips the portal picker and never opens a camera or desktop stream.
 It needs the PipeWire build dependencies, cached Cargo
 dependencies, `pipewire`, `pw-link`, `pw-dump`, and PyGObject with GStreamer's

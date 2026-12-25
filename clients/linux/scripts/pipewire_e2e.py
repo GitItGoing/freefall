@@ -120,6 +120,9 @@ def run(binary, root, *, stop_server):
                 if obj["type"] == "PipeWire:Interface:Node" and obj["info"]["props"].get("node.name") == "test-video"
             ]
             env["FREEFALL_TEST_NODE"] = str(node)
+            if stop_server is None:
+                subprocess.run([binary, "--ignored", "--exact", "no_common_format", "--nocapture"], env=env, check=True)
+                return
             with child(env, binary, "--ignored", "--exact", "private_video_stream", "--nocapture") as check:
                 sink = wait_for(check, lambda: port("-i"), "capture input")
 
@@ -143,6 +146,6 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--source"]:
         moving_source()
     executable = test_binary()
-    for stop_server in (True, False):
+    for stop_server in (True, False, None):  # None: no format in common
         with tempfile.TemporaryDirectory(prefix="freefall-pw-") as directory:
             run(executable, directory, stop_server=stop_server)

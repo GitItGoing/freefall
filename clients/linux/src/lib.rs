@@ -62,6 +62,8 @@ pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
 pub mod drawn;
 #[cfg(target_os = "linux")]
+pub mod gpu;
+#[cfg(target_os = "linux")]
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
