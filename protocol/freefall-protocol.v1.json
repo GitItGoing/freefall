@@ -381,6 +381,7 @@
         "brain": {"type": "string"},
         "provider": {"type": ["string", "null"]},
         "decider": {"type": ["string", "null"]},
+        "missing_key_env": {"type": "string", "description": "Windows and Linux clients: the planner lacks this API key (said before the consent question and the first frame). The environment variable's name only."},
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "pixels": {"type": "boolean", "description": "The brain takes screen frames as pixels (x-media kind 4) from this client, which said it can send them (frames.pixels)."},

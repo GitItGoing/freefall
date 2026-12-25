@@ -453,7 +453,7 @@ fn drive_with_a_brain_this_launch_did_not_start_says_so() {
         consent: None,
         owner_token: None,
         confirmer: None,
-        drive: answer.map(|a| DriveGate::new("Drive.", Box::new(move |_| Some(a.to_string())))),
+        drive: answer.map(|a| DriveGate::new("Drive.", Box::new(move |_, _| Some(a.to_string())))),
     };
     let (backends, h) = fakes::backends(None);
     let asked = run_with(

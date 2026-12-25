@@ -34,6 +34,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
+from ..providers.cloud_auth import SETUP
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
@@ -495,8 +496,20 @@ class Session:
         self.platform = platform
         if data.get("app_notes") is False:
             self.app_notes = False
+        # The Windows and Linux clients name the missing key before their
+        # consent question and first frame (public #2555). The Mac app has its
+        # own key screen. The variable's name, never its value.
+        startup = {}
+        if platform in ("windows", "linux"):
+            try:
+                self.require_key(self.cfg.provider)
+            except MissingKey as exc:
+                # A cloud account signs in instead: the task's error says how.
+                if exc.vendor not in SETUP:
+                    startup["missing_key_env"] = exc.env
         await self.emit(
             "session.created",
+            **startup,
             session=self.id,
             brain="freefall/0.2",
             provider=self.cfg.provider,
