@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Confirmer, Frame, Input, Opened};
 use crate::picture::Pixels;
@@ -42,6 +43,8 @@ pub struct FakeCapture {
     pub pixels: Rc<RefCell<Option<Pixels>>>,
     /// In order; the fixture once it is empty.
     pub pictures: Pictures,
+    /// What `drawn` says; a grab sets a yes back to no.
+    pub drawn: Rc<RefCell<Option<bool>>>,
 }
 
 impl FakeCapture {
@@ -66,6 +69,7 @@ impl FakeCapture {
             hidden: Rc::default(),
             pixels: Rc::default(),
             pictures: Rc::default(),
+            drawn: Rc::new(RefCell::new(Some(false))),
         }
     }
 }
@@ -101,6 +105,9 @@ impl Capture for FakeCapture {
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
+        if let Some(drawn) = self.drawn.borrow_mut().as_mut() {
+            *drawn = false;
+        }
         self.plans.borrow_mut().push(plan.clone());
         let opened: Vec<[f64; 4]> = self.opens_during_grab.borrow_mut().drain(..).collect();
         self.password_managers.borrow_mut().extend(opened);
@@ -126,6 +133,9 @@ impl Capture for FakeCapture {
             return Ok(None);
         };
         Ok(Some((pixels, self.grab(display, plan)?.owner)))
+    }
+    fn drawn(&mut self, _limit: Duration) -> Option<bool> {
+        *self.drawn.borrow()
     }
 }
 
@@ -313,6 +323,7 @@ pub struct FakeHandles {
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
     pub pixels: Rc<RefCell<Option<Pixels>>>,
     pub pictures: Pictures,
+    pub drawn: Rc<RefCell<Option<bool>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -354,6 +365,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         hidden: capture.hidden.clone(),
         pixels: capture.pixels.clone(),
         pictures: capture.pictures.clone(),
+        drawn: capture.drawn.clone(),
     };
     (
         Backends {

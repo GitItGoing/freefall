@@ -27,6 +27,8 @@ with the code `bad_event` it sends the next one whole. With the capability
 `frames.settle` it sends one soon after every line that can change the screen
 and then one every 40 ms or so for a short time, unchanged ones too, and an
 `ax.elements` for the newest: `unchanged` while the picture stays the same.
+Before the first line of a reply it sends what changed on the screen since its
+last picture, so that this does not pass for what the line did.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.

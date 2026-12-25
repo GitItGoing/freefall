@@ -277,6 +277,26 @@ def test_late_pictures_are_judged_by_when_they_were_taken():
     assert 0.07 < took < 0.15 + SLACK, took
 
 
+def test_a_change_from_before_the_click_is_not_its_answer():
+    # The client sends what changed while the model was thinking (a clock) just
+    # before the click. The pictures after it look the same: nothing happened.
+    ring = FrameRing(32)
+
+    def push(shot, captured):
+        changed = ring.newest() is None or ring.newest().jpeg != shot
+        ring.push(Frame(shot, 1, 1, captured, changed=changed, meta={"captured": captured}))
+
+    async def settled(shots):
+        for shot, captured in shots:
+            push(shot, captured)
+        posted = (10.0, 10.0)
+        return await ring.wait_settled(posted, posted, 0.35, 0)
+
+    before = [(b"12:00", 9.0), (b"12:01", 9.99)]
+    assert asyncio.run(settled([*before, (b"12:01", 10.03), (b"12:01", 10.07)])) is None
+    assert asyncio.run(settled([(b"12:01", 10.36)])).t == 10.36
+
+
 def test_pictures_that_take_long_are_waited_for():
     took, _, told = run("click 10 10\n", always(b"old"), every=0.34, late=0.3)
     assert 0.67 < took < 0.72 + SLACK and NOTHING in told, (took, told)
