@@ -24,6 +24,13 @@ OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 ONE_PICTURE = re.compile(r"llama-?3\.2.*vision", re.I)
 
 
+def _requires_unit_temperature(model: str) -> bool:
+    # Moonshot's Kimi models (kimi-k2.5 and later, also as moonshotai/kimi-*
+    # on OpenRouter) answer HTTP 400 "only 1 is allowed" to any other value.
+    leaf = model.rsplit("/", 1)[-1].lower()
+    return leaf.startswith("kimi-")
+
+
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
     out: list[dict] = []
     for m in on_newest(messages, images):
@@ -38,7 +45,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         "messages": out,
         "stream": True,
         "max_tokens": max_tokens,
-        "temperature": 0.2,
+        "temperature": 1 if _requires_unit_temperature(model) else 0.2,
         "stream_options": {"include_usage": True},
     }
 
