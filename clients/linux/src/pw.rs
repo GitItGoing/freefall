@@ -130,10 +130,7 @@ fn read_buffer(d: &mut spa::buffer::Data, offset: usize, len: usize, linear: boo
             let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
             copy_from_fd(borrowed, start, len).ok_or(Skip::ShortBuffer)
         }
-        spa::buffer::DataType::DmaBuf if linear => {
-            let max = d.as_raw().maxsize as usize;
-            read_dmabuf(d.fd(), offset, len, max).ok_or(Skip::ShortBuffer)
-        }
+        spa::buffer::DataType::DmaBuf if linear => read_dmabuf(d.fd(), offset, len).ok_or(Skip::ShortBuffer),
         _ => Err(Skip::NotMapped),
     }
 }
@@ -141,9 +138,13 @@ fn read_buffer(d: &mut spa::buffer::Data, offset: usize, len: usize, linear: boo
 /// Copies `len` bytes at `offset` out of a DMA-BUF, mapped read-only and
 /// bracketed by `DMA_BUF_IOCTL_SYNC` so the GPU's writes are visible.
 /// `PW_STREAM_FLAG_MAP_BUFFERS` maps no DMA-BUF, so `Data::data` is `None`
-/// for them. `max` is the buffer's size as PipeWire gives it (0: unknown).
-/// From public #1496 by pdl-clay.
-fn read_dmabuf(fd: i32, offset: usize, len: usize, max: usize) -> Option<Vec<u8>> {
+/// for them. PipeWire's `maxsize` is not a bound for a DMA-BUF (niri sets
+/// it to 1), so it is ignored: the bound is the size the buffer itself
+/// reports through `lseek(SEEK_END)`. Where that fails, the kernel still
+/// refuses a mapping past the buffer's real end.
+/// https://docs.pipewire.org/page_dma_buf.html
+/// From public #1496 by pdl-clay; maxsize ignored from public #1857 by sx4im.
+fn read_dmabuf(fd: i32, offset: usize, len: usize) -> Option<Vec<u8>> {
     const PROT_READ: i32 = 1;
     const MAP_SHARED: i32 = 1;
     const MAP_FAILED: *mut std::ffi::c_void = !0usize as *mut std::ffi::c_void;
@@ -167,10 +168,18 @@ fn read_dmabuf(fd: i32, offset: usize, len: usize, max: usize) -> Option<Vec<u8>
         ) -> *mut std::ffi::c_void;
         fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
         fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     }
+    const SEEK_END: i32 = 2;
 
     let map_len = offset.checked_add(len)?;
-    if fd < 0 || len == 0 || (max > 0 && map_len > max) {
+    if fd < 0 || len == 0 {
+        return None;
+    }
+    // SAFETY: lseek only reads the descriptor's size; a DMA-BUF's position
+    // means nothing and mmap below does not use it.
+    let size = unsafe { lseek(fd, 0, SEEK_END) };
+    if size >= 0 && u64::try_from(map_len).ok()? > size as u64 {
         return None;
     }
     // SAFETY: fd is the buffer's descriptor, valid while process() runs.
@@ -340,11 +349,14 @@ struct Negotiated {
     linear: bool,
 }
 
-/// Validate the layout before reading pixels from any buffer type.
+/// Validate the layout before reading pixels from any buffer type. The chunk
+/// size of a DMA-BUF (`dmabuf`) only says whether there is a picture at all
+/// (niri sets 1); the buffer's own size bounds the read.
 fn frame_layout(
     [w, h]: [u32; 2],
     stride: i32,
     size: usize,
+    dmabuf: bool,
     flags: spa::buffer::ChunkFlags,
 ) -> Result<(usize, usize), Skip> {
     if flags.contains(spa::buffer::ChunkFlags::CORRUPTED) {
@@ -361,7 +373,7 @@ fn frame_layout(
         usize::try_from(stride).map_err(|_| Skip::ShortBuffer)?
     };
     let need = pixels::frame_bytes(w as usize, h as usize, stride).ok_or(Skip::ShortBuffer)?;
-    if size < need {
+    if size < if dmabuf { 1 } else { need } {
         return Err(Skip::ShortBuffer);
     }
     Ok((stride, need))
@@ -520,7 +532,9 @@ impl PipeWireFrames {
                         let c = d.chunk();
                         let offset = c.offset() as usize;
                         let [w, h] = n.size;
-                        let (stride, need) = match frame_layout(n.size, c.stride(), c.size() as usize, c.flags()) {
+                        let (stride, size, flags) = (c.stride(), c.size() as usize, c.flags());
+                        let dmabuf = d.type_() == spa::buffer::DataType::DmaBuf;
+                        let (stride, need) = match frame_layout(n.size, stride, size, dmabuf, flags) {
                             Ok(layout) => layout,
                             Err(why) => {
                                 proc_slot.skip(why);
@@ -624,18 +638,30 @@ mod tests {
     fn empty_chunks_are_not_pixels_even_when_the_size_is_enough() {
         use spa::buffer::ChunkFlags;
         let empty = ChunkFlags::from_bits_retain(spa::sys::SPA_CHUNK_FLAG_EMPTY as i32);
-        assert_eq!(frame_layout([2, 2], 8, 16, empty), Err(Skip::Empty));
-        assert_eq!(frame_layout([2, 2], 8, 16, ChunkFlags::CORRUPTED), Err(Skip::Corrupted));
+        assert_eq!(frame_layout([2, 2], 8, 16, false, empty), Err(Skip::Empty));
+        assert_eq!(frame_layout([2, 2], 8, 16, false, ChunkFlags::CORRUPTED), Err(Skip::Corrupted));
     }
 
     #[test]
     fn a_negative_stride_is_not_a_tightly_packed_frame() {
-        let rows = |stride, size| frame_layout([2, 2], stride, size, spa::buffer::ChunkFlags::empty());
+        let rows = |stride, size| frame_layout([2, 2], stride, size, false, spa::buffer::ChunkFlags::empty());
         assert_eq!(rows(-8, 16), Err(Skip::ShortBuffer));
         assert_eq!(rows(4, 16), Err(Skip::ShortBuffer));
         assert_eq!(rows(0, 16), Ok((8, 16)));
         assert_eq!(rows(12, 20), Ok((12, 20)));
         assert_eq!(rows(12, 19), Err(Skip::ShortBuffer));
+    }
+
+    #[test]
+    fn a_dma_buf_with_a_chunk_size_of_one_is_a_whole_frame() {
+        // niri sets the chunk size and maxsize of its DMA-BUFs to 1.
+        use spa::buffer::ChunkFlags;
+        let rows = |stride, size, flags| frame_layout([2, 2], stride, size, true, flags);
+        assert_eq!(rows(256, 1, ChunkFlags::empty()), Ok((256, 264)));
+        // No picture in it (a cursor update), or an impossible layout.
+        assert_eq!(rows(256, 0, ChunkFlags::empty()), Err(Skip::ShortBuffer));
+        assert_eq!(rows(-256, 1, ChunkFlags::empty()), Err(Skip::ShortBuffer));
+        assert_eq!(rows(256, 1, ChunkFlags::CORRUPTED), Err(Skip::Corrupted));
     }
 
     #[test]
@@ -767,13 +793,14 @@ mod tests {
         file.write_all(&bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let fd = file.as_raw_fd();
-        assert_eq!(read_dmabuf(fd, 10, 20, 8192).unwrap(), bytes[10..30]);
-        assert_eq!(read_dmabuf(fd, 4096, 4096, 0).unwrap(), bytes[4096..]);
-        // Past the buffer's size, empty, or no descriptor: nothing is mapped.
-        assert_eq!(read_dmabuf(fd, 4096, 4097, 8192), None);
-        assert_eq!(read_dmabuf(fd, 0, 0, 8192), None);
-        assert_eq!(read_dmabuf(-1, 0, 4, 8192), None);
-        assert_eq!(read_dmabuf(fd, usize::MAX, 2, 0), None);
+        assert_eq!(read_dmabuf(fd, 10, 20).unwrap(), bytes[10..30]);
+        assert_eq!(read_dmabuf(fd, 4096, 4096).unwrap(), bytes[4096..]);
+        // Past the buffer's own size, empty, no descriptor, or overflowing:
+        // nothing is mapped.
+        assert_eq!(read_dmabuf(fd, 4096, 4097), None);
+        assert_eq!(read_dmabuf(fd, 0, 0), None);
+        assert_eq!(read_dmabuf(-1, 0, 4), None);
+        assert_eq!(read_dmabuf(fd, usize::MAX, 2), None);
         let _ = std::fs::remove_file(&path);
     }
 
