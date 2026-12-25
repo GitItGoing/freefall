@@ -89,6 +89,9 @@ RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({3
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
+# The line went to the app and no answer came back. It may have run: "failed"
+# would invite the model to repeat a click that already happened.
+NO_ACKNOWLEDGEMENT = "sent_without_acknowledgement"
 # What a question of the model (`pu`) can come back with. Only YES runs the
 # lines after it.
 YES, NO, NO_ANSWER, NOBODY = "yes", "no", "no answer", "nobody"
@@ -1038,7 +1041,10 @@ class Brain:
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
                 self._turn_actions.append(cmd.as_written)
+        unknown = res.error == NO_ACKNOWLEDGEMENT
         status = "ok" if res.error is None else f"error: {res.error}"
+        if unknown:
+            status = "sent, no acknowledgement: it may have run"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
         self.confirmed.append(f"{cmd.as_written} ({status})")
@@ -1053,9 +1059,15 @@ class Brain:
             self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
         if res.error:
             timing.extra["error"] = res.error
-            self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+            self.feedback.append(
+                f"{cmd.as_written} was sent but the app did not answer, so it may have run. "
+                "Check the screen before you repeat it."
+                if unknown
+                else f"{cmd.as_written} failed: {res.error}"
+            )
             if self.stops_on_failed_line and (cmd.verb in MUTATING or cmd.verb == "release"):
-                self.killswitch.trigger(f"{cmd.verb} failed: {res.error}")
+                why = "sent, no acknowledgement (it may have run)" if unknown else f"failed: {res.error}"
+                self.killswitch.trigger(f"{cmd.verb} {why}")
         self._finish_timing(timing)
 
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
