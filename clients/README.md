@@ -142,7 +142,12 @@ apply to it.
 Background mode needs at least one working stop (Esc twice, a bound stop
 shortcut, or the stop file): without any, only dry-run and guide run, and
 the refusal names each reason.
-Portal calls time out (10 s for a call, 120 s for a dialog answer).
+Portal calls time out (10 s for a call, 120 s for a dialog answer). The
+screen-share picker gets one wait of 60 s for all its steps (each later step
+still gets at least 10 s): the client prints what to pick before it may open,
+and when nobody answers it closes the dialog and stops without asking again.
+Drive mode on a desktop whose portal has no RemoteDesktop interface (Hyprland,
+Sway) is refused before any dialog opens.
 On Wayland, Freefall requests an embedded cursor only when the portal
 reports support for it. Cancelling source selection ends the request.
 The screen-share dialog is remembered (public #2608): Freefall asks the
