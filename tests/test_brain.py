@@ -162,6 +162,63 @@ def test_kill_switch_stops_run():
     assert len(result.timings) < 50
 
 
+def test_a_stop_while_frames_are_held_ends_as_stopped():
+    brain, provider, _, _ = make('done "ok"\n')
+
+    def held():
+        brain.killswitch.trigger("esc esc")
+        return "the app is hidden", brain.clock.now()
+
+    brain.frames_held = held
+    result = asyncio.run(brain.run("t"))
+    assert (result.status, result.summary, result.error) == ("stopped", "esc esc", None)
+    assert provider.calls == []
+
+
+def test_a_stop_while_the_user_is_busy_sends_no_screen():
+    brain, provider, _, _ = make('done "ok"\n')
+    brain.interrupt("user input")
+    polls = []
+
+    def idle():
+        polls.append(1)
+        if len(polls) == 3:
+            brain.killswitch.trigger("esc esc")
+        return 0.0
+
+    brain.user_idle = idle
+    result = asyncio.run(brain.run("t"))
+    assert (result.status, result.summary, result.turns) == ("stopped", "esc esc", 0)
+    assert provider.calls == []
+
+
+def test_a_stop_while_the_last_turn_settles_ends_as_stopped():
+    brain, provider, _, _ = make(["click 1 1\n"], max_turns=1)
+
+    async def settle():
+        brain.killswitch.trigger("esc esc")
+
+    brain._settle = settle
+    result = asyncio.run(brain.run("t"))
+    assert (result.status, result.summary) == ("stopped", "esc esc")
+
+
+def test_a_model_that_fails_as_the_user_stops_ends_as_stopped():
+    log = []
+    brain, provider, _, _ = make('done "ok"\n')
+    brain.print = log.append
+
+    async def stream(*args, **kw):
+        brain.killswitch.trigger("esc esc")
+        raise RuntimeError("connection reset")
+        yield ""
+
+    provider.stream = stream
+    result = asyncio.run(brain.run("t"))
+    assert (result.status, result.summary, result.error) == ("stopped", "esc esc", None)
+    assert any("connection reset" in line for line in log)  # still said
+
+
 def test_done_is_taken_at_its_word_and_the_timing_table():
     # Nothing changed on screen after the click: the model says done, so it is.
     brain, provider, backend, decider = make(

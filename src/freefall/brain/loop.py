@@ -1874,6 +1874,9 @@ class Brain:
                 if ended is not None:
                     result.status, result.summary, result.error = ended
                     break
+                # Again from the top: Esc twice while the user was busy ends
+                # the run before another screen goes to the model.
+                continue
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -1943,6 +1946,9 @@ class Brain:
                     self.extra_images = images_before + self.extra_images
                     turn -= 1  # the same turn again
                     continue
+                if self.killswitch.stopped:
+                    # The run ends as stopped below: this is the only word of it.
+                    self._failed("failed as it was stopped", "stopped_error", exc)
                 result.status, result.error = "error", error_text(exc)
                 if self._model_failed and (step := next_step(exc)):
                     tried = " after one retry" if blip_retried else ""
@@ -1981,6 +1987,11 @@ class Brain:
                 self.feedback.append("This turn ran the same action lines as the turn before.")
             # Let the screen react before the next observation.
             await self._settle()
+        if self.killswitch.stopped and result.status in ("max_turns", "error"):
+            # Esc twice while a frame, the model or the last turn's screen was
+            # waited for. What that broke was printed and logged.
+            result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+            result.error, result.failed_model = None, ""
         if self.interrupted.is_set():
             # The loop ended with an interrupt still pending: no turn was left to
             # plan again. A takeover ends the run as the user stopping it; saying
