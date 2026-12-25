@@ -588,3 +588,27 @@ def test_session_create_rejects_malformed_displays(display):
             await session.close()
 
     asyncio.run(run())
+
+
+def test_serve_says_listening_only_after_the_bind(monkeypatch):
+    """#1048: the listening word comes after the port and the control channel are up."""
+    from pathlib import Path
+
+    from freefall import server
+
+    async def run(directory):
+        monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "t.sock")
+        said = []
+        task = asyncio.create_task(server.serve("127.0.0.1", 0, Config(), on_listening=lambda: said.append(True)))
+        try:
+            for _ in range(100):
+                if said:
+                    break
+                await asyncio.sleep(0.05)
+            assert said == [True]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with socket_dir() as directory:
+        asyncio.run(run(directory))

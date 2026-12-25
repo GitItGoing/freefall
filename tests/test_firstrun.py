@@ -237,8 +237,9 @@ def test_serve_parser_accepts_provider_flags():
 
 
 def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
-    async def fake_serve(*args, **kwargs):
-        return None
+    async def fake_serve(*args, on_listening=None, **kwargs):
+        if on_listening is not None:
+            on_listening()
 
     monkeypatch.setattr("freefall.server.serve", fake_serve)
     for value in ("off", "none"):
@@ -372,7 +373,28 @@ def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
 
     monkeypatch.setattr(server, "serve", busy)
     assert main(["serve", "--port", "8799", "--provider", "fake:demo"]) == 2
-    assert "port 8799 is already in use" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "port 8799 is in use by another program" in err and "--port 8800" in err
+
+
+def test_a_port_held_by_another_program_says_so_and_never_listening(monkeypatch, tmp_path, capsys):
+    """#1048: Docker Desktop held 8765, and the brain printed "listening" before it failed."""
+    import socket
+
+    import freefall.server as server
+
+    monkeypatch.setattr(server, "socket_path", lambda port: tmp_path / "control.sock")
+    held = socket.socket()
+    held.bind(("127.0.0.1", 0))
+    held.listen(1)
+    port = held.getsockname()[1]
+    try:
+        assert main(["serve", "--port", str(port), "--provider", "fake:demo", "--decider", "local"]) == 2
+    finally:
+        held.close()
+    out, err = capsys.readouterr()
+    assert "listening" not in out and "listening" not in err
+    assert f"port {port} is in use by another program" in err and f"--port {port + 1}" in err
 
 
 def test_cli_refuses_live_with_scripted_model(capsys):
