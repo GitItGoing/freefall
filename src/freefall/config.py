@@ -124,6 +124,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "reasoning_effort",
         # What the vendor holds of the screen between steps.
         "send_only_new",
+        # Some requests are dropped, and a vendor can bill those too.
+        "ask_early",
     }
 )
 
@@ -219,6 +221,10 @@ class Config:
     # hour after the last step, also for an account with zero data retention.
     # Off: not tried with a real account yet.
     send_only_new: list[str] = field(default_factory=list)
+    # Ask the model while the screen may still change, and once more when it
+    # did. A request that is dropped can still be billed. For clients with
+    # `frames.settle` (Linux, Windows); does nothing with send_only_new.
+    ask_early: bool = False
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
 

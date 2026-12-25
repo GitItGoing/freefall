@@ -14,7 +14,7 @@ import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming, parse_retry_after
+from .base import ProviderError, StreamTiming, parse_retry_after, spare_connection
 
 log = logging.getLogger(__name__)
 
@@ -180,7 +180,8 @@ def _error_code(body: bytes) -> str:
         return ""
 
 
-# Tasks reading the end of a finished reply; held so none is collected early.
+# Tasks reading the end of a finished reply or opening a spare connection; held
+# so none is collected early.
 _rest: set[asyncio.Task] = set()
 
 
@@ -217,6 +218,16 @@ async def _lines(resp: httpx.Response) -> AsyncIterator[str]:
         yield rest.decode("utf-8", "replace")
 
 
+async def _open_spare(c: httpx.AsyncClient, url: str) -> None:
+    """Have a second open connection to this server, beside the one in use: the
+    question goes out on the one kept from before, or opens one."""
+    try:
+        await c.head(f"{_origin(url)}/")
+    except httpx.HTTPError as exc:
+        # The next request opens one itself.
+        log.info("no spare connection to %s (%r)", httpx.URL(url).host, exc)
+
+
 @asynccontextmanager
 async def open_stream(
     url: str, *, headers: dict[str, str], payload: dict[str, Any] | bytes, base_url: str = ""
@@ -230,6 +241,11 @@ async def open_stream(
     c = client(base_url or _origin(url))
     raw = isinstance(payload, bytes)
     request = {"headers": headers, "content": payload} if raw else json_body(headers, payload)
+    if spare_connection.get():
+        # Starts once the request below has its connection.
+        task = asyncio.create_task(_open_spare(c, url))
+        _rest.add(task)
+        task.add_done_callback(_rest.discard)
     resp = await c.send(c.build_request("POST", url, **request), stream=True)
     # One iterator for both readers: dropping it would close the connection.
     lines = resp.aiter_bytes() if raw else _lines(resp)

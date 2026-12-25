@@ -31,6 +31,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import AsyncIterator, Protocol, Sequence, runtime_checkable
 
@@ -229,6 +230,11 @@ def picture_tokens(width: int, height: int) -> int:
     patches are 32x32). An adapter whose vendor counts differently has its own
     `picture_tokens`."""
     return math.ceil(width / 28) * math.ceil(height / 28)
+
+
+# Set in the task of a request that may be dropped (Brain._ask_early): closing it
+# closes its connection, so providers/_http.py gets another one ready.
+spare_connection: ContextVar[bool] = ContextVar("spare_connection", default=False)
 
 
 @dataclass

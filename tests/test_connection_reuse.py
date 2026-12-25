@@ -69,6 +69,7 @@ class Server:
         self.opened = 0
         self.requests: list[int] = []  # the connection each request came on
         self.bodies: list[bytes] = []
+        self.spares: list[tuple[int, bytes]] = []  # connection and head of each HEAD request
         self.gone = asyncio.Event()  # a client closed a connection
 
     async def handle(self, reader, writer):
@@ -76,6 +77,10 @@ class Server:
         me = self.opened
         try:
             while head := await reader.readuntil(b"\r\n\r\n"):
+                if head.startswith(b"HEAD"):
+                    self.spares.append((me, head))
+                    writer.write(b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n\r\n")
+                    continue
                 size = next(int(h.split(b":")[1]) for h in head.split(b"\r\n") if h.lower().startswith(b"content-len"))
                 self.requests.append(me)
                 if len(self.requests) == self.cut:

@@ -433,7 +433,7 @@ class SessionBrain(Brain):
         from .session import log
 
         super()._failed(what, event, exc)
-        log(f"{what}: {redact(traceback.format_exc())}")
+        log(f"{what}: {redact(''.join(traceback.format_exception(exc)))}")
 
     def held_keys(self):
         """Also the keys the client says are down (client.state `held`): after
@@ -586,7 +586,16 @@ class SessionBrain(Brain):
         return result
 
     async def run(self, task):
-        result = await super().run(task)
+        try:
+            result = await super().run(task)
+        finally:
+            if self.cfg.ask_early:
+                from .session import log
+
+                log(
+                    "asked early: {sent} requests, {kept} kept, {dropped} dropped (a vendor can bill those too), "
+                    "{saved_ms:.0f} ms saved".format(**self.early)
+                )
         await self.report_updates()
         return result
 
