@@ -53,6 +53,9 @@ class Decision(BaseModel):
     levels: int | None = Field(None, ge=2, le=10)
 
 
+QUERY_TIMEOUT = 10.0
+
+
 class Bridge:
     def __init__(self):
         self.local = None
@@ -93,10 +96,17 @@ class Bridge:
             request = dict(op=op, **args)
             if token is not None:
                 request["token"] = token
+            # A mutating request may wait for the user. Bound only read-only queries.
+            deadline = asyncio.timeout(QUERY_TIMEOUT if op in {"observe", "tasks", "task_status"} else None)
             try:
-                writer.write(json.dumps(request).encode() + b"\n")
-                await writer.drain()
-                response = json.loads(await reader.readline())
+                async with deadline:
+                    writer.write(json.dumps(request).encode() + b"\n")
+                    await writer.drain()
+                    response = json.loads(await reader.readline())
+            except TimeoutError as exc:
+                if deadline.expired():
+                    raise TimeoutError("Brain control query timed out") from exc
+                raise
             finally:
                 writer.close()
             if token is not None and response.get("error") == "unauthorized":
