@@ -438,9 +438,9 @@ def test_a_table_from_before_the_oldest_kept_picture_is_left_out():
     for seq in range(1, 60):
         brain.ring.push(Frame(b"new", 100, 80, 0.0, changed=seq == 2), seq=seq)
     for seq, left_out in ((1, True), (20, True), (27, False), (59, False)):
-        brain.table = ElementTable("t", seq, 100, 80, {})
-        assert brain._frame_of_table(brain.ring.newest()).seq == 59
-        assert (brain.table is None) == left_out, seq
+        frame, table = brain._frame_of_table(brain.ring.newest(), ElementTable("t", seq, 100, 80, {}))
+        assert frame.seq == 59
+        assert (table is None) == left_out, seq
 
 
 def test_a_picture_the_app_holds_back_is_not_shown_for_its_table():
