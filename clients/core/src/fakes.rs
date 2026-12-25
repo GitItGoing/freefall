@@ -29,6 +29,8 @@ pub struct FakeCapture {
     pub window_lists: Rc<RefCell<u32>>,
     /// Windows the fake reports as password managers (global points).
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
+    /// For which target each read was (Private mode).
+    pub vault_targets: Rc<RefCell<Vec<Option<u32>>>>,
     /// How often they were read, and whether they are somewhere else each time.
     pub vault_looks: Rc<RefCell<u32>>,
     pub vaults_move: Rc<RefCell<bool>>,
@@ -59,6 +61,7 @@ impl FakeCapture {
             grabs: Rc::new(RefCell::new(0)),
             window_lists: Rc::default(),
             password_managers: Rc::default(),
+            vault_targets: Rc::default(),
             vault_looks: Rc::default(),
             vaults_move: Rc::default(),
             plans: Rc::default(),
@@ -99,12 +102,16 @@ impl Capture for FakeCapture {
         }
         self.password_managers.borrow().clone()
     }
+    fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        self.vault_targets.borrow_mut().push(target_pid);
+        self.password_manager_windows()
+    }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
         self.plans.borrow_mut().push(plan.clone());
         let opened: Vec<[f64; 4]> = self.opens_during_grab.borrow_mut().drain(..).collect();
         self.password_managers.borrow_mut().extend(opened);
-        let hidden = plan.hidden_after_grab(|| self.password_manager_windows());
+        let hidden = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
         self.hidden.borrow_mut().push(hidden);
         // The fixture stands in for whatever the plan allows; Private-mode
         // frames report the owner the test set.
@@ -306,6 +313,7 @@ pub struct FakeHandles {
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
+    pub vault_targets: Rc<RefCell<Vec<Option<u32>>>>,
     pub vault_looks: Rc<RefCell<u32>>,
     pub vaults_move: Rc<RefCell<bool>>,
     pub plans: Rc<RefCell<Vec<CapturePlan>>>,
@@ -347,6 +355,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
         password_managers: capture.password_managers.clone(),
+        vault_targets: capture.vault_targets.clone(),
         vault_looks: capture.vault_looks.clone(),
         vaults_move: capture.vaults_move.clone(),
         plans: capture.plans.clone(),

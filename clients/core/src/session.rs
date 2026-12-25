@@ -481,7 +481,7 @@ impl<T: Transport> Client<T> {
         };
         if self.cfg.hide_password_managers {
             // Read before the grab; the backend reads again after it (CapturePlan::hidden_after_grab).
-            let mut now = self.b.capture.password_manager_windows();
+            let mut now = self.b.capture.password_manager_windows_for(plan.target_pid);
             let mut waited = 0;
             while now != self.vaults {
                 // One was opened, moved or closed: the picture may be older than this list.
@@ -491,7 +491,7 @@ impl<T: Transport> Client<T> {
                 }
                 waited += 1;
                 std::thread::sleep(REDRAWN);
-                self.vaults = std::mem::replace(&mut now, self.b.capture.password_manager_windows());
+                self.vaults = std::mem::replace(&mut now, self.b.capture.password_manager_windows_for(plan.target_pid));
             }
             plan.hide = privacy::hidden_rects(&now, plan.region);
             plan.hide_password_managers = true;

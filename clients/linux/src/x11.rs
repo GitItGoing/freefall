@@ -655,6 +655,15 @@ impl X11 {
     /// when the window manager manages it (not a popup or an overlay) and
     /// its depth is not 32 bits (a 32-bit window may be translucent).
     pub fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        self.password_manager_windows_for(None, &|_| true)
+    }
+
+    /// The same for a frame of only `target_pid`'s windows (Private mode).
+    fn password_manager_windows_for(
+        &self,
+        target_pid: Option<u32>,
+        target_painted: &dyn Fn(Window) -> bool,
+    ) -> Vec<[f64; 4]> {
         let (windows, managed) = self.stacked();
         let classes = ask(&windows, |w| self.ask_class(w.id));
         let titles = ask(&windows, |w| self.ask_title(w.id));
@@ -667,10 +676,16 @@ impl X11 {
             names
         };
         let covers = |w: &X11Window| {
+            // A target window that is not painted is not in the picture
+            // either: a vault behind it shows there.
+            if target_pid.is_some_and(|pid| w.pid == Some(pid)) && !target_painted(w.frame) {
+                return false;
+            }
             let depth = frames[at[&w.id]].as_ref().map(|g| g.depth);
             (managed.is_empty() || managed.contains(&w.id)) && depth.is_some_and(|d| d < 32)
         };
-        windows::password_manager_rects(&windows, &names, &|id| text(titles[at[&id]].as_ref()), &covers)
+        let title = |id: u32| text(titles[at[&id]].as_ref());
+        windows::password_manager_rects(&windows, target_pid, &names, &title, &covers)
     }
 }
 
@@ -964,7 +979,7 @@ impl X11Capture {
         }
         let (mut canvas, owner) = self.grab_canvas(display, plan)?;
         // Before scaling.
-        let hide = plan.hidden_after_grab(|| self.x.password_manager_windows());
+        let hide = plan.hidden_after_grab(|| self.password_manager_windows_for(plan.target_pid));
         black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
         Ok((canvas.fit_width(pixels::frame_width()), owner))
     }
@@ -1029,6 +1044,12 @@ impl Capture for X11Capture {
 
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         self.x.password_manager_windows()
+    }
+
+    fn password_manager_windows_for(&self, target_pid: Option<u32>) -> Vec<[f64; 4]> {
+        let paint = self.paint.borrow();
+        self.x
+            .password_manager_windows_for(target_pid, &|frame| paint.painted(frame))
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
