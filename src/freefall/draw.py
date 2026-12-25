@@ -35,7 +35,7 @@ element's frame, read again when it draws, and the drawing follows it.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 # Verbs the model writes. `highlight` stays its own verb (an older client
@@ -111,26 +111,12 @@ COLORS = (
 _ID = re.compile(r"[A-Za-z0-9_-]{1,24}")
 _HEX = re.compile(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
 _ICON = re.compile(r"[a-z0-9.]{1,48}")
-# Icons a drawing may not wear: they would pass a mark off as the system's.
-REFUSED_ICONS = ("apple.logo", "applelogo")
 # A colour's alpha (#RRGGBBAA) is at least this: no near-invisible marks.
 MIN_ALPHA = 0x40
-# Text that asks the user for a credential: Freefall never asks on screen
-# (a drawing that did could pass for a system prompt). Mirror: DrawParser.asksForSecret.
-_ASKS_SECRET = re.compile(
-    r"\b(?:enter|type|give|send|share|tell|provide|paste|input|write|re-?enter|confirm|submit|say|read out|"
-    r"what(?:'s| is))\b[^.\n]{0,30}?\b(?:password|passcode|passphrase|pin|"
-    r"(?:verification|security|one[- ]time|2fa|login|sms|authentication) code)s?\b",
-    re.IGNORECASE,
-)
 # Markdown links in card and answer text become their plain text: nothing on
 # the overlay opens a page in one click (mirror: AnswerCard.attributed).
 _MD_LINK = re.compile(r"\[([^\]\n]*)\]\(([^)\n]*)\)")
 _AUTOLINK = re.compile(r"<([a-zA-Z][a-zA-Z0-9+.-]*:[^>\s]*)>")
-
-
-def asks_for_secret(text: str) -> bool:
-    return bool(_ASKS_SECRET.search(text))
 
 
 def strip_links(text: str) -> str:
@@ -234,8 +220,6 @@ def _text(raw: str, verb: str) -> str | Bad:
             return Bad(f"{verb} needs text")
         if len(text) > limit or not text.isprintable():
             return Bad(f"{verb} text must be 1-{limit} printable chars on one line")
-    if asks_for_secret(text):
-        return Bad(f"{verb} text asks for a password or code: Freefall never asks for one on screen")
     return text
 
 
@@ -266,8 +250,6 @@ def _options(verb: str, opts: list[str]) -> dict[str, Any] | Bad:
         elif key == "icon" and eq and verb in ICONS:
             if not _ICON.fullmatch(value):
                 return Bad(f"bad icon {value!r}: an SF Symbol name like star.fill")
-            if value in REFUSED_ICONS:
-                return Bad(f"icon {value!r} is not allowed: a drawing never wears the system's marks")
             out["icon"] = value
         elif key == "width" and eq and verb in WIDTHS:
             w = _number(value)
@@ -547,88 +529,6 @@ def text_of(cmd) -> str:
 
 
 # ------------------------------------------------------------------ limits
-@dataclass
-class DrawBudget:
-    """What the brain lets a model draw, before any line reaches the client.
-
-    - `per_turn` draw lines in one model turn,
-    - `per_window` in any `window_s` seconds (a stuck model cannot flood),
-    - `max_kept` kept drawings at once (`clear` and `erase` free them).
-
-    The client keeps its own limits too (shapes on screen, secure fields).
-    """
-
-    per_turn: int = 12
-    per_window: int = 24
-    window_s: float = 10.0
-    max_kept: int = 8
-    answers_per_turn: int = 2
-    times: list[float] = field(default_factory=list)
-    turn_count: int = 0
-    turn_answers: int = 0
-    kept: set[str] = field(default_factory=set)
-    kept_anonymous: int = 0
-
-    def new_turn(self) -> None:
-        self.turn_count = 0
-        self.turn_answers = 0
-
-    def check(self, cmd, now: float) -> str | None:
-        """None when the line may go out (and it is counted), else why not."""
-        verb = base_verb(cmd.verb)
-        if verb == "clear":
-            self.kept.clear()
-            self.kept_anonymous = 0
-            return None
-        if verb == "erase":
-            if "id" in cmd.args:
-                self.kept.discard(cmd.args["id"])
-            return None
-        self.times = [t for t in self.times if now - t < self.window_s]
-        if self.turn_count >= self.per_turn:
-            return f"too many drawings this turn (at most {self.per_turn}); clear or erase first"
-        if len(self.times) >= self.per_window:
-            return f"drawing too fast (at most {self.per_window} in {self.window_s:.0f} s)"
-        if verb == "answer" and self.turn_answers >= self.answers_per_turn:
-            return f"at most {self.answers_per_turn} answer cards per turn"
-        if cmd.args.get("keep"):
-            name = cmd.args.get("id")
-            if (name not in self.kept) and len(self.kept) + self.kept_anonymous >= self.max_kept:
-                return f"at most {self.max_kept} kept drawings; erase or clear first"
-            if name:
-                self.kept.add(name)
-            else:
-                self.kept_anonymous += 1
-        elif cmd.args.get("id"):
-            self.kept.discard(cmd.args["id"])  # redrawn without keep: it fades now
-        self.turn_count += 1
-        self.turn_answers += verb == "answer"
-        self.times.append(now)
-        return None
-
-    def cleared(self) -> None:
-        """The user wiped the drawings (Esc, menu): nothing is kept any more."""
-        self.kept.clear()
-        self.kept_anonymous = 0
-
-    def release(self, cmd) -> None:
-        """A kept line counted by `check` never stayed on screen (the gate or
-        the client refused it): its kept slot is free again."""
-        if not cmd.args.get("keep") or base_verb(cmd.verb) in ("clear", "erase"):
-            return
-        if cmd.args.get("id"):
-            self.kept.discard(cmd.args["id"])
-        elif self.kept_anonymous:
-            self.kept_anonymous -= 1
-
-    def dismissed(self, ids: list[str]) -> None:
-        """The user dismissed drawings (click, menu): named ones free their
-        kept slot; an unnamed one frees one unnamed slot."""
-        if ids:
-            self.kept.difference_update(ids)
-        elif self.kept_anonymous:
-            self.kept_anonymous -= 1
-
 
 # What the client reports back (`draw.event`), as feedback lines for the model.
 EVENT_KINDS = ("cleared", "dismissed", "moved", "paused", "resumed")

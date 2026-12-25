@@ -45,7 +45,7 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         .arg("--port")
         .arg(addr.port().to_string())
         // The brain keeps the shell's keys (the planner's key lives there),
-        // but uses a hosted safety checker or speech-to-text only when the
+        // but uses a hosted decision model or speech-to-text only when the
         // user named one (config file, FREEFALL_DECIDER / _STT): a key
         // in the environment alone never sends anything to its company.
         .arg("--only-named-hosted")
@@ -119,7 +119,7 @@ impl StartedBrain {
         }
     }
 
-    /// The brain's notes so far (missing keys, the checker it fell back to).
+    /// The brain's notes so far (missing keys, the decision model it fell back to).
     pub fn notes(&self) -> Vec<String> {
         let lines = self.output.lock().unwrap_or_else(|e| e.into_inner());
         lines.iter().filter(|l| l.starts_with("note:")).cloned().collect()

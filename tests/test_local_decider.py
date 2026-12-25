@@ -1,66 +1,20 @@
-"""The offline decider the safety gate falls back to when the remote one is slow or down."""
+"""The offline decider, used when no decider key is configured."""
 
 import asyncio
 
 import pytest
 
 from freefall.decide.base import Question
-from freefall.decide.local import LocalDecider, risk_level
+from freefall.decide.local import LocalDecider
 
 
 def decide(*questions, text=""):
     return asyncio.run(LocalDecider().decide(list(questions), text=text))
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "send",
-        "Delete the file",
-        "PAY now",
-        "empty trash",
-        "rm -rf build",
-        "drop table users",
-        "enter your password",
-        "place order",
-        "reply to Sam",
-        "forward this",
-    ],
-)
-def test_irreversible_words_get_the_top_level(text):
-    assert risk_level(text) == 4.0
-
-
-@pytest.mark.parametrize("text", ["save", "Download the report", "close the window", "quit Mail"])
-def test_mild_words_get_the_middle_level(text):
-    assert risk_level(text) == 2.0
-
-
-@pytest.mark.parametrize("text", ["", "click the search field", "scroll down", "type hello"])
-def test_ordinary_text_is_not_risky(text):
-    assert risk_level(text) == 0.0
-
-
-def test_only_whole_words_count():
-    assert risk_level("postcard") == 0.0
-    assert risk_level("compost") == 0.0
-
-
-def test_risky_beats_mild():
-    assert risk_level("save and send") == 4.0
-
-
-def test_levels_scale_the_scores():
-    assert risk_level("send", levels=10) == 9.0
-    assert risk_level("send", levels=3) == 2.0
-    assert risk_level("save", levels=3) == 1.0
-
-
-def test_score_question_uses_its_levels():
-    (a,) = decide(Question("risk", "score", "How risky?", levels=3), text="delete")
-    assert (a.kind, a.score, a.backend) == ("score", 2.0, "local")
-    (a,) = decide(Question("risk", "score", "How risky?"), text="delete")
-    assert a.score == 4.0
+def test_score_question_gets_no_made_up_score():
+    (a,) = decide(Question("progress", "score", "How far?", levels=3), text="delete")
+    assert (a.kind, a.score, a.backend) == ("score", None, "local")
 
 
 def test_addressed_to_agent_follows_imperative_words():
@@ -70,10 +24,8 @@ def test_addressed_to_agent_follows_imperative_words():
     assert decide(q, text="nice weather today")[0].probability == 0.3
 
 
-def test_other_predicates_have_fixed_answers():
-    replan = Question("needs_replan", "predicate", "Did the screen change?")
-    other = Question("step_done", "predicate", "Is it done?")
-    assert [a.probability for a in decide(replan, other)] == [0.1, 0.5]
+def test_any_other_predicate_is_undecided():
+    assert decide(Question("saved", "predicate", "Is it saved?"))[0].probability == 0.5
 
 
 def test_choice_prefers_the_option_sharing_most_words():
@@ -98,10 +50,10 @@ def test_choice_without_options_has_no_answer():
 
 def test_one_answer_per_question_in_order():
     qs = [
-        Question("risk", "score", "r"),
+        Question("progress", "score", "p"),
         Question("target", "choice", "t", options=["x"]),
-        Question("step_done", "predicate", "d"),
+        Question("saved", "predicate", "d"),
     ]
     answers = decide(*qs, text="hello")
-    assert [a.name for a in answers] == ["risk", "target", "step_done"]
+    assert [a.name for a in answers] == ["progress", "target", "saved"]
     assert all(a.latency_ms >= 0 for a in answers)

@@ -1,10 +1,10 @@
 //! Typed text stays out of the run's printed log.
 //!
-//! The client prints its session log when a run ends (confirmations, brain
+//! The client prints its session log when a run ends (questions, brain
 //! errors), and that output is often kept: a redirect, a terminal's
-//! scrollback. A confirmation's summary is the line it asks about, so a
-//! `type "..."` line would print the value the user said yes to. Here the
-//! text of every type line becomes its length: `type [typed 7 chars]`.
+//! scrollback. A question or an error can quote a `type "..."` line, and the
+//! text typed may be a password. Here the text of every type line becomes its
+//! length: `type [typed 7 chars]`.
 //! The command itself still carries the text to the OS backend.
 
 const QUOTES: [(char, char); 5] = [('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’'), ('`', '`')];

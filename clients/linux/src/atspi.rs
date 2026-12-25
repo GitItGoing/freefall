@@ -9,14 +9,11 @@
 //!   trees are never read: for them only the pid of the connection is asked.
 //! - Password text is never read: no Text call is made on it, and nothing
 //!   under it is walked or listed. The field itself is listed by role and
-//!   frame only (`privacy::SECURE_ROLE`), and whether it has focus is read
-//!   from its state set, so typing into it can be refused without a yes.
+//!   frame only (`privacy::SECURE_ROLE`).
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::Focus;
 use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
@@ -26,7 +23,7 @@ pub fn role(name: &str) -> (&'static str, bool) {
         "password text" => ("field", true),
         "push button" | "toggle button" | "button" => ("button", false),
         "text" | "entry" | "editbar" => ("field", false),
-        "terminal" => ("terminal", false), // not a text field for the focus floor: Return runs a command
+        "terminal" => ("terminal", false), // not a text field: Return runs a command
         "link" => ("link", false),
         "page tab" => ("tab", false),
         "menu item" | "check menu item" | "radio menu item" => ("menuitem", false),
@@ -109,10 +106,8 @@ fn is_dialog_name(role_name: &str) -> bool {
 
 /// AtspiStateType bits used here.
 pub mod state {
-    pub const ACTIVE: u32 = 1;
     pub const EDITABLE: u32 = 7;
     pub const ENABLED: u32 = 8;
-    pub const FOCUSED: u32 = 12;
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
     pub const VISIBLE: u32 = 30;
@@ -134,8 +129,6 @@ pub struct Accessible {
     pub text: Option<String>,
     /// STATE_ENABLED / STATE_SENSITIVE.
     pub enabled: bool,
-    /// STATE_FOCUSED.
-    pub focused: bool,
     /// Component.GetExtents mapped to frame pixels by the backend.
     pub rect: [i64; 4],
     /// A dialog, alert or file chooser by its numeric role (`is_dialog`);
@@ -158,7 +151,6 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         value: if secure { None } else { a.text.clone() },
         enabled: a.enabled,
         secure,
-        focused: a.focused,
         owner: Some(app),
         rect: a.rect,
         dialog: !secure && (a.dialog || is_dialog_name(&a.role_name)),
@@ -183,17 +175,31 @@ pub struct ObjRef {
     pub path: String,
 }
 
-/// What one Accessible call batch returns for a node.
+/// What a node says about itself.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeInfo {
     pub role: u32,
     pub role_name: String,
     pub name: String,
     pub description: String,
-    pub states: Vec<u32>,
     pub interfaces: Vec<String>,
-    /// Component.GetExtents in screen coordinates, when it has Component.
+}
+
+/// What to ask a node next, now that its role is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Want {
+    pub extents: bool,
+    pub children: bool,
+    pub text: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Inside {
+    /// Component.GetExtents in screen coordinates.
     pub extents: Option<[i32; 4]>,
+    pub children: Vec<ObjRef>,
+    /// Text interface contents, at most [`MAX_TEXT`] characters.
+    pub text: Option<String>,
 }
 
 impl NodeInfo {
@@ -207,24 +213,19 @@ impl NodeInfo {
     }
 }
 
-/// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
-/// not password text.
+/// The D-Bus side of AT-SPI. The three reads take many nodes at once, so the
+/// answers are waited for together. In them None is a node that is gone or
+/// does not answer that; an error is an app or a bus that does not answer at
+/// all. The walk asks for text and children only of nodes that are not
+/// password text.
 pub trait Source {
     /// Applications registered with the AT-SPI registry (their root objects).
     fn apps(&mut self) -> Result<Vec<ObjRef>, String>;
     /// Unix pid of the D-Bus connection that owns `bus`.
     fn pid(&mut self, bus: &str) -> Option<u32>;
-    fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
-    /// Only the numeric role and the state set: never a name, a text or an
-    /// extent. Full-screen drive reads apps with nothing more than this.
-    fn role_and_states(&mut self, obj: &ObjRef) -> Result<(u32, Vec<u32>), String>;
-    fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
-    /// Text interface contents, at most `max` characters.
-    fn text(&mut self, obj: &ObjRef, max: i32) -> Option<String>;
-    /// Application name (the root accessible's Name), for `--private`.
-    fn app_name(&mut self, app: &ObjRef) -> Option<String> {
-        self.info(app).ok().map(|i| i.name)
-    }
+    fn states(&mut self, objs: &[ObjRef]) -> Result<Vec<Option<Vec<u32>>>, String>;
+    fn infos(&mut self, objs: &[ObjRef]) -> Result<Vec<Option<NodeInfo>>, String>;
+    fn insides(&mut self, asks: &[(ObjRef, Want)]) -> Result<Vec<Inside>, String>;
     /// Action.DoAction on the first action named in `preferred`. An element
     /// with none of them is refused: action 0 could be anything.
     fn do_action(&mut self, obj: &ObjRef, preferred: &[&str]) -> Result<(), String>;
@@ -234,6 +235,9 @@ pub trait Source {
 }
 
 pub const MAX_NODES: usize = 3000;
+/// Nodes read together. The first ones in reading order go first, so a tree
+/// over MAX_NODES still loses its end and not its depth.
+const BATCH: usize = 256;
 pub const MAX_DEPTH: usize = 48;
 pub const MAX_TEXT: i32 = 500;
 /// Actions tried in order for `press #N`, lowercase.
@@ -330,145 +334,13 @@ pub fn target_apps(
     Ok(out)
 }
 
-// ------------------------------------------------- focus without a target app
-
-/// How much of the app in front is looked through for the focused element.
-pub const FOCUS_NODES: usize = 4000;
-pub const FOCUS_TIME: Duration = Duration::from_millis(2500);
-
-/// The active windows of the applications `mine` accepts.
-fn active_frames(src: &mut dyn Source, mine: &mut dyn FnMut(Option<u32>) -> bool) -> Result<Vec<ObjRef>, String> {
-    let mut out = Vec::new();
-    for app in src.apps()? {
-        let pid = src.pid(&app.bus);
-        if !mine(pid) {
-            continue;
-        }
-        // One app that hangs or just quit does not hide the others.
-        for w in src.children(&app).unwrap_or_default() {
-            if src
-                .role_and_states(&w)
-                .is_ok_and(|(_, states)| has_state(&states, state::ACTIVE))
-            {
-                out.push(w);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The one window that says it is active. None: no app says so, or more than
-/// one does.
-pub fn active_frame(src: &mut dyn Source) -> Result<Option<ObjRef>, String> {
-    let mut frames = active_frames(src, &mut |_| true)?;
-    Ok(if frames.len() == 1 { frames.pop() } else { None })
-}
-
-/// The longest field name reported.
-const MAX_NAME: usize = 200;
-
-/// What has the keyboard focus in the app in front: `front` is its pid, None
-/// where only the apps know (Wayland). It looks for the element by roles and
-/// states alone, and then reads the name of that one field (or of the dialog
-/// around it), never a text. An error when no focused element is
-/// found: a toolkit without accessibility, or an app too big to look through
-/// in time.
-pub fn focus(src: &mut dyn Source, front: Option<u32>) -> Result<Focus, String> {
-    let frames = active_frames(src, &mut |pid| front.is_none() || pid == front)?;
-    let [frame] = frames.as_slice() else {
-        return Err(format!("{} windows say they are active, not one", frames.len()));
-    };
-    let deadline = Instant::now() + FOCUS_TIME;
-    // Every element looked at, with the index of the one it is in.
-    let mut seen: Vec<(ObjRef, Option<usize>)> = Vec::new();
-    let mut focused: Vec<(usize, usize)> = Vec::new();
-    let mut todo = vec![(frame.clone(), None, 0)];
-    // A part that could not be read may hold the password field itself.
-    let mut unread = None;
-    while let Some((obj, parent, depth)) = todo.pop() {
-        if seen.len() >= FOCUS_NODES || Instant::now() > deadline {
-            return Err("the app in front is too big to look through for a password field".into());
-        }
-        let me = seen.len();
-        seen.push((obj, parent));
-        // Asked twice: an element that just went away is not a part of the
-        // app that can not be read.
-        let state = match src.role_and_states(&seen[me].0) {
-            Err(_) => src.role_and_states(&seen[me].0),
-            ok => ok,
-        };
-        let (role, states) = match state {
-            Ok(s) => s,
-            Err(why) => {
-                unread = Some(why);
-                continue;
-            }
-        };
-        if depth > 0 && !has_state(&states, state::SHOWING) {
-            continue;
-        }
-        if has_state(&states, state::FOCUSED) {
-            // A container can carry the state next to the field in it, so
-            // one password field among them decides.
-            if role == ROLE_PASSWORD_TEXT {
-                return Ok(Focus {
-                    secure: true,
-                    field: None,
-                });
-            }
-            focused.push((depth, me));
-        }
-        match src.children(&seen[me].0) {
-            Ok(kids) if kids.is_empty() => {}
-            Ok(_) if depth >= MAX_DEPTH => unread = Some("it is nested too deep".into()),
-            Ok(kids) => todo.extend(kids.into_iter().map(|c| (c, Some(me), depth + 1))),
-            Err(why) => unread = Some(why),
-        }
-    }
-    if let Some(why) = unread {
-        return Err(format!("a part of the app in front could not be read: {why}"));
-    }
-    let deepest = *focused
-        .iter()
-        .max_by_key(|(depth, _)| *depth)
-        .ok_or("the app in front does not say what has the keyboard focus")?;
-    // Two of them next to each other: no guess which one gets the keys.
-    let one = focused.iter().filter(|(depth, _)| *depth == deepest.0).count() == 1;
-    Ok(Focus {
-        secure: false,
-        field: if one { field_name(src, &seen, deepest.1) } else { None },
-    })
-}
-
-/// The role and name of a focused text field; None when it is something else.
-/// A terminal is reported as a field: the safety gate asks before Return in a
-/// field, and in a terminal Return runs the command.
-fn field_name(src: &mut dyn Source, seen: &[(ObjRef, Option<usize>)], at: usize) -> Option<(String, String)> {
-    let info = src.info(&seen[at].0).ok()?;
-    let role = match role(known_name(info.role, &info.role_name)).0 {
-        role @ ("field" | "combobox") => role,
-        "terminal" => "field",
-        // A page of a word processor, a text area a web page made itself.
-        _ if has_state(&info.states, state::EDITABLE) => "field",
-        _ => return None,
-    };
-    // Its name only. LibreOffice puts the text of a paragraph in the
-    // description, and Qt names a drop-down list after the chosen entry.
-    let mut name = some(&info.name).filter(|_| role != "combobox" || has_state(&info.states, state::EDITABLE));
-    let mut around = seen[at].1;
-    while name.is_none()
-        && let Some(i) = around
-    {
-        // Else the dialog it is in. Never a window or a tab: some editors
-        // name those after the first line of the text.
-        let parent = src.info(&seen[i].0).ok();
-        name = parent
-            .filter(|p| is_dialog(p.role, &p.role_name))
-            .and_then(|p| some(&p.name).or_else(|| some(&p.description)));
-        around = seen[i].1;
-    }
-    let name = name.unwrap_or_default().chars().take(MAX_NAME).collect();
-    Some((role.to_string(), name))
+/// One node of the walk. `read` is None until it was read, and stays None
+/// for one that is hidden or gone.
+struct Node {
+    obj: ObjRef,
+    depth: usize,
+    read: Option<(Accessible, Listed)>,
+    children: Vec<usize>,
 }
 
 struct Walk<'a> {
@@ -479,8 +351,7 @@ struct Walk<'a> {
     buses: HashMap<String, bool>,
     region: [f64; 4],
     frame: [u32; 2],
-    nodes: usize,
-    listed: Vec<Listed>,
+    nodes: Vec<Node>,
 }
 
 impl Walk<'_> {
@@ -497,72 +368,114 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
-        if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
-            return None;
+    fn add(&mut self, obj: ObjRef, depth: usize) -> usize {
+        self.nodes.push(Node {
+            obj,
+            depth,
+            read: None,
+            children: Vec::new(),
+        });
+        self.nodes.len() - 1
+    }
+
+    /// Read everything under `roots`, a batch at a time.
+    fn run(&mut self, roots: &[usize]) -> Result<(), String> {
+        // The next node in reading order is the last one.
+        let mut todo: Vec<usize> = roots.iter().rev().copied().collect();
+        let mut asked = 0;
+        while !todo.is_empty() && asked < MAX_NODES {
+            let n = todo.len().min(BATCH).min(MAX_NODES - asked);
+            let batch = todo.split_off(todo.len() - n);
+            asked += n;
+            self.read(&batch)?;
+            for i in batch {
+                todo.extend(self.nodes[i].children.iter().rev());
+            }
         }
-        self.nodes += 1;
-        let info = self.src.info(obj).ok()?;
+        Ok(())
+    }
+
+    fn read(&mut self, batch: &[usize]) -> Result<(), String> {
+        let objs: Vec<ObjRef> = batch.iter().map(|i| self.nodes[*i].obj.clone()).collect();
+        let states = self.src.states(&objs)?;
         // The application root has no SHOWING state; below it, hidden
         // subtrees (other tabs, closed menus) are skipped.
-        if depth > 0 && !has_state(&info.states, state::SHOWING) {
-            return None;
+        let shown: Vec<(usize, Vec<u32>)> = batch
+            .iter()
+            .zip(states)
+            .filter_map(|(i, s)| Some((*i, s?)))
+            .filter(|(i, s)| self.nodes[*i].depth == 0 || has_state(s, state::SHOWING))
+            .collect();
+        let objs: Vec<ObjRef> = shown.iter().map(|(i, _)| self.nodes[*i].obj.clone()).collect();
+        let infos = self.src.infos(&objs)?;
+        let mut asks = Vec::new();
+        let mut known = Vec::new();
+        for (((i, states), obj), info) in shown.into_iter().zip(objs).zip(infos) {
+            let Some(info) = info else { continue };
+            let secure = info.secure();
+            let role_name = if secure {
+                "password text"
+            } else {
+                known_name(info.role, &info.role_name)
+            }
+            .to_string();
+            let (norm, _) = role(&role_name);
+            // Password text: no Text call, no children, never listed.
+            let want = Want {
+                extents: info.has("Component"),
+                children: !secure,
+                text: !secure && matches!(norm, "field" | "terminal") && info.has("Text"),
+            };
+            asks.push((obj, want));
+            known.push((i, states, info, role_name, norm));
         }
-        let secure = info.secure();
-        let rect = info
-            .extents
-            .map(|e| to_frame(e, self.region, self.frame))
-            .unwrap_or([0, 0, 0, 0]);
-        let role_name = if secure {
-            "password text".to_string()
-        } else {
-            known_name(info.role, &info.role_name).to_string()
-        };
-        let (norm, _) = role(&role_name);
-        // Password text: no Text call, no children, never listed.
-        let text = if !secure && matches!(norm, "field" | "terminal") && info.has("Text") {
-            self.src.text(obj, MAX_TEXT)
-        } else {
-            None
-        };
-        let enabled = has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE);
-        let mut a = Accessible {
-            role_name,
-            name: info.name.clone(),
-            description: info.description.clone(),
-            text,
-            enabled,
-            focused: has_state(&info.states, state::FOCUSED),
-            rect,
-            dialog: !secure && is_dialog(info.role, &info.role_name),
-            children: Vec::new(),
-        };
-        if secure {
-            // Listed by role and frame only (focus #N, press #N, a confirmed
-            // type #N); its children are never asked for.
-            self.listed.push(Listed {
-                role: SECURE_ROLE.to_string(),
-                title: None,
-                label: None,
+        let insides = self.src.insides(&asks)?;
+        for (((i, states, info, role_name, norm), (obj, _)), inside) in known.into_iter().zip(asks).zip(insides) {
+            let secure = info.secure();
+            let rect = inside
+                .extents
+                .map(|e| to_frame(e, self.region, self.frame))
+                .unwrap_or([0, 0, 0, 0]);
+            // A password field is listed by role and frame only (focus #N,
+            // press #N, type #N).
+            let listed = Listed {
+                role: if secure { SECURE_ROLE } else { norm }.to_string(),
+                title: some(&info.name).filter(|_| !secure),
+                label: some(&info.description).filter(|_| !secure),
                 rect,
                 obj: obj.clone(),
-            });
-            return Some(a);
-        }
-        self.listed.push(Listed {
-            role: norm.to_string(),
-            title: some(&a.name),
-            label: some(&a.description),
-            rect,
-            obj: obj.clone(),
-        });
-        for child in self.src.children(obj).unwrap_or_default() {
-            if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
+            };
+            let read = Accessible {
+                role_name,
+                enabled: has_state(&states, state::ENABLED) || has_state(&states, state::SENSITIVE),
+                rect,
+                dialog: !secure && is_dialog(info.role, &info.role_name),
+                name: info.name,
+                description: info.description,
+                text: inside.text,
+                children: Vec::new(),
+            };
+            self.nodes[i].read = Some((read, listed));
+            let depth = self.nodes[i].depth + 1;
+            if depth > MAX_DEPTH {
                 continue;
             }
-            if let Some(c) = self.node(&child, depth + 1) {
-                a.children.push(c);
+            for child in inside.children {
+                if child.bus == obj.bus || self.owned_by_target(&child.bus) {
+                    let c = self.add(child, depth);
+                    self.nodes[i].children.push(c);
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// The tree under `i`, and its objects in reading order.
+    fn take(&mut self, i: usize, listed: &mut Vec<Listed>) -> Option<Accessible> {
+        let (mut a, l) = self.nodes[i].read.take()?;
+        listed.push(l);
+        for c in std::mem::take(&mut self.nodes[i].children) {
+            a.children.extend(self.take(c, listed));
         }
         Some(a)
     }
@@ -586,16 +499,16 @@ pub fn read_tree(
         buses,
         region,
         frame,
-        nodes: 0,
-        listed: Vec::new(),
+        nodes: Vec::new(),
     };
-    let mut roots = Vec::new();
-    for app in &apps {
-        if let Some(a) = w.node(app, 0) {
-            roots.push(to_ax(&a, target));
-        }
-    }
-    Ok((roots, w.listed))
+    let roots: Vec<usize> = apps.into_iter().map(|app| w.add(app, 0)).collect();
+    w.run(&roots)?;
+    let mut listed = Vec::new();
+    let trees = roots
+        .into_iter()
+        .filter_map(|r| w.take(r, &mut listed))
+        .collect::<Vec<_>>();
+    Ok((trees.iter().map(|a| to_ax(a, target)).collect(), listed))
 }
 
 /// The listed object an element of the table refers to (same role, title,
@@ -855,14 +768,24 @@ pub mod tests {
         assert!(!is_dialog(23, "frame") && !is_dialog(39, "panel"));
     }
 
+    /// Info, children, text, states and extents.
+    type FakeNode = (NodeInfo, Vec<ObjRef>, Option<String>, Vec<u32>, [i32; 4]);
+
     /// A scripted AT-SPI bus: two applications, one of them the target.
-    #[derive(Default)]
+    #[derive(Default, Clone)]
     pub struct FakeBus {
         pub pids: HashMap<String, u32>,
-        pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
+        pub nodes: HashMap<ObjRef, FakeNode>,
         pub text_reads: Vec<ObjRef>,
-        pub info_reads: Vec<ObjRef>,
+        /// Every node anything was asked of, and those asked for more than
+        /// their states.
         pub state_reads: Vec<ObjRef>,
+        pub info_reads: Vec<ObjRef>,
+        pub child_reads: Vec<ObjRef>,
+        /// Closed right after its states were read.
+        pub closes: Option<ObjRef>,
+        /// The app answers this many more reads, then none.
+        pub answers: Option<usize>,
         pub acted: Vec<(String, ObjRef)>,
     }
 
@@ -905,15 +828,22 @@ pub mod tests {
                 role_name: role_name.into(),
                 name: name.into(),
                 description: String::new(),
-                states: if role_name == "application" {
-                    vec![0, 0]
-                } else {
-                    showing()
-                },
                 interfaces,
-                extents: Some(ext),
             };
-            self.nodes.insert(o, (info, kids, text.map(str::to_string)));
+            let states = if role_name == "application" {
+                vec![0, 0]
+            } else {
+                showing()
+            };
+            self.nodes
+                .insert(o, (info, kids, text.map(str::to_string), states, ext));
+        }
+
+        fn answer(&mut self) -> Result<(), String> {
+            if let Some(left) = self.answers.as_mut() {
+                *left = left.checked_sub(1).ok_or("at-spi: the app does not answer")?;
+            }
+            Ok(())
         }
 
         /// Target app `:1.5` (pid 10): window > [Name entry, password, Go button, hidden panel > secret button,
@@ -1004,7 +934,7 @@ pub mod tests {
                 vec![obj(":1.5", "/secret")],
                 None,
             );
-            b.nodes.get_mut(&obj(":1.5", "/hidden")).unwrap().0.states = vec![1 << state::ENABLED, 0];
+            b.nodes.get_mut(&obj(":1.5", "/hidden")).unwrap().3 = vec![1 << state::ENABLED, 0];
             b.add(
                 obj(":1.5", "/secret"),
                 "push button",
@@ -1051,22 +981,37 @@ pub mod tests {
         fn pid(&mut self, bus: &str) -> Option<u32> {
             self.pids.get(bus).copied()
         }
-        fn role_and_states(&mut self, o: &ObjRef) -> Result<(u32, Vec<u32>), String> {
-            self.state_reads.push(o.clone());
-            let (info, _, _) = self.nodes.get(o).ok_or("gone")?;
-            Ok((info.role, info.states.clone()))
+        fn states(&mut self, objs: &[ObjRef]) -> Result<Vec<Option<Vec<u32>>>, String> {
+            self.answer()?;
+            self.state_reads.extend_from_slice(objs);
+            let states = objs.iter().map(|o| self.nodes.get(o).map(|n| n.3.clone())).collect();
+            if let Some(gone) = &self.closes {
+                self.nodes.remove(gone);
+            }
+            Ok(states)
         }
-
-        fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
-            self.info_reads.push(o.clone());
-            self.nodes.get(o).map(|n| n.0.clone()).ok_or("gone".into())
+        fn infos(&mut self, objs: &[ObjRef]) -> Result<Vec<Option<NodeInfo>>, String> {
+            self.answer()?;
+            self.info_reads.extend_from_slice(objs);
+            Ok(objs.iter().map(|o| self.nodes.get(o).map(|n| n.0.clone())).collect())
         }
-        fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
-            self.nodes.get(o).map(|n| n.1.clone()).ok_or("gone".into())
-        }
-        fn text(&mut self, o: &ObjRef, _max: i32) -> Option<String> {
-            self.text_reads.push(o.clone());
-            self.nodes.get(o).and_then(|n| n.2.clone())
+        fn insides(&mut self, asks: &[(ObjRef, Want)]) -> Result<Vec<Inside>, String> {
+            self.answer()?;
+            let mut out = Vec::new();
+            for (o, want) in asks {
+                if want.text {
+                    self.text_reads.push(o.clone());
+                }
+                if want.children {
+                    self.child_reads.push(o.clone());
+                }
+                out.push(self.nodes.get(o).map_or_else(Inside::default, |n| Inside {
+                    extents: want.extents.then_some(n.4),
+                    children: if want.children { n.1.clone() } else { Vec::new() },
+                    text: n.2.clone().filter(|_| want.text),
+                }));
+            }
+            Ok(out)
         }
         fn do_action(&mut self, o: &ObjRef, _preferred: &[&str]) -> Result<(), String> {
             self.acted.push(("press".into(), o.clone()));
@@ -1097,7 +1042,7 @@ pub mod tests {
         // Frame shows global [100,100,400,300] at 800x600 (scale 2).
         let (roots, listed) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
         assert!(
-            bus.info_reads.iter().all(|o| o.bus != ":1.9"),
+            bus.state_reads.iter().all(|o| o.bus != ":1.9"),
             "the other app's objects are never read, even embedded"
         );
         assert!(
@@ -1110,12 +1055,12 @@ pub mod tests {
             "password text is never read"
         );
         assert!(
-            !bus.info_reads.contains(&obj(":1.5", "/pw/inner")),
+            !bus.state_reads.contains(&obj(":1.5", "/pw/inner")) && !bus.child_reads.contains(&obj(":1.5", "/pw")),
             "nothing under a password field is walked"
         );
         assert!(
-            !bus.info_reads.contains(&obj(":1.5", "/secret")),
-            "hidden subtrees are skipped"
+            !bus.state_reads.contains(&obj(":1.5", "/secret")) && !bus.info_reads.contains(&obj(":1.5", "/hidden")),
+            "hidden subtrees are skipped, and a hidden node is asked for its states only"
         );
         let (table, _) = freefall_client_core::privacy::element_table(&roots, target, [800, 600]);
         let rows: Vec<_> = table
@@ -1144,22 +1089,6 @@ pub mod tests {
         assert_eq!(pw.obj, obj(":1.5", "/pw"));
         let wire = serde_json::to_string(&table).unwrap();
         assert!(!wire.contains("hunter2") && !wire.contains("Password") && !wire.contains("inner"));
-        // Not focused yet: typing lands nowhere secure; a click on it does.
-        use freefall_client_core::privacy::types_into_secure;
-        assert!(!types_into_secure(&roots, target, None));
-        assert!(types_into_secure(&roots, target, Some((30, 100))));
-        assert!(
-            !types_into_secure(&roots, target, Some((30, 30))),
-            "a click in the Name field"
-        );
-
-        // STATE_FOCUSED on the password field: typing lands there.
-        let mut bus = FakeBus::fixture();
-        bus.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.states[0] |= 1 << state::FOCUSED;
-        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
-        assert!(types_into_secure(&roots, target, None));
-        assert!(bus.text_reads.iter().all(|o| o.path != "/pw"), "still never read");
-
         // A reused pid (other start time) reads nothing at all.
         let mut bus = FakeBus::fixture();
         let reused = TargetBinding {
@@ -1167,7 +1096,7 @@ pub mod tests {
             start_time: 99,
         };
         let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
-        assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
+        assert!(roots.is_empty() && listed.is_empty() && bus.state_reads.is_empty());
     }
 
     #[test]
@@ -1222,6 +1151,102 @@ pub mod tests {
         assert_eq!(dialog("Go"), None);
     }
 
+    const TARGET: TargetBinding = TargetBinding { pid: 10, start_time: 7 };
+
+    fn walk(bus: &mut FakeBus) -> Result<Vec<String>, String> {
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let region = [0.0, 0.0, 1000.0, 1000.0];
+        let (_, listed) = read_tree(bus, TARGET, &probe, region, [1000, 1000])?;
+        Ok(listed.into_iter().filter_map(|l| l.title).collect())
+    }
+
+    /// `rows` rows in the fixture's window, each with a button in it.
+    fn long_list(rows: usize) -> FakeBus {
+        let mut bus = FakeBus::fixture();
+        for i in 0..rows {
+            let (row, cell) = (format!("/row{i}"), format!("/row{i}/b"));
+            let button = obj(":1.5", &cell);
+            bus.add(
+                button.clone(),
+                "push button",
+                43,
+                &format!("b{i}"),
+                [0, 0, 9, 9],
+                vec![],
+                None,
+            );
+            bus.add(
+                obj(":1.5", &row),
+                "list item",
+                32,
+                &format!("r{i}"),
+                [0, 0, 9, 9],
+                vec![button],
+                None,
+            );
+        }
+        let rows = (0..rows).map(|i| obj(":1.5", &format!("/row{i}")));
+        bus.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1 = rows.collect();
+        bus
+    }
+
+    #[test]
+    fn nodes_read_together_keep_the_reading_order() {
+        // More rows than one batch: each row is still followed by its button.
+        let rows = BATCH + 10;
+        let names = walk(&mut long_list(rows)).unwrap();
+        let expected = (0..rows).flat_map(|i| [format!("r{i}"), format!("b{i}")]);
+        assert_eq!(names[2..], expected.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_tree_over_the_limit_loses_its_end_and_not_its_depth() {
+        let mut bus = long_list(MAX_NODES * 2);
+        let names = walk(&mut bus).unwrap();
+        assert_eq!(bus.state_reads.len(), MAX_NODES, "never more, however many there are");
+        assert_eq!(
+            names[2..6],
+            ["r0", "b0", "r1", "b1"],
+            "the first rows with what is in them"
+        );
+        let buttons = names.iter().filter(|n| n.starts_with('b')).count();
+        assert!(buttons > MAX_NODES / 3, "{buttons} buttons read");
+    }
+
+    #[test]
+    fn a_node_that_closes_while_it_is_read_is_left_out() {
+        let mut bus = FakeBus::fixture();
+        bus.closes = Some(obj(":1.5", "/name"));
+        let names = walk(&mut bus).unwrap();
+        assert_eq!(names, ["gtk_fixture", "Freefall Fixture", "Go", "Plug"]);
+        // The whole app closed: nothing, and no error.
+        let mut bus = FakeBus::fixture();
+        bus.closes = Some(obj(":1.5", "/org/a11y/atspi/accessible/root"));
+        assert_eq!(walk(&mut bus), Ok(vec![]));
+        let mut bus = FakeBus::fixture();
+        bus.pids.remove(":1.5");
+        bus.pids.remove(":1.7");
+        assert_eq!(walk(&mut bus), Ok(vec![]), "never there");
+    }
+
+    #[test]
+    fn an_app_that_goes_silent_is_an_error_and_not_a_shorter_list() {
+        for answers in 0..6 {
+            let mut bus = FakeBus::fixture();
+            bus.answers = Some(answers);
+            let read = walk(&mut bus);
+            assert_eq!(read, Err("at-spi: the app does not answer".into()), "after {answers}");
+        }
+    }
+
+    #[test]
+    fn a_tree_that_contains_itself_ends() {
+        let mut bus = FakeBus::fixture();
+        bus.nodes.get_mut(&obj(":1.5", "/go")).unwrap().1 = vec![obj(":1.5", "/w"), obj(":1.5", "/go")];
+        assert!(!walk(&mut bus).unwrap().is_empty());
+        assert!(bus.state_reads.len() <= MAX_NODES);
+    }
+
     #[test]
     fn states_and_mapping() {
         assert!(has_state(&showing(), state::SHOWING));
@@ -1238,151 +1263,5 @@ pub mod tests {
             ..Default::default()
         };
         assert!(info.secure(), "the numeric role wins over a translated name");
-    }
-
-    fn set(b: &mut FakeBus, bus: &str, path: &str, bits: &[u32]) {
-        let states = &mut b.nodes.get_mut(&obj(bus, path)).unwrap().0.states;
-        for bit in bits {
-            states[(bit / 32) as usize] |= 1 << (bit % 32);
-        }
-    }
-
-    fn field(name: &str) -> Result<Focus, String> {
-        Ok(Focus {
-            secure: false,
-            field: Some(("field".into(), name.into())),
-        })
-    }
-
-    #[test]
-    fn drive_learns_which_field_has_the_focus_and_no_text() {
-        let root = "/org/a11y/atspi/accessible/root";
-        let secure = Ok(Focus {
-            secure: true,
-            field: None,
-        });
-        let mut b = FakeBus::fixture();
-        assert!(focus(&mut b, Some(10)).is_err(), "no window says it is active");
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        assert!(focus(&mut b, Some(10)).is_err(), "no focused element: ask");
-        assert!(b.info_reads.is_empty(), "no name is read on the way");
-        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
-        assert_eq!(focus(&mut b, Some(10)), field("Name"));
-        assert_eq!(b.info_reads, [obj(":1.5", "/name")], "the name of that one field");
-        assert_eq!(
-            focus(&mut b, None),
-            field("Name"),
-            "Wayland: the apps say who is active"
-        );
-        // The app in front is another one, or one without accessibility.
-        assert!(focus(&mut b, Some(20)).is_err());
-        assert!(focus(&mut b, Some(999)).is_err());
-        // A field without a name does not take the window's: an editor's
-        // title can be the first line of the text.
-        b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0.name = " ".into();
-        assert_eq!(focus(&mut b, Some(10)), field(""));
-        // It takes the one of a dialog around it.
-        b.nodes.get_mut(&obj(":1.5", "/w")).unwrap().0.role_name = "dialog".into();
-        b.nodes.get_mut(&obj(":1.5", "/w")).unwrap().0.role = ROLE_DIALOG;
-        assert_eq!(focus(&mut b, Some(10)), field("Freefall Fixture"));
-        // Two at once: no guess.
-        set(&mut b, ":1.5", "/go", &[state::FOCUSED]);
-        assert_eq!(focus(&mut b, Some(10)), Ok(Focus::default()));
-        // A window that keeps the state next to the password field in it.
-        set(&mut b, ":1.5", "/w", &[state::FOCUSED]);
-        set(&mut b, ":1.5", "/pw", &[state::FOCUSED]);
-        b.info_reads.clear();
-        assert_eq!(focus(&mut b, Some(10)), secure);
-        assert!(
-            b.text_reads.is_empty() && b.info_reads.is_empty(),
-            "nothing of a password field"
-        );
-        // A page of a word processor: not a "text" by role, but editable.
-        let mut b = FakeBus::fixture();
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        set(&mut b, ":1.5", "/go", &[state::FOCUSED, state::EDITABLE]);
-        assert!(matches!(focus(&mut b, Some(10)), Ok(Focus { field: Some((r, _)), .. }) if r == "field"));
-        // A terminal: Return runs the command there, as in any field.
-        b.nodes.get_mut(&obj(":1.5", "/go")).unwrap().0.role_name = "terminal".into();
-        assert!(matches!(focus(&mut b, Some(10)), Ok(Focus { field: Some((r, _)), .. }) if r == "field"));
-        // LibreOffice describes a paragraph with its text: not a name.
-        let mut b = FakeBus::fixture();
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        set(&mut b, ":1.5", "/name", &[state::FOCUSED, state::EDITABLE]);
-        let info = &mut b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0;
-        info.name = String::new();
-        info.description = "Dear Ada, the diagnosis".into();
-        assert_eq!(focus(&mut b, Some(10)), field(""));
-        // A drop-down list is named after what is chosen in it, unless one
-        // can type in it.
-        let info = &mut b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0;
-        (info.role_name, info.name) = ("combo box".into(), "Divorced".into());
-        info.description = String::new();
-        let combo = |name: &str| {
-            Ok(Focus {
-                secure: false,
-                field: Some(("combobox".into(), name.into())),
-            })
-        };
-        assert_eq!(focus(&mut b, Some(10)), combo("Divorced"), "editable: a real name");
-        b.nodes.get_mut(&obj(":1.5", "/name")).unwrap().0.states[0] &= !(1 << state::EDITABLE);
-        assert_eq!(focus(&mut b, Some(10)), combo(""));
-        // A button: Space would press it, and its name alone is not enough.
-        let mut b = FakeBus::fixture();
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE, state::FOCUSED]);
-        set(&mut b, ":1.5", "/go", &[state::FOCUSED]);
-        assert_eq!(focus(&mut b, Some(10)), Ok(Focus::default()));
-        // A focused field in a hidden panel (another tab) is not in use.
-        let mut b = FakeBus::fixture();
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        set(&mut b, ":1.5", "/pw", &[state::FOCUSED]);
-        b.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.states[0] &= !(1 << state::SHOWING);
-        assert!(focus(&mut b, Some(10)).is_err());
-        // Two windows that both say they are active: no guess.
-        let mut b = FakeBus::fixture();
-        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        assert_eq!(active_frame(&mut b).unwrap(), Some(obj(":1.5", "/w")));
-        let kids = &mut b.nodes.get_mut(&obj(":1.9", root)).unwrap().1;
-        kids.push(obj(":1.9", "/b"));
-        set(&mut b, ":1.9", "/b", &[state::ACTIVE]);
-        assert!(focus(&mut b, None).is_err());
-        assert_eq!(active_frame(&mut b).unwrap(), None);
-    }
-
-    #[test]
-    fn a_part_that_can_not_be_read_may_hold_the_password_field() {
-        let mut b = FakeBus::fixture();
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
-        assert_eq!(focus(&mut b, Some(10)), field("Name"));
-        let kids = &mut b.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1;
-        kids.push(obj(":1.5", "/ghost"));
-        assert!(focus(&mut b, Some(10)).unwrap_err().contains("could not be read"));
-        // The password field itself was found all the same.
-        set(&mut b, ":1.5", "/pw", &[state::FOCUSED]);
-        assert!(focus(&mut b, Some(10)).unwrap().secure);
-        // So may a part below the depth it looks at.
-        let mut b = FakeBus::fixture();
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
-        let deep = |i: usize| obj(":1.5", &format!("/deep{i}"));
-        for i in 0..=MAX_DEPTH {
-            b.add(deep(i), "panel", 39, "", [0, 0, 10, 10], vec![deep(i + 1)], None);
-        }
-        b.nodes.get_mut(&obj(":1.5", "/w")).unwrap().1.push(deep(0));
-        assert!(focus(&mut b, Some(10)).unwrap_err().contains("too deep"));
-    }
-
-    #[test]
-    fn an_app_too_big_or_looping_is_an_error_in_time() {
-        let mut b = FakeBus::fixture();
-        set(&mut b, ":1.5", "/w", &[state::ACTIVE]);
-        set(&mut b, ":1.5", "/name", &[state::FOCUSED]);
-        // Every button lists itself twice: the walk would never end.
-        let go = obj(":1.5", "/go");
-        b.nodes.get_mut(&go).unwrap().1 = vec![go.clone(), go.clone()];
-        assert!(focus(&mut b, Some(10)).unwrap_err().contains("too big"));
-        assert!(b.state_reads.len() <= FOCUS_NODES + 10);
     }
 }

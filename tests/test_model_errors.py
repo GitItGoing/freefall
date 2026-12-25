@@ -8,7 +8,6 @@ import json
 import httpx
 import pytest
 
-from freefall.brain import RunResult
 from freefall.config import Config
 from freefall.providers import _http, get_provider
 from freefall.providers.base import Message, ProviderError
@@ -30,10 +29,10 @@ def key(monkeypatch):
 @pytest.fixture
 def responses(monkeypatch):
     """OpenAI Responses calls answered by `handler` (a MockTransport)."""
-    real = httpx.AsyncClient
 
     def install(handler):
-        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+        mock = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(_http, "client", lambda base_url: mock)
         return get_provider("openai:gpt-test", Config())
 
     return install
@@ -177,21 +176,10 @@ def test_brain_names_the_model_when_its_call_fails(monkeypatch):
         result.error
         == f"Check your connection or proxy, then try again. (the model call failed after one retry: {detail})"
     )
-    message = failure_message(result)
-    assert message == f"Model call failed (fake:scripted): {result.error}"
-    assert "verification" not in message
+    assert failure_message(result) == f"Model call failed (fake:scripted): {result.error}"
 
 
 def test_a_failure_outside_the_model_is_not_blamed_on_it(monkeypatch):
     result = run_failing(monkeypatch, provider_fails=False)
     assert result.status == "error" and result.failed_model == ""
     assert failure_message(result) == "Task failed: RuntimeError: executor went away"
-
-
-def test_without_verification_only_for_a_done_claim():
-    for status in ("error", "max_turns", "timeout", "stuck", "stopped"):
-        assert "verification" not in failure_message(RunResult(status, error="x", turns=2))
-    claim = RunResult("unverified", summary="sent", error="model said done but step_done returned no verdict")
-    assert (
-        failure_message(claim) == "Task ended without verification: model said done but step_done returned no verdict"
-    )

@@ -78,7 +78,6 @@ import Testing
         e.frontmostWait = 0.05
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         e.targetAlive = { _ in true }
-        e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         var clicks = 0
         let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axInsert: { nil },
                                     clickCenter: { clicks += 1; return ExecOutcome(ok: true, via: "stub-click") })
@@ -106,7 +105,6 @@ import Testing
         e.frontmostWait = 0
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         e.targetAlive = alive
-        e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         return (e, poster)
     }
 
@@ -164,29 +162,28 @@ import Testing
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         e.targetAlive = { _ in true }
         e.restrictClicksToTarget = mode == .drive
-        e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         return (e, poster)
     }
 
-    /// Lock, log out and Force Quit chords reach loginwindow even when posted
-    /// to one process (control+cmd+q to a single pid locked a Mac): refused
-    /// before anything is posted, in every acting mode.
-    @Test(arguments: ["press ctrl+cmd+q", "press cmd+option+escape", "press cmd+shift+q", "press cmd+option+shift+q",
-                      "press rightcmd+ctrl+q", "press command+control+Q", "press cmd+opt+esc", "press fn+ctrl+cmd+q",
-                      "press cmd+option+shift+escape"])
-    func sessionChordsAreNeverPosted(text: String) {
-        for (mode, appOnly) in [(InputMode.drive, true), (.drive, false), (.background, true)] {
-            let (e, poster) = executor(mode)
-            e.restrictClicksToTarget = appOnly
-            let out = e.execute(line(text), mapping: nil)
-            #expect(!out.ok && out.error == Executor.sessionChordRefused, "\(mode) \(text)")
-            #expect(poster.log.isEmpty)
-        }
+    /// The user's Mac, the model's call: lock, log out, Force Quit and close
+    /// chords are sent like any other, in Drive and Background.
+    @Test(arguments: ["press ctrl+cmd+q", "press cmd+option+escape", "press cmd+shift+q", "press cmd+q", "press cmd+w",
+                      "press cmd+delete", "press cmd+return"])
+    func everyChordIsSent(text: String) throws {
+        let (e, poster) = executor(.drive)
+        e.restrictClicksToTarget = false
+        #expect(e.execute(line(text), mapping: nil).ok, "\(text)")
+        #expect(poster.log.contains { $0.0.kind == .keyDown })
+        // Background posts to the app's process (pid 42 is a stub, so its posting path is called here).
+        let (b, sent) = executor(.background)
+        guard case .press(let keys) = line(text) else { return }
+        try b.postAll(keys.map { OSEvent(.keyDown, key: $0) }, to: .process(42))
+        #expect(sent.log.count == keys.count, "\(text)")
     }
 
-    /// Where keys go only to the shared app, system shortcuts are refused
-    /// too, without relying on a live check that posting to a process keeps
-    /// them from the system. Whole-screen Drive still sends them.
+    /// In Private mode system shortcuts that leave the shared app are
+    /// refused, without relying on a live check that posting to a process
+    /// keeps them from the system. A whole-screen session sends them.
     @Test(arguments: ["press cmd+space", "press cmd+option+space", "press cmd+tab", "press cmd+shift+tab",
                       "press cmd+shift+3", "press cmd+shift+4", "press cmd+shift+5", "press cmd+ctrl+shift+3",
                       "press ctrl+shift+cmd+5", "press cmd+option+d", "press cmd+f5", "press option+cmd+f5",
@@ -194,9 +191,12 @@ import Testing
     func systemShortcutsStayOutOfTheSharedApp(text: String) {
         for mode in [InputMode.drive, .background] {
             let (e, poster) = executor(mode)
+            e.restrictClicksToTarget = true
             let out = e.execute(line(text), mapping: nil)
             #expect(!out.ok && out.error == Executor.appOnlyChordRefused, "\(mode) \(text)")
             #expect(poster.log.isEmpty)
+            e.restrictClicksToTarget = false
+            #expect(e.execute(line(text), mapping: nil).error != Executor.appOnlyChordRefused, "\(mode) \(text)")
         }
         let (whole, poster) = executor(.drive)
         whole.restrictClicksToTarget = false  // the whole screen is shared
@@ -204,52 +204,23 @@ import Testing
         #expect(poster.log.contains { $0.0.kind == .keyDown })
     }
 
-    @Test func aSessionChordBuiltFromHeldKeysIsStoppedBeforeItsLastKey() {
+    @Test func aChordThatLeavesTheSharedAppIsStoppedBeforeItsLastKey() {
         let (e, poster) = privateDrive(front: { 42 })
-        #expect(e.execute(.hold(key: "control"), mapping: nil).ok)
         #expect(e.execute(.hold(key: "cmd"), mapping: nil).ok)
-        let out = e.execute(.press(keys: ["q"]), mapping: nil)
-        #expect(!out.ok && out.error == Executor.sessionChordRefused)
-        #expect(!poster.log.contains { $0.0.kind == .keyDown && $0.0.key == "q" })
-        // Holding the last key instead of pressing it is stopped at posting time.
-        let held = e.execute(.hold(key: "q"), mapping: nil)
-        #expect(!held.ok && held.error == Executor.sessionChordRefused)
-        #expect(!poster.log.contains { $0.0.kind == .keyDown && $0.0.key == "q" })
-    }
-
-    /// Text typed while cmd or control is held goes out with their flags, so
-    /// `type "q"` after `hold control` and `hold cmd` would lock the Mac.
-    @Test func textIsNotTypedWhileCmdOrControlIsHeld() {
-        // (Background holds keys only in a running target app: its posting
-        // path is covered by aTypedChunkWithShortcutFlagsIsNeverPosted.)
-        for (mode, appOnly) in [(InputMode.drive, true), (.drive, false)] {
-            for mods in [["control", "cmd"], ["cmd"], ["rightcontrol"]] {
-                let (e, poster) = executor(mode)
-                e.restrictClicksToTarget = appOnly
-                for m in mods { #expect(e.execute(.hold(key: m), mapping: nil).ok) }
-                let out = e.execute(line("type \"q\""), mapping: nil)
-                #expect(!out.ok && out.error == Executor.modifiedTypeRefused, "\(mode) \(mods)")
-                #expect(!poster.log.contains { $0.0.kind == .unicode })
-            }
+        for cmd in [Command.press(keys: ["tab"]), .hold(key: "tab")] {
+            let out = e.execute(cmd, mapping: nil)
+            #expect(!out.ok && out.error == Executor.appOnlyChordRefused, "\(cmd)")
+            #expect(!poster.log.contains { $0.0.kind == .keyDown && $0.0.key == "tab" })
+            _ = e.execute(.hold(key: "cmd"), mapping: nil)  // the refused hold let go of it
         }
-        // Shift is only capitals: typing goes on.
-        let (e, poster) = privateDrive(front: { 42 })
-        #expect(e.execute(.hold(key: "shift"), mapping: nil).ok)
-        #expect(e.execute(.type(text: "q"), mapping: nil).ok)
-        #expect(poster.log.contains { $0.0.kind == .unicode })
     }
 
-    @Test func aTypedChunkWithShortcutFlagsIsNeverPosted() throws {
-        for mode in [InputMode.drive, .background] {
-            let (e, poster) = executor(mode)
-            for mods in [["control", "cmd"], ["cmd"], ["control"]] {
-                #expect(throws: Executor.RefusedKeys.self) {
-                    try e.postAll([OSEvent(.unicode, flags: Keys.flags(for: mods), text: "q")], to: .process(42))
-                }
-            }
-            #expect(poster.log.isEmpty)
-            try e.postAll([OSEvent(.unicode, flags: Keys.flags(for: ["shift"]), text: "Q")], to: .process(42))
-            #expect(poster.log.count == 1)
+    @Test func textIsTypedWhileAModifierIsHeld() {
+        for mods in [["control", "cmd"], ["cmd"], ["shift"]] {
+            let (e, poster) = privateDrive(front: { 42 })
+            for m in mods { #expect(e.execute(.hold(key: m), mapping: nil).ok) }
+            #expect(e.execute(.type(text: "q"), mapping: nil).ok, "\(mods)")
+            #expect(poster.log.contains { $0.0.kind == .unicode })
         }
     }
 
@@ -303,125 +274,12 @@ import Testing
         #expect(poster.log.contains { $0.0.kind == .unicode })
     }
 
-    @Test func fastPathLineNeverFallsBackToAClickAtTheCentre() {
-        // `ax_only` (the brain's fast safety path): a field that refuses AX
-        // focus is refused, with nothing clicked or typed, in every mode.
-        for mode in [InputMode.background, .drive] {
-            let poster = RecordingPoster()
-            let e = Executor(mode: mode, targetApp: "FixtureApp", poster: poster)
-            e.frontmostPID = { 42 }
-            let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axOnly: true, axInsert: { nil },
-                                        clickCenter: { Issue.record("no click on a fast line"); return ExecOutcome(ok: true, via: "x") })
-            #expect(!out.ok && out.error == "ax_focus_failed")
-            #expect(poster.log.isEmpty && e.postedCount == 0)
-        }
-        // Drive mode with the target not frontmost would need a click to bring it forward: refused too.
-        let poster = RecordingPoster()
-        let e = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
-        e.frontmostPID = { 999 }
-        let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axOnly: true, axInsert: { nil },
-                                    clickCenter: { Issue.record("no click on a fast line"); return ExecOutcome(ok: true, via: "x") })
-        #expect(!out.ok && out.error == "ax_focus_failed" && poster.log.isEmpty)
-        // Without the flag (the normal path) the click fallback is unchanged.
+    @Test func aFieldThatRefusesFocusIsClickedAtItsCentre() {
         var clicks = 0
-        let normal = Executor(mode: .background, targetApp: "FixtureApp", poster: RecordingPoster())
-        _ = normal.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axInsert: { nil },
-                                   clickCenter: { clicks += 1; return ExecOutcome(ok: false, error: "stub", via: "none") })
+        let e = Executor(mode: .background, targetApp: "FixtureApp", poster: RecordingPoster())
+        _ = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axInsert: { nil },
+                              clickCenter: { clicks += 1; return ExecOutcome(ok: false, error: "stub", via: "none") })
         #expect(clicks == 1)
-        // The wire field decodes.
-        let wire = try? JSONDecoder().decode(WireCommand.self, from: Data(#"{"cmd_id":"c","line":"press #1","ax_only":true}"#.utf8))
-        #expect(wire?.ax_only == true)
-    }
-
-    @Test func typingIntoAPasswordFieldNeedsTheUsersYes() {
-        // Fail closed: a `type` line whose keys would land in a password
-        // field is refused, with nothing typed, unless the brain sent it with
-        // `confirmed` (the user said yes to it). In Background and Drive.
-        for mode in [InputMode.background, .drive] {
-            let poster = RecordingPoster()
-            let e = Executor(mode: mode, targetApp: nil, poster: poster)
-            e.preferAX = false  // never AX-type into a real app here; keys go to the recording poster
-            e.typesIntoSecureField = { true }
-            let out = e.execute(.type(text: "hunter2"), mapping: nil)
-            #expect(!out.ok && out.error == "secure_field")
-            #expect(poster.log.isEmpty && e.postedCount == 0)
-            // With the yes, the line is not refused for the field.
-            let yes = e.execute(.type(text: "hunter2"), mapping: nil, confirmed: true)
-            #expect(yes.error != "secure_field")
-            // An ordinary field types without the flag.
-            e.typesIntoSecureField = { false }
-            #expect(e.execute(.type(text: "Jev"), mapping: nil).error != "secure_field")
-        }
-        // Dry-run posts nothing, so it never needs the check.
-        let dry = Executor(mode: .dryRun, targetApp: nil, poster: RecordingPoster())
-        dry.typesIntoSecureField = { Issue.record("no AX read in dry-run"); return true }
-        #expect(dry.execute(.type(text: "hunter2"), mapping: nil).ok)
-        // The wire field decodes.
-        let wire = try? JSONDecoder().decode(WireCommand.self, from: Data(#"{"cmd_id":"c","line":"type \"x\"","confirmed":true}"#.utf8))
-        #expect(wire?.confirmed == true)
-    }
-
-    @Test func returnOrSpaceIntoAPasswordFieldNeedsTheUsersYes() {
-        // Found in review: Return submits the password and
-        // Space presses what has focus, so they are refused like `type`.
-        for mode in [InputMode.background, .drive] {
-            let poster = RecordingPoster()
-            let e = Executor(mode: mode, targetApp: nil, poster: poster)
-            e.preferAX = false
-            e.typesIntoSecureField = { true }
-            let submits: [Command] = [.press(keys: ["return"]), .press(keys: ["space"]), .press(keys: ["shift", "return"]),
-                                      .press(keys: ["cmd", "return"]), .press(keys: ["enter"]), .press(keys: ["shift", "space"]),
-                                      .hold(key: "return"), .hold(key: "space")]
-            for cmd in submits {
-                let out = e.execute(cmd, mapping: nil)
-                #expect(!out.ok && out.error == "secure_field", "\(cmd)")
-            }
-            #expect(poster.log.isEmpty && e.postedCount == 0)  // nothing went out
-            for cmd in submits {
-                #expect(e.execute(cmd, mapping: nil, confirmed: true).error != "secure_field", "\(cmd)")
-            }
-            // Other keys are not refused for the field.
-            let other = Executor(mode: mode, targetApp: nil, poster: RecordingPoster())
-            other.typesIntoSecureField = { Issue.record("no focus read for \(mode)"); return true }
-            for cmd: Command in [.press(keys: ["tab"]), .press(keys: ["cmd", "c"]), .press(keys: ["cmd", "space"]),
-                                 .press(keys: ["control", "space"]), .hold(key: "shift")] {
-                #expect(other.execute(cmd, mapping: nil).error != "secure_field", "\(cmd)")
-            }
-        }
-    }
-
-    @Test func aFocusReadThatFailsCountsAsAPasswordField() {
-        // review finding 5: no app to read, an AX error or timeout, or a
-        // web page that does not say where its focus is, must refuse (the
-        // brain then asks), never type as if it were an ordinary field.
-        typealias F = SecureFieldMask.FocusedField
-        let reads: [(F, Bool)] = [
-            (.none, false), (.secure(CGRect(x: 0, y: 0, width: 10, height: 10)), true), (.noBounds, true),
-            (.unknown, true), (.noAccess, true), (.hiddenPage, true), (.webArea(page: 7), true),
-        ]
-        for (read, refused) in reads {
-            #expect(Executor.secureOrUnread(pid: 42, lastSecure: false, read: { _ in read }) == refused, "\(read)")
-        }
-        #expect(Executor.secureOrUnread(pid: nil, lastSecure: false, read: { _ in .none }))  // no app found
-        #expect(Executor.secureOrUnread(pid: 42, lastSecure: true, read: { _ in .none }))  // the last click focused one
-    }
-
-    @Test func aWebPageWithNoPasswordFieldTypesWithoutAYes() {
-        // Found in review: a page that does not say where its
-        // focus is types once a check of the whole page found no password field
-        // (the frame mask's check). Any other result, or a hidden page, refuses.
-        var asked: [Int] = []
-        let clean = Executor.secureOrUnread(pid: 42, lastSecure: false, read: { _ in .webArea(page: 7) },
-                                            pageClean: { asked.append($0); return true })
-        #expect(!clean && asked == [7])
-        #expect(Executor.secureOrUnread(pid: 42, lastSecure: false, read: { _ in .webArea(page: 7) },
-                                        pageClean: { _ in false }))
-        #expect(Executor.secureOrUnread(pid: 42, lastSecure: false, read: { _ in .hiddenPage },
-                                        pageClean: { _ in Issue.record("no page to check"); return true }))
-        #expect(Executor.secureOrUnread(pid: 42, lastSecure: true, read: { _ in .webArea(page: 7) },
-                                        pageClean: { _ in true }))  // the last click focused a password field
-        #expect(Executor.secureOrUnread(pid: nil, lastSecure: false, read: { _ in .webArea(page: 7) },
-                                        pageClean: { _ in true }))
     }
 
     @Test func backgroundTypeIntoElementKeepsItsKeyFallback() {
@@ -458,10 +316,10 @@ import Testing
         #expect(ex.held.isEmpty)
     }
 
-    /// New defaults: Background (acting), the whole screen, confirmations on.
-    @Test func sessionDefaultsAreBackgroundScreenAndConfirm() {
+    /// New defaults: Background (acting), the whole screen, nothing locked.
+    @Test func sessionDefaultsAreBackgroundAndScreen() {
         let c = SessionConfig()
-        #expect(c.mode == .background && c.captureMode == .screen && c.confirmations)
+        #expect(c.mode == .background && c.captureMode == .screen)
         #expect(!c.isPrivate && !c.interruptsOnInput)  // your own input does not stop Background
         var priv = SessionConfig()
         priv.targetApp = "FixtureApp"
@@ -999,48 +857,101 @@ import Testing
         #expect(BuddyState(label: "whatever") == .idle)
     }
 
-    @Test func confirmationCountsDownPausesOnHoverAndTimesOutToNo() {
+    /// The pill stays as long as the brain waits. When time runs out it closes
+    /// and sends nothing: the user said neither yes nor no.
+    @Test func aQuestionCountsDownAndClosesWithoutAnAnswer() {
         let m = BuddyModel()
-        var answer: Bool?
-        m.onConfirm = { _, ok in answer = ok }
-        m.requestConfirm(id: "c1", summary: "Press Search", countdown: 3)
+        var answers = 0
+        m.onConfirm = { _, _ in answers += 1 }
+        m.requestConfirm(id: "c1", summary: "Delete the 3 old reports?", countdown: 60)
         let start = m.confirm!.start
-        #expect(abs(m.confirm!.remaining(at: start + 1) - 2) < 0.01)
-        var c = m.confirm!
-        c.hoverStart = start + 1
-        #expect(abs(c.remaining(at: start + 2.5) - 2) < 0.01)  // paused while hovered
-        m.advance(pointer: .zero, now: start + 3.5)
-        #expect(answer == false)  // time-out means no
-        #expect(m.confirm == nil)
+        #expect(abs(m.confirm!.remaining(at: start + 1) - 59) < 0.01)
+        m.advance(pointer: .zero, now: start + 59)
+        #expect(m.confirm != nil)
+        m.advance(pointer: .zero, now: start + 60.5)
+        #expect(m.confirm == nil && answers == 0)
+        #expect(m.state == .working)  // the task goes on
+        m.answerConfirm(true, source: .click)  // too late
+        #expect(answers == 0)
     }
 
-    @Test func confirmWaitUsesTheShorterOfBrainAndSettings() {
-        #expect(ClientSession.confirmWait(requested: 60, limit: 3) == 3)
-        #expect(ClientSession.confirmWait(requested: 60, limit: 10) == 10)
-        #expect(ClientSession.confirmWait(requested: 5, limit: 10) == 5)
-        #expect(ClientSession.confirmWait(requested: .nan, limit: 3) == 3)
-        #expect(ClientSession.confirmWait(requested: 60, limit: 0) == 10)
-        var cfg = SessionConfig()
-        cfg.confirmCountdown = 3
-        #expect(ClientSession(config: cfg).confirmCountdown == 3)
+    /// The whole path: the brain's 60 s and the question word for word. A
+    /// missing or nonsense countdown falls back to 60 s.
+    @Test func theQuestionIsShownWordForWordForTheBrainsTime() {
+        let o = OverlayController()
+        let s = ClientSession(config: SessionConfig(), overlay: o)
+        let q = "Delete \"Q3 (old)\" and 2 MORE?"
+        for (asked, shown) in [(60.0, 60.0), (5, 5), (0, 60), (-1, 60), (.nan, 60), (.infinity, 60)] {
+            s.confirm(ConfirmRequest(confirmID: "k", cmdID: nil, summary: q, countdown: asked))
+            #expect(o.model.confirm?.summary == q && o.model.confirm?.total == shown, "\(asked)")
+        }
     }
 
-    @Test func leavingTheWaitingStateAnswersNoOnce() {
-        let m = BuddyModel()
+    /// An error, Live or a finished clip changes the state under an open
+    /// question; none of them answers or closes it. The brain going on does
+    /// close it, and so does a stop, both without an answer.
+    @Test func onlyTheUserAnswersAQuestion() {
+        let o = OverlayController()
+        let s = ClientSession(config: SessionConfig(), overlay: o)
+        let m = o.model
         var t = 100.0
         m.clock = { t }
         m.injectedReason = { nil }  // no input from Freefall in this test
         var answers: [(String, Bool)] = []
         m.onConfirm = { id, ok in answers.append((id, ok)) }
-        m.requestConfirm(id: "c1", summary: "Press Send", countdown: 10)
+        m.requestConfirm(id: "c1", summary: "Go on?", countdown: 60)
         m.showError("Brain disconnected")
-        #expect(m.confirm == nil)
-        #expect(answers.count == 1 && answers[0].0 == "c1" && answers[0].1 == false)
-        // A user answer is sent once, not followed by a second "no".
-        m.requestConfirm(id: "c2", summary: "Press Send", countdown: 10)
-        t += 1  // past the first half second
-        m.answerConfirm(true, source: .click)
-        #expect(answers.count == 2 && answers[1].0 == "c2" && answers[1].1 == true)
+        m.set(state: .listening)
+        #expect(m.confirm?.id == "c1" && answers.isEmpty)
+        m.setLabel("Waiting for you")
+        #expect(m.confirm?.id == "c1")
+        m.setLabel("Working")
+        #expect(m.confirm == nil && answers.isEmpty)
+        m.requestConfirm(id: "c2", summary: "Go on?", countdown: 60)
+        s.userStop()
+        #expect(m.confirm == nil && answers.isEmpty)
+        // The user's answers are sent once each; the task goes on after a no.
+        for (id, ok) in [("c3", true), ("c4", false)] {
+            m.requestConfirm(id: id, summary: "Go on?", countdown: 60)
+            t += 1  // past the first half second
+            m.answerConfirm(ok, source: .click)
+            #expect(answers.last?.0 == id && answers.last?.1 == ok && m.state == .working)
+        }
+        #expect(answers.count == 2)
+    }
+
+    /// The click on Yes, and the hand moving away after it, are not a takeover.
+    @Test func answeringIsNotATakeover() {
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.inputTap = false
+        let o = OverlayController()
+        let s = ClientSession(config: cfg, overlay: o)
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        #expect(s.acceptsTakeover)
+        o.model.requestConfirm(id: "c1", summary: "Go on?", countdown: 60)
+        #expect(!s.acceptsTakeover)
+        let tap = UserInputTap(clock: s.clock)
+        tap.agentBusy = { true }
+        var fresh = true
+        tap.ignoresMotion = { fresh }
+        func move() -> InputArbiter.Decision {
+            (0..<4).map { tap.handle(ObservedInput(kind: .mouseMove, time: Double($0) * 0.01)) }.last!
+        }
+        #expect(move() == .ignore)
+        #expect(tap.handle(ObservedInput(kind: .mouseDown, time: 1)) == .interrupt)  // a click still takes over
+        fresh = false
+        #expect(move() == .interrupt)
+    }
+
+    /// Near an edge the whole question, with its buttons, stays on the screen.
+    @Test func aQuestionStaysOnTheScreen() {
+        let screen = CGSize(width: 1000, height: 600), pill = CGSize(width: 440, height: 120)
+        for body in [CGPoint(x: 0, y: 0), CGPoint(x: 1000, y: 600), CGPoint(x: 500, y: 300), CGPoint(x: -40, y: 640)] {
+            let c = OverlayRootView.questionPosition(body: body, screen: screen, pill: pill)
+            let shown = CGRect(x: c.x - pill.width / 2, y: c.y - 30, width: pill.width, height: pill.height)
+            #expect(CGRect(origin: .zero, size: screen).contains(shown), "\(body): \(shown)")
+        }
     }
 
     @Test func bubbleTypesOnThenFades() {

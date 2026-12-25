@@ -27,7 +27,6 @@ from freefall.point.gestures import Gesture, Lane, classify
 from freefall.point.wire import Rect, WireError, decode
 from freefall.privacy import box_around
 from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.server.session import Session
 from freefall.types import Frame
@@ -354,14 +353,13 @@ def brain_with(pointer, script):
     ring.push(Frame(masked_jpeg(), W, H, clock.now()))
     ks = KillSwitch()
     backend = DryRunBackend()
-    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    decider = FakeDecider()
     provider = FakeProvider(script=script)
     brain = Brain(
         provider=provider,
         decider=decider,
         ring=ring,
         executor=Executor(backend, clock, ks),
-        gate=SafetyGate(decider, platform="macos"),
         clock=clock,
         killswitch=ks,
         config=BrainConfig(max_turns=2),
@@ -371,24 +369,22 @@ def brain_with(pointer, script):
     return brain, backend, provider
 
 
-def test_planner_point_line_runs_pointer_lines_through_the_gate():
+def test_planner_point_line_runs_pointer_lines():
     pointer = ScriptedPointer(["move 150 100", "click 200 150"])
     brain, backend, provider = brain_with(pointer, 'point "Click the Search button"\ndone "ok"\n')
     result = asyncio.run(brain.run("search"))
     assert result.status == "done"
     assert pointer.calls == [("Click the Search button", True)]  # dry-run: stop after the press
-    gated = [t.command for t in result.timings]
-    assert gated[:2] == ["move 150 100  [point 1]", "click 200 150  [point 2]"]
-    assert all(t.extra["verdict"] in ("allow", "confirm") for t in result.timings)
+    assert [t.command for t in result.timings][:2] == ["move 150 100  [point 1]", "click 200 150  [point 2]"]
     assert [e.kind for e in backend.posted][:4] == ["mouse_move", "mouse_move", "mouse_down", "mouse_up"]
-    assert "Pointer lane (available" in provider.calls[0]["messages"][0].content
+    assert 'point "Click the Apply button"' in provider.calls[0]["messages"][0].content
 
 
 def test_point_without_a_pointer_feeds_back_and_runs_nothing():
     brain, backend, provider = brain_with(None, ['point "Click OK"\n', 'done "ok"\n'])
     asyncio.run(brain.run("t"))
     assert backend.posted == []
-    assert "point is unavailable" in provider.calls[1]["messages"][1].content
+    assert "point is unavailable" in provider.calls[1]["messages"][-1].content
     assert "Pointer lane" not in provider.calls[0]["messages"][0].content
 
 
@@ -400,8 +396,8 @@ def test_pointer_lines_cannot_nest_a_point():
 
 
 def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
-    """A point line in background mode: each pointer line gets a cmd id, the
-    gate and a computer.commands round trip in background mode; nothing else."""
+    """A point line in background mode: each pointer line gets a cmd id
+    and a computer.commands round trip in background mode; nothing else."""
     from freefall.server import Hub
     from freefall.server.session import HEADER
 
@@ -426,7 +422,7 @@ def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
                 await s.ring.wait_first()
                 assert s.target_app == "FixtureApp" and s.mode == "background"
                 work = asyncio.create_task(s.call("act", lines=['point "Click the Search button"']))
-                sent, safety = [], 0
+                sent = []
                 async with asyncio.timeout(5):
                     while not work.done():
                         try:
@@ -434,11 +430,7 @@ def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
                         except TimeoutError:
                             continue
                         data = event["data"]
-                        if event["type"] == "computer.safety.started":
-                            safety += 1
-                        elif event["type"] == "confirm.request":
-                            await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
-                        elif event["type"] == "computer.commands":
+                        if event["type"] == "computer.commands":
                             item = data["cmds"][0]
                             sent.append((item["line"], item["mode"], item.get("target")))
                             await send(
@@ -446,12 +438,11 @@ def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
                                 "computer.command.results",
                                 results=[dict(cmd_id=item["cmd_id"], at=1, ok=True, error="")],
                             )
-                return await work, sent, safety
+                return await work, sent
 
-    confirmed, sent, safety = asyncio.run(run())
+    confirmed, sent = asyncio.run(run())
     assert [(line, mode) for line, mode, _ in sent] == [("move 150 100", "background"), ("click 200 150", "background")]
     assert sent[1][2]["x"] == 200 and sent[1][2]["y"] == 150  # pixels, never a grid rewrite
-    assert safety == 2  # one gate per pointer line; the point line itself is never sent
     assert pointer.calls == [("Click the Search button", False)]  # live mode: no stop after press
     assert confirmed[-1].startswith('point "Click the Search button" (pointer done')
 

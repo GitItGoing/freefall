@@ -30,6 +30,10 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openrouter": ["OPENROUTER_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
+    # Optional: without one, the cloud sign-in on this computer is used
+    # (providers/cloud_auth.py).
+    "bedrock": ["AWS_BEARER_TOKEN_BEDROCK"],
+    "vertex": ["GOOGLE_OAUTH_ACCESS_TOKEN"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     # Optional Bearer key for authenticated Ollama-compatible gateways (stock
     # local Ollama runs without one; public #1276, #1283). Only Ollama's own
@@ -77,7 +81,7 @@ CONFIG_PATHS = [
 # A config file in the working directory can ride along with a cloned repo.
 # It may not reroute API traffic, screen frames or voice (provider, stt,
 # live_provider, grounder, decider), pick which env vars are
-# read as keys, weaken the safety check, or choose a program to run (codex_bin).
+# read as keys, weaken the safety rules, or choose a program to run (codex_bin).
 # The user config and an explicit --config path keep full trust; environment
 # variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset(
@@ -90,11 +94,6 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # pick (safety/egress.py).
         "allowed_providers",
         "allowed_deciders",
-        "risk_check",
-        "risk_threshold",
-        "risk_timeout_s",
-        "risk_fast_path",
-        "confirmations",
         "drive_allowed",
         "pointer",
         "dexter_url",
@@ -120,9 +119,11 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
         "app_notes",
-        # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
+        # Sent as-is to OpenAI and compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        # What the vendor holds of the screen between steps.
+        "send_only_new",
     }
 )
 
@@ -178,7 +179,6 @@ def check_base_url(vendor: str, url: str) -> None:
 
 # Turn limits when the user has not set max_turns. Drive tasks often need
 # more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing.
-# The repeat detector and Esc twice still stop a run that goes nowhere.
 DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
 
@@ -195,7 +195,7 @@ class Config:
     jpeg_quality: int = 70
     change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
-    ring_size: int = 8
+    ring_size: int = 32  # a client sends about 10 frames after every action
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
     exclude_bundle_ids: list[str] = field(default_factory=list)
 
@@ -207,24 +207,22 @@ class Config:
     max_seconds: float = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
+    # "pieces": one full screenshot, then only what changed, so the vendor's
+    # prompt cache covers the rest. "full": a full screenshot on every step;
+    # also used for a model that takes one picture, and with frames_per_turn
+    # over 1.
+    pictures: str = "pieces"
+    # Vendors that get only what is new on each step, not the whole
+    # conversation again: "openai", "anthropic". They hold the conversation,
+    # with its screenshots, between steps, in memory only: OpenAI until the
+    # connection closes (55 seconds after the last step), Anthropic up to 1
+    # hour after the last step, also for an account with zero data retention.
+    # Off: not tried with a real account yet.
+    send_only_new: list[str] = field(default_factory=list)
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
 
     # safety
-    risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
-    risk_timeout_s: float = 2.5
-    risk_check: str = "mutating"  # "mutating" | "off"
-    # First tier of the risk check: `press #N` on, or `type #N` of one plain
-    # line into, an ordinary named text field of the accessibility table
-    # skips the decider call; pixel lines never do (docs/safety.md layer 4).
-    # False: every mutating command waits for the decider.
-    risk_fast_path: bool = True
-    # Ask before irreversible, high-risk actions (send, delete, pay,
-    # credentials). False: ask only before quit and close shortcuts; deny
-    # rules still apply. Only the app
-    # that started this brain can turn it off per session (session.create
-    # `confirmations: false`); other clients can only turn it on.
-    confirmations: bool = True
     # Providers and deciders an MCP caller (freefall_run_task) or the client's
     # live.start may choose besides `provider`, `decider` and `live_provider`
     # (safety/egress.py). Local ones are always allowed. An entry without a
@@ -279,10 +277,11 @@ class Config:
     # answer with command lines fast. [ollama] think = true keeps it on for
     # every model; think = ["qwen3-vl:8b"] keeps it on for those models only.
     ollama: dict[str, Any] = field(default_factory=dict)
-    # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
-    # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
-    # "none" to turn thinking off on a server that thinks by default. "" =
-    # not sent. OpenRouter, DeepSeek and Vercel never send it.
+    # OpenAI, and OpenAI-compatible servers (openai-compatible, lmstudio,
+    # vllm, and ollama with thinking kept on): how much the model thinks, sent
+    # as is when set, e.g. "none" to turn thinking off on a server that thinks
+    # by default. "" = not sent, except to OpenAI models that think by default,
+    # which get "low". OpenRouter, DeepSeek and Vercel never send it.
     reasoning_effort: str = ""
 
     # storage
@@ -310,17 +309,24 @@ class Config:
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
-            value = os.environ.get(name)
-            if value:
+            # A stray space or line ending (a file with Windows ones) is not part of a key.
+            if value := os.environ.get(name, "").strip():
                 return value
         return None
 
     def api_key_source(self, vendor: str) -> str | None:
         """Name of the env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
-            if os.environ.get(name):
+            if os.environ.get(name, "").strip():
                 return name
         return None
+
+    def can_sign_in(self, vendor: str) -> bool:
+        """A key for `vendor` is set, or it is a cloud account this computer
+        has a sign-in for. Does not check that the sign-in still works."""
+        from .providers.cloud_auth import ready
+
+        return self.api_key(vendor) is not None or ready(vendor) is not None
 
     def base_url(self, vendor: str) -> str:
         url = self.base_url_unchecked(vendor)
@@ -372,7 +378,7 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     tomllib keeps strings, numbers and booleans apart, so without this a
     quoted number is stored as a str and only crashes where it is used
     (range(max_turns + 1), deque(maxlen=...), asyncio.timeout(...),
-    risk >= threshold). Ints are allowed for float fields: TOML users write
+    max_seconds > 0). Ints are allowed for float fields: TOML users write
     fps = 4, not 4.0.
     """
     if isinstance(current, bool):
@@ -477,7 +483,7 @@ def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
     if dropped:
         print(
             f"warning: ignoring {', '.join(dropped)} from ./freefall.toml (a working-directory "
-            "config may not change keys, endpoints or safety checks; use the user config or --config)",
+            "config may not set these; use the user config or --config)",
             file=sys.stderr,
             flush=True,
         )
@@ -614,13 +620,23 @@ def load_config(
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    cfg.pictures = cfg.pictures.strip().lower()
+    if cfg.pictures not in ("pieces", "full"):
+        raise ConfigError(
+            f"pictures must be pieces or full, not {cfg.pictures!r} (check FREEFALL_PICTURES or the config file)"
+        )
+    if unknown := sorted(set(cfg.send_only_new) - {"openai", "anthropic"}):
+        raise ConfigError(
+            f"send_only_new can have openai and anthropic, not {', '.join(unknown)} "
+            "(check FREEFALL_SEND_ONLY_NEW or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
-    # public #1220: a planner on this computer keeps the safety check and
+    # public #1220: a planner on this computer keeps the decision model and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local
 

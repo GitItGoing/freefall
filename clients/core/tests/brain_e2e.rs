@@ -11,9 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::fakes;
+use freefall_client_core::picture::Pixels;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::{BrainEvent, Mode};
-use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 
@@ -130,6 +130,41 @@ fn dry_run_demo_with_the_real_brain_posts_nothing() {
     assert!(click.is_some(), "the demo click was planned: {:?}", c.results);
     assert!(c.said.iter().any(|s| s.contains("dry run")), "{:?}", c.said);
     assert!(h.posted.borrow().is_empty(), "dry-run posts nothing");
+}
+
+#[test]
+fn the_real_brain_takes_frames_as_pixels() {
+    let Some(b) = brain() else { return };
+    let (backends, h) = fakes::backends(None);
+    let rgb = vec![200; 640 * 400 * 3];
+    let screen = Pixels {
+        width: 640,
+        height: 400,
+        rgb,
+    };
+    *h.pixels.borrow_mut() = Some(screen);
+    let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(ClientConfig::new("freefall-test/0.1"), t, backends);
+    assert_eq!(c.start(Duration::from_secs(5)).unwrap().pixels, Some(true));
+    // A still screen, a change, and another size before the task looks.
+    c.capture_once().unwrap();
+    c.capture_once().unwrap();
+    h.pixels.borrow_mut().as_mut().unwrap().rgb[7] = 0;
+    c.capture_once().unwrap();
+    let rgb = vec![90; 800 * 600 * 3];
+    let screen = Pixels {
+        width: 800,
+        height: 600,
+        rgb,
+    };
+    *h.pixels.borrow_mut() = Some(screen);
+    run_demo(&mut c);
+    assert!(
+        c.results.len() >= 4 && c.results.iter().all(|r| r.ok),
+        "{:?}",
+        c.results
+    );
+    assert!(!c.log.iter().any(|l| l.contains("brain error")), "{:?}", c.log);
 }
 
 #[test]
@@ -312,10 +347,8 @@ fn private_background_demo_with_the_real_brain_stays_on_the_target() {
         binding: APP,
         name: "FixtureApp".into(),
     };
-    // This client reports no keyboard focus and cannot approve (Deny). The
-    // demo clicks the text field under (640, 360) and types a phrase with
-    // spaces: the click names the focus (a "field"), so nothing asks.
-    assert_eq!(cfg.confirm, ConfirmPolicy::Deny);
+    // The demo clicks the text field under (640, 360) and types a phrase with
+    // spaces. This client can not ask, and nothing asks.
     let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
     let mut c = Client::new(cfg, t, backends);
     c.start(Duration::from_secs(5)).unwrap();

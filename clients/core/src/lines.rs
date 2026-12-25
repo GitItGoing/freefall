@@ -81,8 +81,8 @@ pub enum Line {
     FocusElement {
         n: u32,
     },
-    /// Open or bring forward an app, or open a folder, by name. Posts no input
-    /// events, but it acts.
+    /// Open or bring forward an app, or open a folder, a path or a link. Posts
+    /// no input events, but it acts.
     Open {
         target: String,
     },
@@ -94,7 +94,6 @@ pub enum Line {
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
-pub const MAX_OPEN_CHARS: usize = 200;
 
 impl Line {
     pub fn is_element(&self) -> bool {
@@ -327,11 +326,8 @@ pub fn parse(line: &str) -> Result<Line, String> {
         },
         "open" => {
             let target = unquote(quoted)?;
-            if target.trim().is_empty()
-                || target.chars().count() > MAX_OPEN_CHARS
-                || target.chars().any(char::is_control)
-            {
-                return Err("open needs an app or folder name".into());
+            if target.trim().is_empty() || target.chars().any(char::is_control) {
+                return Err("open needs an app, a folder, a path or a link".into());
             }
             Line::Open { target }
         }
@@ -473,7 +469,13 @@ mod tests {
                 target: "Notepad".into()
             }
         );
-        assert!(open.posts_input(), "open acts, so the mode gate applies");
+        assert!(open.posts_input(), "open acts, so the session's mode applies");
+        let link = format!("https://example.com:8080/a?q={}#top", "x".repeat(3000));
+        assert_eq!(
+            parse(&format!("open \"{link}\"")).unwrap(),
+            Line::Open { target: link },
+            "a long link stays whole"
+        );
     }
 
     #[test]

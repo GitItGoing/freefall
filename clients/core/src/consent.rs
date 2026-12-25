@@ -3,7 +3,7 @@
 //! and audio, and says yes before anything is captured. The answer is kept
 //! per set of recipients in `~/.freefall/client-consent.json`: a run whose
 //! recipients were all accepted before goes ahead, a new one (another model,
-//! a hosted safety check) asks again. Everything staying on this computer
+//! a hosted decision model) asks again. Everything staying on this computer
 //! still needs the first yes.
 //!
 //! `--fake` runs send the fixture frame, never this computer's screen, and do
@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 
 /// The file the accepted recipients live in, under `~/.freefall`.
 pub const FILE: &str = "client-consent.json";
+
+/// Said in every run that can act, before it does.
+pub const ACTS: &str =
+    "Freefall does what the model writes, without asking you first, unless the model asks you a question.";
 
 /// Shows the question and reads the answer; None when no one can answer.
 pub type Ask = Box<dyn FnMut(&str) -> Option<String>>;
@@ -267,7 +271,7 @@ mod tests {
         // The same set on a later run: no question.
         g.check(&names(&["Anthropic"]), &mut |l| out.push(l)).unwrap();
         assert_eq!(asked.borrow().len(), 1);
-        // A hosted safety check adds OpenAI: ask again, naming what is new.
+        // A hosted decision model adds OpenAI: ask again, naming what is new.
         g.check(&names(&["Anthropic", "OpenAI"]), &mut |l| out.push(l)).unwrap();
         assert_eq!(asked.borrow().len(), 2);
         assert!(asked.borrow()[1].contains("OpenAI is new"), "{:?}", asked.borrow());

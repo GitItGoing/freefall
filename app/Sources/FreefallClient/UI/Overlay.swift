@@ -28,7 +28,7 @@ final class OverlayPanel: NSPanel {
     override var ignoresMouseEvents: Bool {
         didSet { OwnWindows.set(windowNumber, ignoresMouseEvents: ignoresMouseEvents) }
     }
-    override var canBecomeKey: Bool { true }  // Esc on the confirmation pill
+    override var canBecomeKey: Bool { true }  // Esc on a question
     override var canBecomeMain: Bool { false }
 
     /// Input Freefall posted itself never reaches the pill: the agent cannot
@@ -65,6 +65,18 @@ struct OverlayRootView: View {
 
     func local(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x - origin.x, y: p.y - origin.y) }
 
+    /// Widest a question gets before it wraps.
+    static let questionWidth: CGFloat = 460
+
+    /// Centre of the question's 60 pt slot: its top edge under the companion,
+    /// moved so the whole pill (as last measured) stays on the screen.
+    static func questionPosition(body: CGPoint, screen: CGSize, pill: CGSize?) -> CGPoint {
+        let half = (pill?.width ?? questionWidth) / 2 + 8
+        let x = max(half, min(body.x, screen.width - half))
+        let top = max(8, min(body.y + Theme.Buddy.pillGap, screen.height - (pill?.height ?? 34) - 8))
+        return CGPoint(x: x, y: top + 30)
+    }
+
     var body: some View {
         let pose = model.pose
         let tip = local(pose.tip)
@@ -92,7 +104,7 @@ struct OverlayRootView: View {
                     .position(local(r.point))
                     .allowsHitTesting(false)
             }
-            if model.visible && onThisScreen {
+            if (model.visible || model.confirm != nil) && onThisScreen {  // a question always shows
                 BuddyView(state: model.state, micLevel: model.micLevel, time: pose.time, breath: pose.breath,
                           burst: model.burstStart.map { pose.time - $0 })
                     .scaleEffect(pose.scale, anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
@@ -114,8 +126,9 @@ struct OverlayRootView: View {
                     .background(GeometryReader { g in
                         Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
                     })
-                    .frame(width: 600, height: 60)
-                    .position(x: center.x, y: center.y + Theme.Buddy.pillGap + 15)
+                    .frame(width: model.confirm == nil ? 600 : Self.questionWidth, height: 60, alignment: model.confirm == nil ? .center : .top)
+                    .position(model.confirm == nil ? CGPoint(x: center.x, y: center.y + Theme.Buddy.pillGap + 15)
+                        : Self.questionPosition(body: center, screen: size, pill: model.pillRect?.size))
             }
         }
         .coordinateSpace(name: "overlay")
@@ -199,16 +212,15 @@ struct InkLayer: View {
     }
 }
 
-/// Confirmation pill when a confirm is pending, else the label pill.
+/// The question while one is open, else the label pill.
 struct PillContent: View {
     @ObservedObject var model: BuddyModel
     let time: Double
     var body: some View {
         Group {
             if let c = model.confirm {
-                ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil,
-                            onApprove: { model.answerConfirm(true, source: $0) }, onCancel: { model.answerConfirm(false) })
-                    .onHover { model.hoverConfirm($0) }
+                ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total,
+                            onYes: { model.answerConfirm(true, source: $0) }, onNo: { model.answerConfirm(false) })
             } else if model.state != .idle && !model.labelText.isEmpty {
                 LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
             }
@@ -259,6 +271,15 @@ public final class OverlayController {
     public func setVisibleToCapture(_ on: Bool) {
         visibleToCapture = on
         panels.forEach { $0.sharingType = on ? .readOnly : .none }
+    }
+
+    /// After an answer: if the click made a panel take the keyboard, give it
+    /// back to the window that had it, so the next lines type there.
+    public func releaseKeyboard() {
+        for p in panels where p.isKeyWindow {
+            p.orderOut(nil)
+            p.orderFrontRegardless()
+        }
     }
 
     /// True when the user lets the model see Freefall: then anything on the

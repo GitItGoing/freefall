@@ -90,16 +90,11 @@ def test_a_malformed_choice_is_refused(bad):
 def test_an_mcp_caller_cannot_route_a_task_to_an_unconfigured_cloud():
     async def run():
         async with _session(_cfg(), "dry-run") as (_, s):
-            for args in (
-                {"provider": "openrouter:google/gemini-3.1-flash-lite"},
-                {"decider": "jev"},
-                {"provider": "fake:demo", "decider": "openai:gpt-6-luna"},
-            ):
-                with pytest.raises(ValueError, match="not allowed"):
-                    await s.call("run_task", text="open notes", **args)
-                assert s.job is None  # refused before any work, not downgraded
-            # The configured and local ones still run.
-            out = await s.call("run_task", text="open notes", provider="fake:demo", decider="heuristic")
+            with pytest.raises(ValueError, match="not allowed"):
+                await s.call("run_task", text="open notes", provider="openrouter:google/gemini-3.1-flash-lite")
+            assert s.job is None  # refused before any work, not downgraded
+            # A local one still runs.
+            out = await s.call("run_task", text="open notes", provider="fake:demo")
             assert out is not None
 
     asyncio.run(run())

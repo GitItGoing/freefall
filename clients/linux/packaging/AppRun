@@ -130,7 +130,7 @@ trap 'exit 143' TERM
 FREEFALL_OWNER_TOKEN=$("$PY" -I -c 'import secrets; print(secrets.token_hex(32))')
 FREEFALL_OWNER_BRAIN=$DEFAULT_BRAIN
 export FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
-# The brain keeps the shell's keys, but a hosted safety check or speech-to-text
+# The brain keeps the shell's keys, but a hosted decision model or speech-to-text
 # only when named (public #1250); `Freefall.AppImage brain` run by hand does not add it.
 ( brain --only-named-hosted ) &
 BRAIN=$!

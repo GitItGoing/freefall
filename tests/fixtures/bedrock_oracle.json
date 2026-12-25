@@ -1,0 +1,123 @@
+{
+ "made_with": "botocore 1.45.8, example keys from the AWS documentation",
+ "signatures": [
+  {
+   "model": "global.anthropic.claude-opus-5-6",
+   "token": "",
+   "region": "us-east-1",
+   "url": "https://bedrock-runtime.us-east-1.amazonaws.com/model/global.anthropic.claude-opus-5-6/converse-stream",
+   "body": "{\"messages\": [{\"role\": \"user\", \"content\": [{\"text\": \"h\\u00e9 \\u65e5\"}]}]}",
+   "date": "20260102T030405Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260102/us-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=1610c5742f1f77aa391d72c5eacb7368046119e4942edd34f1705c0f071bb8ea"
+  },
+  {
+   "model": "amazon.nova-2-lite-v1:0",
+   "token": "example/session+token==",
+   "region": "eu-west-1",
+   "url": "https://bedrock-runtime.eu-west-1.amazonaws.com/model/amazon.nova-2-lite-v1%3A0/converse-stream",
+   "body": "{\"messages\": [{\"role\": \"user\", \"content\": [{\"text\": \"h\\u00e9 \\u65e5\"}]}]}",
+   "date": "20260102T030405Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260102/eu-west-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=ea37802186f573b5c871bf049e205a0916848fa7d50ff20abac891422a15736c"
+  },
+  {
+   "model": "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123",
+   "token": "",
+   "region": "us-west-2",
+   "url": "https://bedrock-runtime.us-west-2.amazonaws.com/model/arn%3Aaws%3Abedrock%3Aus-west-2%3A123456789012%3Aapplication-inference-profile%2Fabc123/converse-stream",
+   "body": "{\"messages\": [{\"role\": \"user\", \"content\": [{\"text\": \"h\\u00e9 \\u65e5\"}]}]}",
+   "date": "20260102T030405Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260102/us-west-2/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=c5e5ab814404d9e29d62e5a4bb5da3bb01dc6df618beb3c9518c6fb0ab0a49ef"
+  }
+ ],
+ "stream": "AAAAdwAAAFKrtdNuCzpldmVudC10eXBlBwAMbWVzc2FnZVN0YXJ0DTpjb250ZW50LXR5cGUHABBhcHBsaWNhdGlvbi9qc29uDTptZXNzYWdlLXR5cGUHAAVldmVudHsicm9sZSI6ICJhc3Npc3RhbnQifVvg0vUAAACuAAAAV186OskLOmV2ZW50LXR5cGUHABFjb250ZW50QmxvY2tEZWx0YQ06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbg06bWVzc2FnZS10eXBlBwAFZXZlbnR7ImNvbnRlbnRCbG9ja0luZGV4IjogMCwgImRlbHRhIjogeyJyZWFzb25pbmdDb250ZW50IjogeyJ0ZXh0IjogImhtIn19feO7x40AAACeAAAAV/4bgk8LOmV2ZW50LXR5cGUHABFjb250ZW50QmxvY2tEZWx0YQ06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbg06bWVzc2FnZS10eXBlBwAFZXZlbnR7ImNvbnRlbnRCbG9ja0luZGV4IjogMSwgImRlbHRhIjogeyJ0ZXh0IjogImNsaWNrIDEwIn19xQu3eAAAAKUAAABXKOoL2As6ZXZlbnQtdHlwZQcAEWNvbnRlbnRCbG9ja0RlbHRhDTpjb250ZW50LXR5cGUHABBhcHBsaWNhdGlvbi9qc29uDTptZXNzYWdlLXR5cGUHAAVldmVudHsiY29udGVudEJsb2NrSW5kZXgiOiAxLCAiZGVsdGEiOiB7InRleHQiOiAiIDIwXG5zYXkgw6kg5pelIn19fM2fHAAAAH4AAABWoch1Bgs6ZXZlbnQtdHlwZQcAEGNvbnRlbnRCbG9ja1N0b3ANOmNvbnRlbnQtdHlwZQcAEGFwcGxpY2F0aW9uL2pzb24NOm1lc3NhZ2UtdHlwZQcABWV2ZW50eyJjb250ZW50QmxvY2tJbmRleCI6IDF9En8BdQAAAHsAAABR90xv1Qs6ZXZlbnQtdHlwZQcAC21lc3NhZ2VTdG9wDTpjb250ZW50LXR5cGUHABBhcHBsaWNhdGlvbi9qc29uDTptZXNzYWdlLXR5cGUHAAVldmVudHsic3RvcFJlYXNvbiI6ICJlbmRfdHVybiJ95w5CSwAAAL8AAABOZtEsOws6ZXZlbnQtdHlwZQcACG1ldGFkYXRhDTpjb250ZW50LXR5cGUHABBhcHBsaWNhdGlvbi9qc29uDTptZXNzYWdlLXR5cGUHAAVldmVudHsidXNhZ2UiOiB7ImlucHV0VG9rZW5zIjogMTIsICJvdXRwdXRUb2tlbnMiOiA3LCAidG90YWxUb2tlbnMiOiAxOX0sICJtZXRyaWNzIjogeyJsYXRlbmN5TXMiOiA1fX3RNxaw",
+ "frames": [
+  {
+   "headers": {
+    ":event-type": "messageStart",
+    ":content-type": "application/json",
+    ":message-type": "event"
+   },
+   "payload": {
+    "role": "assistant"
+   }
+  },
+  {
+   "headers": {
+    ":event-type": "contentBlockDelta",
+    ":content-type": "application/json",
+    ":message-type": "event"
+   },
+   "payload": {
+    "contentBlockIndex": 0,
+    "delta": {
+     "reasoningContent": {
+      "text": "hm"
+     }
+    }
+   }
+  },
+  {
+   "headers": {
+    ":event-type": "contentBlockDelta",
+    ":content-type": "application/json",
+    ":message-type": "event"
+   },
+   "payload": {
+    "contentBlockIndex": 1,
+    "delta": {
+     "text": "click 10"
+    }
+   }
+  },
+  {
+   "headers": {
+    ":event-type": "contentBlockDelta",
+    ":content-type": "application/json",
+    ":message-type": "event"
+   },
+   "payload": {
+    "contentBlockIndex": 1,
+    "delta": {
+     "text": " 20\nsay é 日"
+    }
+   }
+  },
+  {
+   "headers": {
+    ":event-type": "contentBlockStop",
+    ":content-type": "application/json",
+    ":message-type": "event"
+   },
+   "payload": {
+    "contentBlockIndex": 1
+   }
+  },
+  {
+   "headers": {
+    ":event-type": "messageStop",
+    ":content-type": "application/json",
+    ":message-type": "event"
+   },
+   "payload": {
+    "stopReason": "end_turn"
+   }
+  },
+  {
+   "headers": {
+    ":event-type": "metadata",
+    ":content-type": "application/json",
+    ":message-type": "event"
+   },
+   "payload": {
+    "usage": {
+     "inputTokens": 12,
+     "outputTokens": 7,
+     "totalTokens": 19
+    },
+    "metrics": {
+     "latencyMs": 5
+    }
+   }
+  }
+ ]
+}

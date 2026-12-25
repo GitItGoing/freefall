@@ -48,7 +48,7 @@ def test_record_only_the_request_and_portable_references():
     assert all(cmd.args["table"] == "table2" for cmd in commands)
 
 
-@pytest.mark.parametrize("status", ["asked", "stopped", "error", "timeout", "unverified", "max_turns"])
+@pytest.mark.parametrize("status", ["asked", "stopped", "error", "timeout", "max_turns"])
 def test_only_successful_nonempty_tasks_are_candidates(status):
     assert search().candidate(status) is None
     assert Recording("work", "FixtureApp").candidate("done") is None
@@ -85,7 +85,7 @@ def test_coordinate_click_uses_the_element_at_the_point_or_hands_off():
 
 @pytest.mark.parametrize(
     "field",
-    [dict(role="AXSecureTextField"), dict(placeholder="Password"), dict(help="Account PIN"), dict(dialog="Reset")],
+    [dict(role="AXSecureTextField"), dict(placeholder="Password"), dict(dialog="Reset")],
 )
 def test_sensitive_typing_disqualifies_the_whole_task_and_cannot_replay(field):
     rec = search()
@@ -108,10 +108,9 @@ def test_no_free_typing_unrequested_values_or_partial_overflow():
 
 def test_no_credentials_in_the_original_request(monkeypatch):
     monkeypatch.setenv("FREEFALL_TEST_TOKEN", "synthetic-value")
-    for text in ("reset the password", "search for synthetic-value"):
-        rec = Recording(text, "FixtureApp")
-        rec.acknowledge(command("press #2", BUTTON))
-        assert rec.candidate("done") is None
+    rec = Recording("search for synthetic-value", "FixtureApp")
+    rec.acknowledge(command("press #2", BUTTON))
+    assert rec.candidate("done") is None
 
 
 @pytest.mark.parametrize(

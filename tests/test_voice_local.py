@@ -37,7 +37,7 @@ from freefall.audio.stt import (
 from freefall.brain.prompt import system_prompt
 from freefall.cli import build_parser, main, serve_notes, voice_check
 from freefall.config import Config
-from freefall.decide.local import LocalDecider, risk_level
+from freefall.decide.local import LocalDecider
 from freefall.decide import base as dq
 from freefall.platforms import THIS_COMPUTER
 
@@ -200,7 +200,7 @@ def test_language_codes_normalize_and_reject_junk():
 
 def test_planner_prompt_names_the_language_and_keeps_commands_english():
     plain = system_prompt()
-    assert "any language" in plain and "Language: the user speaks" not in plain
+    assert "Language: the user speaks" not in plain
     es = system_prompt(language="es")
     assert "the user speaks Spanish" in es and "Command words stay in English" in es
     assert system_prompt(language="ja").count("Japanese") >= 2
@@ -465,7 +465,7 @@ def test_doctor_checks_on_device_stt_models(monkeypatch):
 
 
 # ------------------------------------------------- multilingual local checks
-def test_offline_decider_hears_requests_and_risk_in_other_languages():
+def test_offline_decider_hears_requests_in_other_languages():
     d = LocalDecider()
 
     def addressed(text):
@@ -488,19 +488,6 @@ def test_offline_decider_hears_requests_and_risk_in_other_languages():
     assert addressed("we had such a nice day") < 0.5
     for text in ("I'll procure the parts", "they formed a clique", "I've a feeling it will rain"):
         assert addressed(text) < 0.5, text
-    for text in (
-        "envía el correo",
-        "supprime le fichier",
-        "lösche alles",
-        "pague a conta",
-        "удали файл",
-        "احذف الملف",
-        "फ़ाइल हटाओ",
-        "删除文件",
-        "ファイルを削除",
-        "파일 삭제",
-    ):
-        assert risk_level(text) == 4.0, text
 
 
 # ------------------------------------------------- the done checks, offline
@@ -622,7 +609,7 @@ def test_spanish_request_drives_a_dry_run_session_through_the_scripted_model(off
     assert [c["line"] for c in cmds][:1] == ["press cmd+t"] and all(c["mode"] == "dry-run" for c in cmds)
     prompt = planner.calls[0]["messages"][0].content
     assert "the user speaks Spanish" in prompt
-    assert planner.calls[0]["messages"][1].content.startswith(f"Task: {SPANISH}")
+    assert planner.calls[0]["messages"][-1].content.startswith(f"Task: {SPANISH}")
     assert offline == []
 
 

@@ -26,11 +26,9 @@ enum Connect {
         }
         if capture == .app && args.app == nil { fail("--capture app needs --target-app NAME") }
         cfg.captureMode = capture
-        if let c = args.options["confirmations"] { cfg.confirmations = (c != "off") }
         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
         cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
-        if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
         cfg.flyToTargets = args.flags.contains("overlay")
         if let i = args.options["interrupt-on-input"] { cfg.interruptOnUserInput = (i == "yes") }
         if let t = args.options["pointer-tolerance"] {
@@ -102,7 +100,6 @@ enum Connect {
         s.events.clock = { c in
             log("clock \(c.cmd_id) obs=\(fmt(c.obs)) net=\(fmt(c.net)) inf=\(fmt(c.inf)) disp=\(fmt(c.disp)) app=\(fmt(c.app)) fb=\(fmt(c.fb))")
         }
-        s.events.safety = { e, done in if done { log("safety \(e.cmd_id) \(e.outcome ?? "?")\(e.reason.map { ": \($0)" } ?? "")") } }
         s.events.frame = { f in
             frames += 1
             if frames == 1 || frames % 20 == 0 { log("frame seq=\(f.seq) \(f.width)x\(f.height) \(f.jpeg.count / 1024) KB") }

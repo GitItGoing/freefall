@@ -28,7 +28,6 @@ class Outcome:
     state: str  # the task's last state: done | stopped | ...
     errors: tuple[str, ...]  # error messages the brain sent
     model_turns: int  # times the stub model was asked to plan
-    confirmations: tuple[str, ...] = ()  # what the user was asked to approve (the bench says yes)
 
 
 @dataclass(frozen=True)

@@ -7,7 +7,7 @@ import Security
 
 /// One executed line and its six clocks (ms), for the popover and History.
 struct Step: Identifiable, Codable, Equatable {
-    enum Status: String, Codable { case done, active, waiting, todo, failed }
+    enum Status: String, Codable { case done, active, todo, failed }
     var id: String  // cmd_id
     var line: String
     var text: String  // plain words: "Typed \"Jev\""
@@ -15,7 +15,6 @@ struct Step: Identifiable, Codable, Equatable {
     var ok = true
     var via = ""
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
-    var waitedMs: Double?  // confirmation wait inside Act
     var totalMs: Double { [see, send, think, act, app, check].compactMap { $0 }.reduce(0, +) }
 }
 
@@ -174,21 +173,6 @@ final class AppState: ObservableObject {
     }
     var pickingFirstModel = false
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
-    /// Ask before sending, deleting, paying or entering credentials (default
-    /// on). Off: Freefall asks only before quitting an app or closing a window
-    /// or tab. Sent to the brain in session.create.
-    @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
-    @Published var countdown: Int {
-        didSet {
-            let clamped = min(10, max(1, countdown))
-            if clamped != countdown {
-                countdown = clamped
-                return
-            }
-            defaults.set(countdown, forKey: "countdown")
-            session?.confirmCountdown = Double(countdown)
-        }
-    }
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
@@ -455,7 +439,6 @@ final class AppState: ObservableObject {
     private var audioGeneration = 0
     private var audioWarningShowing = false
     static let noAudioWarning = "No microphone audio"
-    var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String?
 
@@ -511,9 +494,6 @@ final class AppState: ObservableObject {
             d.set(true, forKey: "providerPickedForMe")
         }
         driveConsent = d.bool(forKey: "driveConsent")
-        confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
-        let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
-        countdown = min(10, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
@@ -575,7 +555,7 @@ final class AppState: ObservableObject {
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
     @Published var brainReportsVoiceLocal: Bool?
-    /// The planner, safety check and speech-to-text the connected brain
+    /// The planner, decision model and speech-to-text the connected brain
     /// reported (`session.created`; speech-to-text only when it leaves the
     /// Mac). A brain the app did not start can use other companies than the
     /// settings say, so the disclosure names these too (public #1250).
@@ -603,7 +583,7 @@ final class AppState: ObservableObject {
 
     /// Who receives data: the model's company, the Live model's (only while
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
-    /// safety check), and whoever the connected brain reported it uses.
+    /// decision model), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
@@ -623,11 +603,11 @@ final class AppState: ObservableObject {
     /// Where the Local (Ollama) model runs, as the brain will read it.
     var localBaseURL: String? { brainBaseURL(vendor: "ollama") }
 
-    /// What the connected brain says its safety checker is
+    /// What the connected brain says its decision model is
     /// (`session.created.decider`); nil before it says so.
     @Published var brainReportsDecider: String?
 
-    /// The safety checker: what the connected brain reported, else what the
+    /// The decision model: what the connected brain reported, else what the
     /// brain the app starts will read (environment, then its config file).
     var deciderSpec: String? {
         if let reported = brainReportsDecider { return reported }
@@ -714,7 +694,7 @@ final class AppState: ObservableObject {
 
     /// Keychain accounts handed to the brain we start, as environment variables
     /// of that process only: the selected provider's, the Live model's, and
-    /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
+    /// OpenAI's (speech-to-text, decision model). Read only for our own brain.
     var keyAccountsForBrain: [String] {
         BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
     }
@@ -969,8 +949,6 @@ final class AppState: ObservableObject {
         cfg.driveConsent = driveConsent
         cfg.captureMode = captureMode
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
-        cfg.confirmations = confirmRisky
-        cfg.confirmCountdown = Double(countdown)
         cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
         cfg.capture.includeOwnWindows = letModelSeeFreefall
@@ -1004,7 +982,7 @@ final class AppState: ObservableObject {
             self.brainSession = created.session
             self.brainReportsVoiceLocal = created.voice_local
             self.brainReportsDecider = created.decider
-            // An older brain reports its planner and checker but not `stt`:
+            // An older brain reports its planner and decision model but not `stt`:
             // its speech-to-text is named as unknown unless the voice stays here.
             let reportsJobs = created.provider != nil || created.decider != nil
             let stt = created.voice_local == true
@@ -1017,7 +995,7 @@ final class AppState: ObservableObject {
             self.brainReportsScreenLocal = brainIsHere ? created.screen_local : false
             // The brain sends screen, text or audio to a company the user
             // has not accepted (a hand-started brain with a key in its shell,
-            // or a safety checker set outside the config file the app reads):
+            // or a decision model set outside the config file the app reads):
             // close before anything is sent, and ask with that company named.
             // Queued requests wait for the answer.
             guard self.disclosureAccepted else {
@@ -1302,8 +1280,8 @@ final class AppState: ObservableObject {
 
     /// The pill may show the warning, or Idle once the overlay's 4 s error
     /// reset ran, or Listening: in any of these the mic is the news.
-    /// Never over a pending confirmation (leaving Waiting answers it no) or
-    /// the agent's own Thinking or Working.
+    /// Never over a question of the model or the agent's own Thinking or
+    /// Working.
     private var pillShowsMicState: Bool {
         let m = overlay.model
         return m.state == .idle || m.state == .listening || (m.state == .error && m.labelText == Self.noAudioWarning)
@@ -1345,9 +1323,9 @@ final class AppState: ObservableObject {
             }
             return
         }
-        // The first warning too waits for a free pill: over Waiting it would
-        // answer the pending confirmation no. Once the pill is free, the next
-        // check shows it (audioWarningShowing is set either way).
+        // The first warning too waits for a free pill, so it never covers a
+        // question. Once the pill is free, the next check shows it
+        // (audioWarningShowing is set either way).
         if stalled { audioWarningShowing = true }
         if audioWarningShowing, stalledFor != nil, pillShowsMicState, overlay.model.labelText != Self.noAudioWarning {
             overlay.model.showError(Self.noAudioWarning)
@@ -1357,7 +1335,7 @@ final class AppState: ObservableObject {
     // MARK: - Live
 
     /// Live on: the mic streams continuously to the live model, which watches
-    /// the screen and acts through the same safety gate and modes.
+    /// the screen and acts through the same modes.
     func setLive(_ on: Bool) {
         if on == live { return }
         if !on { wantsLive = false; endLive(notify: true); return }
@@ -1502,7 +1480,7 @@ final class AppState: ObservableObject {
     }
 
     /// Type the answer into the focused field of the app the user was in.
-    /// The brain runs it as a `type` command through the safety gate, in the
+    /// The brain runs it as a `type` command, in the
     /// current mode (Dry run only shows it). The popover closes first so
     /// focus goes back to that app.
     func insertAnswer(after delay: TimeInterval = 0.35) {
@@ -1564,8 +1542,7 @@ final class AppState: ObservableObject {
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
-        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
-        if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
+        let s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
         TaskBook.record(s, session: brainSession, in: &tasks)
     }
 

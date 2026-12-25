@@ -59,16 +59,11 @@ def test_layout_key_up_uses_original_code():
     assert sent == [((12, True), 0x20000), ((12, False), 0x20000)]
 
 
-def test_parse_combo_plus_and_safety():
-    from freefall.safety.gate import SafetyGate
-
+def test_parse_combo_plus():
     assert parse_combo("+") is None
     assert parse_combo("plus") == ["+"]
     assert parse_combo("cmd++") == ["cmd", "+"]
     assert parse_combo("cmd+plus") == ["cmd", "+"]
-    gate = SafetyGate(decider=None, platform="macos")
-    assert asyncio.run(gate.check(parse_line("press cmd++"))).action == "allow"
-    assert asyncio.run(gate.check(parse_line("press cmd+plus"))).action == "allow"
 
 
 def test_layout_shifted_and_option_punctuation():

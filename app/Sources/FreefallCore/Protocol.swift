@@ -21,7 +21,7 @@ public enum EventType {
     /// The user's local memory as short planner context ("" = none).
     public static let memorySet = "memory.set"
     public static let routinesSet = "routines.set"
-    /// Type an answer into the focused field (safety gate and mode apply).
+    /// Type an answer into the focused field (the mode applies).
     public static let answerInsert = "answer.insert"
     /// The user cleared, dismissed or paused drawings, or one moved (docs/draw.md).
     public static let drawEvent = "draw.event"
@@ -33,8 +33,6 @@ public enum EventType {
     public static let sessionCreated = "session.created"
     public static let labelUpdated = "computer.label.updated"
     public static let commands = "computer.commands"
-    public static let safetyStarted = "computer.safety.started"
-    public static let safetyFinished = "computer.safety.finished"
     public static let confirmRequest = "confirm.request"
     public static let inkDraw = "ink.draw"
     public static let say = "say"
@@ -113,16 +111,12 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var target_app: String?
     /// "screen" (whole display) or "app" (Private mode: only target_app's windows).
     public var capture: String?
-    /// false: the user turned confirmations off; the brain asks only before
-    /// quitting an app or closing a window or tab.
-    public var confirmations: Bool?
     /// Optional features this client implements: "ax.query", "live", "voice.out",
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
     public init(client: String = Freefall.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
-                capture: CaptureMode = .defaultMode, confirmations: Bool = true,
-                capabilities: [String]? = Freefall.capabilities) {
+                capture: CaptureMode = .defaultMode, capabilities: [String]? = Freefall.capabilities) {
         self.client = client
         self.displays = displays
         self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
@@ -130,7 +124,6 @@ public struct SessionCreate: Codable, Equatable, Sendable {
         self.input_backend = inputBackend
         self.target_app = targetApp
         self.capture = capture.rawValue
-        self.confirmations = confirmations ? nil : false
         self.capabilities = capabilities
     }
 }
@@ -402,9 +395,12 @@ public struct DrawEvent: Codable, Equatable, Sendable {
 public struct ConfirmReply: Codable, Equatable, Sendable {
     public var confirm_id: String
     public var approved: Bool
-    public init(confirmID: String, approved: Bool) {
+    /// false: nobody could be asked (no overlay). nil: the user answered.
+    public var answered: Bool?
+    public init(confirmID: String, approved: Bool, answered: Bool? = nil) {
         self.confirm_id = confirmID
         self.approved = approved
+        self.answered = answered
     }
 }
 
@@ -548,22 +544,12 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// Newest frame seq the model had seen when it wrote this line.
     public var frame_seq: UInt32?
     public var element: ElementRef?
-    /// The line took the brain's fast safety path: act through AX only, and
-    /// refuse with `ax_focus_failed` rather than click or type at the
-    /// element's centre when AX focus fails.
-    public var ax_only: Bool?
-    /// The user said yes to this line. The client types into a password
-    /// field only with it (`secure_field` otherwise).
-    public var confirmed: Bool?
-    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
-                axOnly: Bool? = nil, confirmed: Bool? = nil) {
+    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
         self.mode = mode
         self.element = element
-        self.ax_only = axOnly
-        self.confirmed = confirmed
     }
 }
 
@@ -578,20 +564,7 @@ public struct CommandsEvent: Codable, Equatable, Sendable {
     }
 }
 
-public struct SafetyEvent: Codable, Equatable, Sendable {
-    public var cmd_id: String
-    public var risk: Double?
-    public var outcome: String?
-    public var reason: String?
-    /// `computer.safety.started` for a line that acts at a point: where, in
-    /// pixels of frame `frame_seq`. Feedback only (the overlay flies there).
-    public var target: WireCommand.Target?
-    public var frame_seq: UInt32?
-    /// A second `computer.safety.finished` for a line that showed a target
-    /// but was not sent after all (stale target, repeat guard, declined).
-    public var withdrawn: Bool?
-}
-
+/// The model's yes/no question to the user (`pu(...)`); `summary` is its text.
 public struct ConfirmRequest: Codable, Equatable, Sendable {
     public var confirm_id: String
     public var cmd_id: String?

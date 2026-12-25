@@ -47,6 +47,10 @@ import Testing
         #expect(cmd("`click 10 20`") == .click(x: 10, y: 20, button: .left, count: 1))
         #expect(cmd("click(10, 20)") == .click(x: 10, y: 20, button: .left, count: 1))
         #expect(cmd("type “smart quotes”") == .type(text: "smart quotes"))
+        // The brain sends the text of `t it’s “new”` in plain quotes: typed as written.
+        #expect(cmd(#"type "it’s “new”""#) == .type(text: "it’s “new”"))
+        #expect(cmd(#"type "“new”""#) == .type(text: "“new”"))
+        #expect(cmd(#"open "Bob’s files""#) == .open(target: "Bob’s files"))
         #expect(cmd("doubleclick 3 4") == .double(x: 3, y: 4))
         #expect(cmd("rightclick 3 4") == .click(x: 3, y: 4, button: .right, count: 1))
         #expect(cmd("hotkey cmd+c") == .press(keys: ["cmd", "c"]))

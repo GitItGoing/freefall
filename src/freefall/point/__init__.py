@@ -3,7 +3,7 @@
 The planner (any provider) writes `point "Click the Search button"`. The brain
 hands the instruction to the configured pointer, which watches the target
 app's frames and returns ordinary command lines (move, click, double, drag,
-scroll). Each line goes through the safety gate and the client like any other.
+scroll). Each line goes to the client like any other.
 
     pointer = ""                          off (default)
     pointer = "dexter"                    dexter-server at FREEFALL_DEXTER_URL

@@ -483,7 +483,7 @@ struct AnswerCard: View {
 
     /// Bold, italic and code from inline markdown, never a live link: a
     /// `[text](url)` or `<url>` becomes plain text, so nothing on the card
-    /// opens a page in one click past the gate (the model wrote it).
+    /// opens a page in one click.
     static func attributed(_ s: String) -> AttributedString {
         var md = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(s)

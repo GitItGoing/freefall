@@ -58,8 +58,6 @@ pub struct SessionCreate {
     pub drive_consent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<Capture>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirmations: Option<bool>,
     /// Absent: the brain assumes its own OS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
@@ -139,6 +137,9 @@ pub struct TaskAction {
 pub struct ConfirmReply {
     pub confirm_id: String,
     pub approved: bool,
+    /// false: nobody could be asked. None: the user answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -472,46 +473,6 @@ impl Incoming {
 }
 
 // ------------------------------------------------------------------ brain -> client
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SafetyOutcome {
-    Allow,
-    Confirm,
-    Block,
-}
-
-/// `computer.safety.started` and `computer.safety.finished`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SafetyEvent {
-    pub cmd_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub risk: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<SafetyOutcome>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// Only on `computer.safety.started` for a line that acts at a point:
-    /// where it will act, in pixels of frame `frame_seq` (feedback only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<SafetyTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frame_seq: Option<u32>,
-    /// Only on a second `computer.safety.finished` for a line that sent a
-    /// target but was not sent after all: the overlay goes back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub withdrawn: Option<bool>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SafetyTarget {
-    pub x: f64,
-    pub y: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display: Option<u32>,
-}
 
 /// Latency of one command, in milliseconds per stage.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

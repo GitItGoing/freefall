@@ -28,7 +28,7 @@ def test_new_request_never_uses_the_previous_task_for_notes(monkeypatch, tmp_pat
     run_request(monkeypatch, tmp_path, "first job", 'note "blue sample"\ndone "finished"\n')
     prompts = run_request(monkeypatch, tmp_path, "second job", 'note "green sample"\ndone "finished"\n')
     assert "blue sample" not in prompts[0] and "first job" not in prompts[0]
-    assert "[active] second job" in prompts[0]
+    assert prompts[0].startswith("Task: second job\n")
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
         assert [(t.title, t.status) for t in store.list()] == [("first job", "done"), ("second job", "done")]
         assert store.notes(1) == ["blue sample"]
@@ -67,7 +67,7 @@ def test_a_job_that_runs_during_startup_does_not_duplicate_the_request(monkeypat
 
     monkeypatch.setattr(Brain, "run", run_after_other_job)
     prompts = run_request(monkeypatch, tmp_path, "my job", 'done "ok"\n')
-    assert "[active] my job" in prompts[0]
+    assert prompts[0].startswith("Task: my job\n") and "Tasks:" not in prompts[0]
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
         assert [(t.title, t.status) for t in store.list()] == [("my job", "done"), ("parallel job", "done")]
 

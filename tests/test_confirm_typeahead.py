@@ -7,7 +7,6 @@ Pseudo-terminals stand in for the user's terminal; no real app is touched."""
 
 from __future__ import annotations
 
-import asyncio
 import io
 import os
 import select
@@ -20,9 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from freefall import cli
-from freefall.commands import parse_line
-from freefall.safety import terminal, terminal_confirm
-from freefall.safety.gate import Verdict
+from freefall.safety import terminal
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="pseudo-terminals are POSIX")
 
@@ -71,63 +68,6 @@ def answer_when_prompted(master: int, marker: bytes, reply: bytes) -> threading.
     return t
 
 
-def confirm_send() -> bool:
-    cmd = parse_line("press return")
-    assert cmd.verb == "press"
-    return asyncio.run(terminal_confirm(cmd, Verdict("confirm", reason="sends a message")))
-
-
-@posix_only
-@pytest.mark.parametrize("reply", [b"\n", b"n\n"])
-def test_a_yes_typed_before_the_prompt_opens_does_not_approve(tty, reply):
-    master = tty()
-    os.write(master, b"y\n")  # waiting in the terminal before the prompt
-    reader = answer_when_prompted(master, b"[y/N] ", reply)
-    assert confirm_send() is False
-    reader.join(5)
-
-
-@posix_only
-def test_a_yes_typed_after_the_prompt_opens_approves(tty):
-    reader = answer_when_prompted(tty(), b"[y/N] ", b"y\n")
-    assert confirm_send() is True
-    reader.join(5)
-
-
-@posix_only
-def test_only_the_keys_before_the_prompt_are_dropped(tty):
-    master = tty()
-    os.write(master, b"n\n")  # an earlier no is dropped too; the answer after the prompt counts
-    reader = answer_when_prompted(master, b"[y/N] ", b"yes\n")
-    assert confirm_send() is True
-    reader.join(5)
-
-
-@posix_only
-def test_a_flush_that_fails_does_not_approve(tty, monkeypatch):
-    import termios
-
-    def broken(*_):
-        raise termios.error(5, "Input/output error")
-
-    monkeypatch.setattr(termios, "tcflush", broken)
-    master = tty()
-    os.write(master, b"y\n")
-    assert confirm_send() is False
-
-
-def test_piped_stdin_is_read_as_before(monkeypatch):
-    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
-    if sys.platform != "win32":
-        import termios
-
-        monkeypatch.setattr(termios, "tcflush", lambda *_: pytest.fail("flushed a pipe"))
-    assert confirm_send() is True
-    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
-    assert confirm_send() is False  # EOF still means no
-
-
 class FakeConsole:
     def __init__(self, keys: str | None):
         self.keys = list(keys) if keys is not None else None
@@ -152,15 +92,6 @@ def test_windows_console_drains_waiting_keys(monkeypatch):
     monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(kbhit=console.kbhit, getwch=console.getwch))
     terminal.discard_typeahead(FakeTty())
     assert console.keys == [] and console.read == 2
-
-
-def test_windows_console_that_never_empties_does_not_approve(monkeypatch):
-    console = FakeConsole(None)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(kbhit=console.kbhit, getwch=console.getwch))
-    monkeypatch.setattr(sys, "stdin", FakeTty("y\n"))
-    monkeypatch.setattr(sys, "stdout", io.StringIO())
-    assert confirm_send() is False
 
 
 @posix_only

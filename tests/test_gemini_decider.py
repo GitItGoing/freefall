@@ -3,8 +3,8 @@
 Request and reply shapes follow https://aistudio.google.com/docs/decisions-api
 (POST /v1beta/decisions). No real provider call in
 these tests: every request goes to a MockTransport. A malformed reply fails
-closed (MalformedDecision: the safety gate asks); a busy or unreachable
-backend is a failed decider. No key, URL or reply body reaches a message.
+closed (MalformedDecision); a busy or unreachable backend is a failed
+decider. No key, URL or reply body reaches a message.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import pytest
 
 from freefall.config import Config
 from freefall.decide import get_decider
-from freefall.decide.base import MalformedDecision, Question, risk
+from freefall.decide.base import MalformedDecision, Question
 from freefall.decide.gemini_decisions import MODEL, GeminiDecider, option_ids
 from freefall.safety import egress
 from freefall.types import Frame
@@ -28,7 +28,7 @@ SECRET = "AIza" + "gemini" * 5  # built at runtime: not a real key
 QUESTIONS = [
     Question("done", "predicate", "Open?"),
     Question("target", "choice", "Which?", ["Send", " padded "]),
-    Question("risk", "score", "Risk?", levels=3),
+    Question("progress", "score", "How far?", levels=3),
 ]
 GOOD = {
     "answers": {
@@ -39,7 +39,7 @@ GOOD = {
             "probabilities": {"Send": 0.8, "option 2": 0.2},
             "confidence": 0.8,
         },
-        "risk": {"type": "score", "score": 1.4, "probabilities": {"0": 0.1, "1": 0.4, "2": 0.5}, "confidence": 0.6},
+        "progress": {"type": "score", "score": 1.4, "probabilities": {"0": 0.1, "1": 0.4, "2": 0.5}, "confidence": 0.6},
     },
     "usage": {"total_input_tokens": 321, "total_output_tokens": 0},
 }
@@ -88,7 +88,7 @@ def test_request_matches_the_documented_shape():
     assert q["done"] == {"type": "noul", "instructions": "Open?"}
     # Option ids may not have leading or trailing whitespace: that one gets an id and keeps its text.
     assert q["target"] == {"type": "choice", "instructions": "Which?", "criteria": {"Send": "", "option 2": " padded "}}
-    assert q["risk"]["type"] == "score" and len(q["risk"]["criteria"]) == 3
+    assert q["progress"]["type"] == "score" and len(q["progress"]["criteria"]) == 3
 
 
 def test_answers_map_back_to_the_shared_shape():
@@ -195,14 +195,6 @@ def test_doctor_and_egress_see_the_gemini_key():
 def test_it_is_not_local():
     # Frames and text go to Google: egress treats it like any hosted decider.
     assert not egress.is_local("decider", "gemini-decision", Config())
-
-
-def test_the_gate_reads_its_risk_score():
-    # The standard risk question goes through unchanged: a score on 0..levels-1.
-    q = risk(5)
-    reply = {"answers": {"risk": {"type": "score", "score": 3.6, "confidence": 0.7}}}
-    _, (a,) = decide(httpx.Response(200, json=reply), questions=[q])
-    assert a.score == 3.6
 
 
 def test_option_ids_are_unique():

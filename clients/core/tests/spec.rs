@@ -150,6 +150,7 @@ fn client_payloads_fit_the_spec() {
         &ConfirmReply {
             confirm_id: "c".into(),
             approved: false,
+            answered: Some(false),
         },
     );
     keys_fit(
@@ -160,11 +161,6 @@ fn client_payloads_fit_the_spec() {
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
-            ax_focus: Some(AxFocus {
-                role: "field".into(),
-                title: "Name".into(),
-                after_cmd: Some("c1".into()),
-            }),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
@@ -225,7 +221,7 @@ fn every_brain_example_parses() {
             }
         }
     }
-    assert!(parsed >= 15);
+    assert!(parsed >= BRAIN_TO_CLIENT.len());
 }
 
 /// A window with a "Delete report?" dialog, as the Windows and Linux
@@ -267,9 +263,7 @@ fn dialog_tree() -> Vec<AxNode> {
 }
 
 /// The element table the Windows and Linux clients send for `dialog_tree`
-/// is the one the Python brain's tests feed the safety gate and routine
-/// replay (tests/test_gate_rust_dialog.py): the two sides agree on the
-/// `dialog` field.
+/// is the shared fixture: the two sides agree on the `dialog` field.
 #[test]
 fn dialog_elements_match_the_shared_fixture() {
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

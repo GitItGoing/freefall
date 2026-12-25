@@ -97,8 +97,6 @@ struct StepGlyph: View {
                 Circle().fill(P.canopySoft)
                 Circle().fill(P.canopy).frame(width: 6, height: 6)
                     .opacity(Theme.Motion.reduce ? 1 : 0.5 + 0.5 * cos(time * 4))
-            case .waiting:
-                Circle().stroke(P.hold, lineWidth: 2).padding(2)
             case .todo:
                 Circle().stroke(P.ink3, lineWidth: 1).padding(1.5)
             case .failed:

@@ -9,7 +9,7 @@
 //!   window, no frame ([`frame`], [`winlist`], `win::capture`).
 //! - accessibility: UI Automation, one cache request on the target's own
 //!   windows; password fields are never read, only listed by role and frame
-//!   and focused by element ([`uia`], `win::ax`).
+//!   ([`uia`], `win::ax`).
 //! - input: UIA patterns (Invoke, Toggle, Select, Value, SetFocus) for
 //!   element lines and posted window messages for raw lines in background
 //!   mode, never moving the pointer ([`background`]); SendInput tagged with
@@ -32,7 +32,7 @@ pub mod winlist;
 #[cfg(windows)]
 pub mod win;
 
-use freefall_client_core::consent::Gate;
+use freefall_client_core::consent::{ACTS, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
@@ -43,14 +43,20 @@ pub const CLIENT_NAME: &str = concat!(
     env!("CARGO_PKG_VERSION_MINOR")
 );
 
-/// Shown before the first frame: what is shared, with whom, and how to stop.
+/// Shown before the first frame: what is shared, with whom, that nothing is
+/// asked before the model acts, and how to stop.
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    let acts = if a.mode.posts_nothing() {
+        String::new()
+    } else {
+        format!("{ACTS} ")
+    };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends. \
+        "Freefall is sharing {what} with the brain at {} until this run ends. {acts}\
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach Freefall while a window running as administrator has focus; \
          click another window first, or close this terminal to stop.",
@@ -132,11 +138,22 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -> Result<(), String> {
+    use freefall_client_core::backend::Confirmer;
+    use freefall_client_core::question::{Questions, Terminal};
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    let confirmer = match Terminal::new() {
+        Ok(t) => Some(Box::new(Questions::new(Box::new(t), None)) as Box<dyn Confirmer>),
+        Err(why) => {
+            output(format!(
+                "questions: the model can not ask you anything in this run, so the answer to every one is no: {why}"
+            ));
+            None
+        }
+    };
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
@@ -145,7 +162,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
-        confirmer: None,
+        confirmer,
         drive: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
@@ -185,6 +202,10 @@ mod tests {
         );
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
+        assert!(!disclosure(&private).contains(ACTS), "dry-run does nothing");
+        let acts = ["--mode", "background", "--private", "notepad"].map(String::from);
+        let d = disclosure(&runner::parse_args(&acts).unwrap());
+        assert!(d.contains(ACTS) && d.contains("Esc twice") && !d.contains("  "), "{d}");
     }
 
     #[test]

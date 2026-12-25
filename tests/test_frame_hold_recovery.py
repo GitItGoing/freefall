@@ -8,7 +8,6 @@ import json
 
 import pytest
 
-from brain_host import as_brain_host
 from freefall.providers.fake import FakeProvider
 from freefall.safety import acting
 from freefall.server.dispatch import SessionBrain
@@ -94,9 +93,6 @@ def test_a_hold_before_the_first_ack_stops_the_remaining_commands(entry):
             lines = ["click 10 10", "click 20 20"]
             if entry == "planner":
                 b = s.brain(planning=True, model=FakeProvider(script='click 10 10\nclick 20 20\ndone "ok"\n'))
-                b.cfg.verify_done = False
-                b.cfg.early_done_threshold = None
-                b.cfg.replan_check = False
                 b.cfg.frames_held_max_s = 0.2
                 work = asyncio.create_task(b.run("click the two fixture buttons"))
             else:
@@ -140,17 +136,15 @@ def test_a_hold_during_the_last_label_invalidates_that_commands_frame(monkeypatc
     asyncio.run(run())
 
 
-def test_approving_a_confirmation_after_a_hold_does_not_send_the_action(monkeypatch):
-    as_brain_host(monkeypatch, "macos")
-
+def test_a_yes_after_a_hold_does_not_send_the_action():
     async def run():
         async with client("background", target_app="FixtureApp") as (ws, s):
-            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+            work = asyncio.create_task(s.call("act", lines=["pu(Delete it?)", "click 10 10"]))
             question = await until(ws, "confirm.request")
             await state(ws, frames_held=HELD)
             await send(ws, "confirm.reply", confirm_id=question["confirm_id"], approved=True)
             commands, result = await finish(ws, work)
-            assert commands == [] and "held:" in result[0]
+            assert commands == [] and "held:" in result[-1]
 
     asyncio.run(run())
 

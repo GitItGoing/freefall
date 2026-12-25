@@ -7,15 +7,24 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from io import BytesIO
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:  # Pillow is imported where it is used
+    from PIL import Image
 
 
 @dataclass
 class Message:
-    """One chat message. `content` is plain text; images travel separately."""
+    """One chat message: plain text, and the pictures it was sent with. The
+    newest message's pictures travel in `stream(images=...)`."""
 
     role: Literal["system", "user", "assistant"]
     content: str
+    images: tuple[Frame, ...] = field(default=(), repr=False)
+    # The next request starts with everything up to here, so an adapter whose
+    # vendor needs marks for its prompt cache puts one on it.
+    cache: bool = False
 
 
 @dataclass
@@ -49,6 +58,25 @@ class Frame:
     diff: float = 0.0  # change score vs previous kept frame (0..255)
     label: str = ""  # e.g. "screen 1 of 2 (cursor here)"
     meta: dict[str, Any] = field(default_factory=dict)
+    image: Image.Image | None = field(default=None, repr=False, compare=False)  # decoded, while it is at hand
+
+    def picture(self) -> Image.Image:
+        """The pixels, decoded only when they are not at hand. Others look at
+        the same picture: copy it before drawing on it."""
+        if self.image is not None:
+            return self.image
+        from PIL import Image
+
+        with Image.open(BytesIO(self.jpeg)) as im:
+            return im.convert("RGB")
+
+    def keep_picture(self) -> None:
+        """For a frame that commands are planned on: they may be compared with
+        it many frames later. A JPEG is there anyway."""
+
+    def same_picture(self, other: Frame) -> bool:
+        """Both show the same for certain. False: compare the pixels."""
+        return self.jpeg == other.jpeg
 
     @property
     def mime(self) -> str:

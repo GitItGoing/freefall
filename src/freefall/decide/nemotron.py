@@ -4,16 +4,13 @@ The same System One request as Jev (POST /systemone), with no key. The model
 reads text only, so frames are never sent: a screenshot question is judged from
 the text that comes with it (task, plan, accessibility state). A question with
 nothing but a screenshot fails, so Live mode's `check` tool and the MCP
-`decide` op do not work with this backend. `text_only` makes the safety gate
-keep its offline check as a floor: this model cannot see what a pixel click
-lands on.
+`decide` op do not work with this backend.
 
 A reply that is not a complete, well-formed answer set (an error status, no
 JSON, empty, a missing question, a wrong type, a value out of range) raises
-MalformedDecision, and the safety gate asks: it never reads such a reply as
-"no risk" and never drops to the offline check for it. A server that cannot
-be reached or times out is a failed decider, like any other backend. No key
-is sent or read, and errors never echo the reply body or the URL.
+MalformedDecision. A server that cannot be reached or times out is a failed
+decider, like any other backend. No key is sent or read, and errors never
+echo the reply body or the URL.
 """
 
 from time import perf_counter
@@ -27,8 +24,6 @@ MODEL = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 
 
 class NemotronDecider:
-    text_only = True
-
     def __init__(self, model=MODEL, *, base_url="http://127.0.0.1:8000/v1"):
         self.model = model
         self.base_url = base_url.rstrip("/")

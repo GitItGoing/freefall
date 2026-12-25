@@ -56,12 +56,7 @@ public final class BuddyModel: ObservableObject {
         public var summary: String
         public var total: Double
         public var start: Double
-        public var pausedFor: Double = 0
-        public var hoverStart: Double?
-        public func remaining(at time: Double) -> Double {
-            let paused = pausedFor + (hoverStart.map { time - $0 } ?? 0)
-            return max(0, total - (time - start - paused))
-        }
+        public func remaining(at time: Double) -> Double { max(0, total - (time - start)) }
     }
 
     /// A drawing on the overlay. Shapes: circle, rect (inspect), highlight,
@@ -129,6 +124,7 @@ public final class BuddyModel: ObservableObject {
 
     public func setLabel(_ label: String, detail: String? = nil) {
         let s = BuddyState(label: label)
+        if s != .waiting { dropConfirm() }  // the brain went on without an answer
         set(state: s, text: s == .working ? String((detail ?? label).prefix(28)) : (s == .idle ? "" : label))
     }
 
@@ -143,13 +139,6 @@ public final class BuddyModel: ObservableObject {
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
         stateReset = (s == .error || s == .done) ? Self.now + 4 : nil
-        if s != .waiting, let c = confirm {
-            // Never drop a pending confirmation silently: the brain is blocked
-            // on the reply. Leaving the waiting state answers no.
-            confirm = nil
-            cancelPreview()  // the previewed line will not run
-            onConfirm?(c.id, false)
-        }
     }
 
     /// A few plain words on the pill: 40 characters at most, never cut mid-word.
@@ -158,14 +147,14 @@ public final class BuddyModel: ObservableObject {
     public func say(_ text: String) { bubble = Bubble(text: text, style: .say, start: Self.now) }
     public func transcript(_ text: String) { bubble = Bubble(text: text, style: .transcript, start: Self.now) }
 
-    /// Who answered the confirmation pill; logged with every approval.
+    /// Who answered the question; logged with every yes.
     public enum ConfirmSource: String, Sendable {
         case click, key
         case accessibility = "accessibility action"
-        case program  // Freefall itself: a time-out, a state change, a demo
+        case program  // Freefall itself: a demo
     }
 
-    /// No approval counts in the first `approveSettle` seconds of a pill: an
+    /// No yes counts in the first `approveSettle` seconds of a pill: an
     /// input already on its way (a Return from the agent's typed line, a
     /// click near where the pill appears) cannot press it.
     public static let approveSettle = 0.5
@@ -189,10 +178,17 @@ public final class BuddyModel: ObservableObject {
         return injected
     }
 
+    /// Show the model's question (`pu(...)`) word for word, with Yes and No.
     public func requestConfirm(id: String, summary: String, countdown: Double) {
         confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
         set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce("Freefall wants to \(summary.lowercased()) in \(Int(countdown)) seconds", high: true)
+        Announcer.shared.announce(summary, high: true)
+    }
+
+    /// The question closes with no answer: time ran out, the user stopped, or
+    /// the brain went on. Nothing is sent, since the user said neither yes nor no.
+    public func dropConfirm() {
+        if confirm != nil { confirm = nil }
     }
 
     /// A "no" always counts. A "yes" counts only from the user: never in the
@@ -207,17 +203,8 @@ public final class BuddyModel: ObservableObject {
             onLog?("confirmation \(c.id) approved (\(source.rawValue))")
         }
         confirm = nil
-        if !approved { cancelPreview() }  // declined or timed out: the previewed line will not run
         onConfirm?(c.id, approved)
-        set(state: approved ? .working : .idle)
-    }
-
-    public func hoverConfirm(_ inside: Bool) {
-        guard var c = confirm else { return }
-        let t = Self.now
-        if inside, c.hoverStart == nil { c.hoverStart = t }
-        if !inside, let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }
-        confirm = c
+        set(state: .working)  // after a no the task goes on too
     }
 
     public func setMicLevel(_ level: Double) { rawLevel = min(1, max(0, level)) }
@@ -245,49 +232,10 @@ public final class BuddyModel: ObservableObject {
         holdUntil = Self.now + hold + (flight?.duration ?? 0)
     }
 
-    /// The current flight (or where it parked) is a gate preview: nothing was
-    /// clicked, so it lands with no ripple and `cancelPreview` takes it back.
-    public private(set) var previewing = false
-    /// Whether the current flight ends with a click ripple.
-    var flightRipples = true
-
-    /// The gate is deciding a line that acts at `target`: fly there now, as
-    /// feedback only. No ripple on landing; the line itself, if it comes,
-    /// flies again with the normal `fly(to:)`.
-    public func preview(to target: CGPoint) {
-        fly(to: target)
-        flightRipples = false
-        previewing = true
-    }
-
-    /// The previewed line will not run (blocked, declined, timed out, stopped,
-    /// or dropped by the brain): end the flight and go back to the pointer,
-    /// instead of staying parked on a target nothing acts on. No ripple.
-    public func cancelPreview(pointer: CGPoint = Displays.pointer) {
-        guard previewing else { return }
-        previewing = false
-        holdUntil = nil
-        let home = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
-        var p = pose
-        p.trail = []
-        p.tilt = 0
-        p.scale = 1
-        if Theme.Motion.reduce {
-            p.tip = home
-            flight = nil
-        } else {
-            flight = Flight.plan(from: p.tip, to: home, at: Self.now)
-        }
-        pose = p
-        flightRipples = false
-    }
-
     /// Fly the tip to a global point; `then` runs 50 ms after landing (the click).
     public func fly(to target: CGPoint, then: (() -> Void)? = nil) {
         let t = Self.now
         holdUntil = nil
-        previewing = false
-        flightRipples = true
         if Theme.Motion.reduce {
             pose.tip = target
             flight = nil
@@ -354,9 +302,9 @@ public final class BuddyModel: ObservableObject {
                 p.trail = []
                 p.tilt = 0
                 p.scale = 1
-                if flightRipples { clickRipple(at: f.end) }
+                clickRipple(at: f.end)
             }
-        } else if followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
+        } else if followPointer && state != .working && state != .waiting && confirm == nil && !(holdUntil.map { t < $0 } ?? false) {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
             let k = 120.0, damp = 2 * sqrt(k) * 0.72
@@ -386,7 +334,7 @@ public final class BuddyModel: ObservableObject {
         }
         if let r = stateReset, t > r { stateReset = nil; set(state: .idle, text: "") }
         if let b = bubble, b.expired(at: t) { bubble = nil }
-        if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
+        if let c = confirm, c.remaining(at: t) <= 0 { dropConfirm(); set(state: .working) }
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }

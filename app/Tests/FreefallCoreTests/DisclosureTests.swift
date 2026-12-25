@@ -3,6 +3,21 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct DisclosureTests {
+    @Test func aCloudAccountNamesTheCompanyThatRunsIt() {
+        #expect(Disclosure.company(vendor: "bedrock") == "Amazon Web Services")
+        #expect(Disclosure.company(vendor: "vertex") == "Google")
+        for (spec, who) in [
+            ("bedrock:global.anthropic.claude-opus-5-6", "Amazon Web Services"),
+            ("vertex:claude-opus-5-6", "Google (Anthropic model)"),
+            ("vertex:anthropic/claude-opus-5-6", "Google (Anthropic model)"),
+            ("structured:vertex:claude-opus-5-6", "Google (Anthropic model)"),
+            ("vertex:gemini-3.8-flash", "Google"),
+            ("vertex:google/gemini-3.8-flash", "Google"),
+        ] {
+            #expect(Disclosure.recipient(spec: spec) == who)
+        }
+    }
+
     @Test func firstRunTextNamesTheProvider() {
         #expect(Disclosure.firstRun(recipients: ["OpenAI"])
             == "Freefall sends your screen, your voice and the text of the app you are using to OpenAI, while it is running.")
@@ -27,7 +42,7 @@ import Testing
     }
 
     @Test func localVoiceWorksWithConsentAndNamedCompanies() {
-        // OpenAI stays named with its key saved even with local voice: the safety check uses it.
+        // OpenAI stays named with its key saved even with local voice: the decision model uses it.
         #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: nil, openAIKey: true, voiceLocal: true)
             == ["Anthropic", "OpenAI"])
         // The ChatGPT plan and a remote Ollama are still named (#53).
@@ -78,7 +93,7 @@ import Testing
     }
 
     @Test func recipientsAreEveryCompanyThatGetsData() {
-        // Planner, Live model and OpenAI (speech-to-text, safety check), once each.
+        // Planner, Live model and OpenAI (speech-to-text, decision model), once each.
         #expect(Disclosure.recipients(provider: "OpenAI", liveProvider: "openai-realtime:gpt-realtime", openAIKey: true) == ["OpenAI"])
         #expect(Disclosure.recipients(provider: "OpenRouter", liveProvider: "gemini-live:gemini-4-live", openAIKey: true)
             == ["OpenRouter", "Google", "OpenAI"])
@@ -128,7 +143,7 @@ import Testing
         #expect(deepseek == ["DeepSeek"])
         #expect(!consent.covers(deepseek) && consent.unaccepted(deepseek) == ["DeepSeek"])
         #expect(Disclosure.newRecipientsLine(consent.unaccepted(deepseek)) == "New since you last agreed: DeepSeek.")
-        // With an OpenAI key saved, push to talk and the safety check use OpenAI: both named.
+        // With an OpenAI key saved, push to talk and the decision model use OpenAI: both named.
         #expect(Disclosure.recipients(provider: "DeepSeek", model: nil, liveProvider: nil, openAIKey: true) == ["DeepSeek", "OpenAI"])
         // A DeepSeek model routed through OpenRouter names both.
         #expect(Disclosure.recipients(provider: "OpenRouter", model: "deepseek/deepseek-chat", liveProvider: nil, openAIKey: false)
@@ -179,7 +194,7 @@ import Testing
         consent.accept(Disclosure.recipients(provider: "Demo", liveProvider: nil, openAIKey: false))
         let openAI = Disclosure.recipients(provider: "OpenAI", model: "gpt-6-luna", liveProvider: nil, openAIKey: false)
         #expect(!consent.covers(openAI) && consent.unaccepted(openAI) == ["OpenAI"])
-        // Saving an OpenAI key (speech-to-text, safety check) also adds OpenAI.
+        // Saving an OpenAI key (speech-to-text, decision model) also adds OpenAI.
         #expect(!consent.covers(Disclosure.recipients(provider: "Demo", liveProvider: nil, openAIKey: true)))
     }
 
@@ -287,7 +302,7 @@ import Testing
         }
         #expect(only())
         #expect(!only(screenLocal: nil), "an older brain does not say")
-        #expect(!only(screenLocal: false), "a hosted planner, safety check or pointer")
+        #expect(!only(screenLocal: false), "a hosted planner, decision model or pointer")
         #expect(!only(live: true), "Live streams the screen")
         #expect(!only(cloudReplies: true), "the cloud voice gets the reply text")
         #expect(!only(["Anthropic", "OpenAI"]), "the app's settings name another company")
@@ -295,20 +310,18 @@ import Testing
         #expect(!only([], stt: "whisper-local"))
     }
 
-    @Test func sessionCreateCarriesCaptureAndConfirmations() throws {
+    @Test func sessionCreateCarriesCapture() throws {
         let d = DisplayInfo(id: 1, widthPt: 100, heightPt: 100, scale: 2, originX: 0, originY: 0)
         let screen = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
             SessionCreate(displays: [d], mode: .background, inputBackend: "ax+pid"))) as? [String: Any]
         #expect(screen?["capture"] as? String == "screen")
-        #expect(screen?["confirmations"] == nil)  // default on: not sent
         let priv = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
             SessionCreate(displays: [d], mode: .background, inputBackend: "ax+pid", targetApp: "FixtureApp",
-                          capture: .app, confirmations: false))) as? [String: Any]
+                          capture: .app))) as? [String: Any]
         #expect(priv?["capture"] as? String == "app")
-        #expect(priv?["confirmations"] as? Bool == false)
     }
 
-    /// Public #1250: the planner, safety check and speech-to-text a connected
+    /// Public #1250: the planner, decision model and speech-to-text a connected
     /// brain reports are named, so a brain started by hand with an OpenAI key
     /// in its shell never sends to OpenAI under "Stays on this Mac".
     @Test func whatTheConnectedBrainReportsIsNamed() {
@@ -341,7 +354,7 @@ import Testing
     }
 
     @Test func geminiDeciderNamesGoogle() {
-        // A Gemini Decision safety check gets the action, the task and the newest frame.
+        // A Gemini Decision model gets the task, app text and the newest frame.
         #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: nil, openAIKey: false,
                                       decider: "gemini-decision:gemini-decision-2") == ["Anthropic", "Google"])
         #expect(Disclosure.recipients(provider: "Gemini", liveProvider: nil, openAIKey: true, decider: "gemini-decision")
@@ -352,7 +365,7 @@ import Testing
         #expect(Disclosure.deciderCompany("gemini:gemini-decision-2") == "Google")
         #expect(Disclosure.deciderCompany("jev") == "TypeSafe")
         #expect(Disclosure.deciderCompany("jev:openrouter:typesafe/jev-1.14") == "OpenRouter")
-        // The default OpenAI Decisions checker is named by the OpenAI key, as before; offline ones by nobody.
+        // The default OpenAI Decisions model is named by the OpenAI key, as before; offline ones by nobody.
         for spec in ["openai:gpt-6-luna", "structured:openai:gpt-6-luna", "local", "nemotron", "fake", "", "  "] {
             #expect(Disclosure.deciderCompany(spec) == nil)
         }
@@ -367,7 +380,7 @@ import Testing
     @Test func deciderSpecComesFromTheEnvironmentThenTheConfigFile() {
         let toml = """
             provider = "anthropic:claude-haiku-5-5"
-            decider = "gemini-decision:gemini-decision-2"  # safety check
+            decider = "gemini-decision:gemini-decision-2"  # decision model
             [base_urls]
             decider = "x"
             """

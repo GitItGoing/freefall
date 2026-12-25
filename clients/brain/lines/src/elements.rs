@@ -1,6 +1,6 @@
 //! Accessibility element tables from the client (`ax.elements`). Port of
 //! `freefall/elements.py`: validating a table, the prompt lines and the
-//! state text the planner and the gate read, and the store's newest table.
+//! state text the planner reads, and the store's newest table.
 //! `tests/parity.rs` checks every table the suite parsed and every store it
 //! fed against Python.
 //!
@@ -223,8 +223,8 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
         for (k, v) in [("x", x), ("y", y), ("w", ew), ("h", eh)] {
             el.insert(k.into(), Value::from(v));
         }
-        // A password field is listed by role and frame only, so the gate can
-        // name it; whatever text a client sent with it is dropped.
+        // A password field is listed by role and frame only; whatever text a
+        // client sent with it is dropped.
         let keys: &[&str] = if SECURE_ROLES.contains(&role.as_str()) {
             &[]
         } else {

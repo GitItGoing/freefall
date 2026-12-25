@@ -9,7 +9,7 @@ the screen; its function calls become Freefall line commands.
                           │     │      │      │            └─ delegate -> planner loop
                           │     │      │      └─ Decider (Decisions API)
                           │     │      └─ Resolver: AX tree -> grounding model
-                          │     └─ Session.live_act -> safety gate -> computer.commands
+                          │     └─ Session.live_act -> computer.commands
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
+from ..brain.loop import ANSWERS, YES
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
@@ -35,12 +36,13 @@ from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+Act with tools as soon as the request is clear, even mid-sentence. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    pu(question)       (asks the user a yes/no question and waits for the answer)
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -67,7 +69,7 @@ HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 TOOLS = [
     ToolSpec(
         "act",
-        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
+        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait, pu(question)). Use @"description" or a find ref instead of coordinates.',
         {
             "type": "object",
             "properties": {
@@ -181,7 +183,7 @@ def diff_box(
     return frac, full
 
 
-QUEUED_AFTER_DENY = "skipped: an earlier action was denied, so this one did not run"
+QUEUED_AFTER_DENY = "skipped: an earlier action was refused or got a no, so this one did not run"
 
 # Outcome words that mean the line did not run. They also appear inside text
 # the user asked to type, so only the outcome is inspected, never the command.
@@ -221,13 +223,12 @@ def _trailing_group(text: str) -> str | None:
 
 
 def act_denied(status: str) -> bool:
-    """True when one `act` or `draw` result says the safety gate or the user
-    denied that line: a bare `denied: ...` or the brain's trailing
-    `(denied: ...)` group."""
+    """True when one `act` or `draw` result says that nothing planned after it
+    may run: a bare `denied: ...`, or a question (`pu`) that got no yes."""
     text = (status or "").strip()
     if text.startswith("denied"):
         return True
-    return (_trailing_group(text) or "").startswith("denied")
+    return (_trailing_group(text) or "") in {said for answer, said in ANSWERS.items() if answer != YES}
 
 
 def act_failed(status: str) -> bool:
@@ -235,7 +236,7 @@ def act_failed(status: str) -> bool:
 
     A result is either a bare outcome (`busy: ...`, `denied: ...`) or a command
     plus the outcome the brain appends (`type "busy" (ok)`,
-    `click 1 2 (denied: risk 1.00 (not confirmed))`).
+    `click 1 2 (error: stale_target)`, `pu(Send it?) (the user said yes)`).
     """
     text = (status or "").strip()
     if not text or text == "no result":
@@ -243,6 +244,8 @@ def act_failed(status: str) -> bool:
     # Only the brain's own trailing group counts: a reason can quote an
     # element name such as button "Send (ok)", which must never read as ok.
     outcome = _trailing_group(text)
+    if outcome in ANSWERS.values():
+        return outcome != ANSWERS[YES]
     if outcome is None or not outcome.startswith((*_ACT_FAIL, "ok", "pointer ")):
         # No outcome group the brain wrote (bare "busy: ...", or a status
         # that cannot be read): fail closed, so it never lets a batch go on.
@@ -410,8 +413,7 @@ class LiveAgent:
                 self.metrics.frames_skipped += 1
                 continue
             try:
-                with Image.open(BytesIO(f.jpeg)) as im:
-                    img = im.convert("RGB")
+                img = f.picture()
             except Exception:
                 continue
             frac, box = diff_box(prev, img)
@@ -719,8 +721,7 @@ class LiveAgent:
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
-        """Draw lines only (draw.py), through the same path as act: the brain's
-        draw limits, the client's checks. @"target" becomes its centre."""
+        """Draw lines only (draw.py), through the same path as act. @"target" becomes its centre."""
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:

@@ -6,7 +6,7 @@ import Testing
 @testable import FreefallClient
 import FreefallCore
 
-/// The confirmation pill never says yes on its own: Now has no Return shortcut,
+/// A question is never answered yes on its own: Yes has no Return shortcut,
 /// ignores the first 0.5 s, ignores input Freefall posted (tagged, or while
 /// the executor acts), and every approval is logged with its source. No
 /// event is posted: CGEvents are built only to read their fields.
@@ -29,7 +29,7 @@ import FreefallCore
         return (m, b)
     }
 
-    @Test func nowIgnoresTheFirstHalfSecond() {
+    @Test func yesIgnoresTheFirstHalfSecond() {
         let (m, b) = model()
         b.t = 100.4
         m.answerConfirm(true, source: .click)
@@ -65,16 +65,16 @@ import FreefallCore
             #expect(b.log == ["confirmation c1 approved (\(words))"])
             #expect(b.answers.count == 1 && b.answers[0].1)
         }
-        // A cancel is not an approval: nothing to log.
+        // A no is not logged.
         let (m, b) = model()
         m.answerConfirm(false)
         #expect(b.log.isEmpty)
     }
 
-    /// Return still on its way from the agent's typed line must not press Now:
-    /// the pill has Esc for Cancel and no default action. (Read from the
+    /// Return still on its way from the agent's typed line must not press Yes:
+    /// the pill has Esc for No and no default action. (Read from the
     /// source: SwiftUI does not expose a view's shortcuts.)
-    @Test func nowHasNoReturnShortcut() throws {
+    @Test func yesHasNoReturnShortcut() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/FreefallClient/UI/BuddyViews.swift")
         let source = try String(contentsOf: file, encoding: .utf8)
@@ -83,6 +83,7 @@ import FreefallCore
         let pill = String(source[start.lowerBound..<end.lowerBound])
         #expect(!pill.contains(".defaultAction"))
         #expect(pill.contains(".keyboardShortcut(.cancelAction)"))
+        #expect(pill.contains("Button(\"Yes\")") && pill.contains("Button(\"No\""))
     }
 
     // MARK: Freefall's own input

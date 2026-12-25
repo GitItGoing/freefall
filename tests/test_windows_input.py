@@ -241,7 +241,7 @@ def test_a_type_line_over_the_windows_limit_types_nothing():
 
 
 def test_a_long_type_line_is_refused_by_the_brain_and_the_run_goes_on(monkeypatch):
-    # The executor's refusal stopped a live CLI run (stops_on_refused_line), so
+    # The executor's refusal stopped a live CLI run (stops_on_failed_line), so
     # the model could not split the text. The brain refuses it first, skips the
     # rest of that turn (a Return must not submit an empty field), tells the
     # model to split it, and the next turn types the parts.
@@ -255,19 +255,17 @@ def test_a_long_type_line_is_refused_by_the_brain_and_the_run_goes_on(monkeypatc
         'type "abcdefghijkl"\npress enter\ndone "typed"\n',
         'type "abcdef"\ntype "ghijkl"\npress enter\ndone "typed"\n',
     ]
-    brain, provider, backend, _ = make(scripts, platform="windows", early_done_threshold=None, verify_done=False)
+    brain, provider, backend, _ = make(scripts, platform="windows")
     brain.cfg.dry_run = False
     backend.max_type_chars = 10
     result = asyncio.run(brain.run("type the code and submit it"))
 
     assert not brain.killswitch.stopped
-    # The fake screen never changes, so the done check reports "unverified";
-    # what matters is that the second turn ran.
-    assert result.status != "stopped" and result.turns >= 2
+    assert result.status == "done" and result.turns == 2
     typed = [e.text for e in backend.posted if e.kind == "unicode"]
     assert typed[:2] == ["abcdef", "ghijkl"]  # the long line never went out; the split ones did
     assert "abcdefghijkl" not in typed
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "type of 12 characters refused" in ctx2 and "Split the text" in ctx2
     assert "(skipped: an earlier line was refused)" in ctx2
 
@@ -279,15 +277,13 @@ def _held_after_turn_one(monkeypatch, script: str, **cfg):
     from test_brain import make
 
     as_brain_host(monkeypatch, cfg.get("platform", "windows"))
-    brain, provider, backend, _ = make(
-        [script, 'done "ok"\n'], early_done_threshold=None, verify_done=False, max_turns=2, **cfg
-    )
+    brain, provider, backend, _ = make([script, 'done "ok"\n'], max_turns=2, **cfg)
     brain.cfg.dry_run = False
     backend.max_type_chars = 10
     asyncio.run(brain.run("type it with shift held"))
     downs = [e.key for e in backend.posted if e.kind == "key_down"]
     ups = [e.key for e in backend.posted if e.kind == "key_up"]
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     return downs, ups, ctx2, brain
 
 

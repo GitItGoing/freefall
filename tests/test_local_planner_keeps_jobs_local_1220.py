@@ -2,7 +2,7 @@
 
 With Ollama (or another loopback server) as the planner, an OpenAI key that
 happens to be in the environment must not send frames to the default OpenAI
-safety checker, nor push-to-talk audio to the default OpenAI speech-to-text.
+decision model, nor push-to-talk audio to the default OpenAI speech-to-text.
 Only a job the user named (config file, FREEFALL_* variable or flag) may
 go to a hosted model.
 """
@@ -121,7 +121,7 @@ def test_a_local_decider_is_kept_even_unnamed(env):
     cfg.decider, cfg.named = "structured:ollama:m", frozenset()
     notes = egress.keep_local(cfg)
     assert cfg.decider == "structured:ollama:m"
-    assert not any("safety check" in n for n in notes)
+    assert not any("decision model" in n for n in notes)
 
 
 def test_off_speech_refuses_before_sending():
@@ -155,4 +155,4 @@ def test_the_brain_start_notes_say_what_was_kept_local(env):
     cfg = load_config(overrides={"provider": "ollama:m"})
     notes = serve_notes(cfg)
     assert notes[:2] == cfg.kept_local
-    assert not any("safety checker" in n and "has no key" in n for n in notes)
+    assert not any("decision model" in n and "has no key" in n for n in notes)

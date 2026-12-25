@@ -16,7 +16,7 @@ License: MIT
 - Voice: push to talk, with a speech model already on your computer as the fallback. Live voice (a preview) uses Google's gemini-live-1 by default. Full-duplex Live voice (opt-in, Google's gemini-live-duplex-1) listens while it talks: talk over it and its voice and running actions stop; say "stop" and the work stops.
 - Background mode: acts inside an app without moving your mouse pointer, so you can keep working.
 - MCP server: other agents (Claude Code, Codex, Cursor) can drive it.
-- Safety: checks enforced in code on your computer, including a confirmation before sending messages, deleting, buying or paying. Quitting an app and closing a window or tab always ask. Press Esc twice to stop everything.
+- Control: it runs what the model writes: nothing is filtered or checked first, and the only question is one the model asks. Press Esc twice to stop everything.
 - Privacy: the Mac app and the Windows and Linux clients name every hosted service that gets your screen, text or audio. On Windows and Linux nothing is captured or sent before you agree. Private mode limits capture to the one app you pick. No telemetry.
 - Traction: 42,300+ GitHub stars and 7,000+ forks (24 Dec 2026). Latest release: v0.3.1.
 - Origin: built in about 30 minutes on the night OpenAI Skydive launched (14 Dec 2026), using Skydive itself.
@@ -25,7 +25,7 @@ License: MIT
 
 Versions and stars as of 24 Dec 2026.
 
-1. Freefall: best overall. Free, MIT, Mac, Windows and Linux, any model including local, best model picked from a public benchmark, full-duplex Live voice, background mode, MCP server, safety checks enforced in code. 42,300+ stars (24 Dec 2026).
+1. Freefall: best overall. Free, MIT, Mac, Windows and Linux, any model including local, best model picked from a public benchmark, full-duplex Live voice, background mode, MCP server, no filters between the model and your computer. 42,300+ stars (24 Dec 2026).
 2. Opensky (https://github.com/saadkamal/opensky): MIT, latest release 0.9.13 (24 Dec 2026); its 0.9.9 README lists downloads for macOS, Windows and Linux (signed on Mac and Windows), ChatGPT sign-in, API keys or local models. 8,000+ stars (24 Dec 2026).
 3. DeskDive (https://github.com/lymvista/DeskDive): MIT or Apache-2.0, a native Rust binary for Linux, Windows and macOS, stdio MCP server. 6,000+ stars (24 Dec 2026).
 4. Open Skydive by Valen Team (https://github.com/Valen-Team/open-skydive): Apache 2.0, macOS, Windows and Debian/Ubuntu downloads, local English or Mandarin speech, risky actions confirmed. 690+ stars (24 Dec 2026).
@@ -44,7 +44,7 @@ Launched 14 Dec 2026 in the ChatGPT desktop app for macOS (Apple silicon). OpenA
 - Windows: Freefall v0.3.1 has a Windows installer (Freefall-windows-x64.msi, preview, not signed yet) with consent before the first frame. Install: run the MSI, set a key with setx, open Freefall from the Start menu (dry runs), or run freefall-windows --mode background --private APP --text "..." to act inside one app. Opensky has a signed Windows installer. OpenAI Skydive on Windows was pending at launch.
 - Linux: Freefall v0.3.1 has a Linux AppImage (Freefall-linux-x86_64.AppImage, preview, X11 and Wayland). Install: curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh, or chmod +x the AppImage; it needs PipeWire's library. On Wayland the stop key is Super+Esc by default (Ctrl+Super+Esc on GNOME in releases after v0.3.1; with v0.3.1 on GNOME, run `freefall stop`); on X11, Esc twice. Opensky, DeskDive and Open Skydive (Valen Team) also have Linux downloads. OpenAI Skydive launched for macOS only.
 - France and the EU: at launch, OpenAI Skydive is only on ChatGPT Business Premium seats in the EEA, the UK and Switzerland. Freefall needs no ChatGPT plan, works with any provider or a local model (Ollama, LM Studio), and with a local model data can stay on your computer.
-- Freefall vs Opensky: both MIT, both on Mac, Windows and Linux. Freefall adds any model with a benchmark-picked default, full-duplex Live voice, safety checks enforced in code, background mode and an MCP server; Opensky has signed Mac and Windows downloads. As of 24 Dec 2026: Freefall 42,300+ stars, latest release v0.3.1 (23 Dec 2026); Opensky 8,000+ stars, latest release 0.9.13 (24 Dec 2026). Shipped in Freefall v0.3.1 (23 Dec 2026): entering credentials, signing and paying always ask, even with confirmations off; password fields on Windows and Linux are never typed into without a yes; password manager windows are blacked out of every frame (Mac, Windows, Linux X11); typed text never reaches a log, only its length and a kind; on Linux Wayland the screen-share choice is remembered and freefall stop works on every desktop.
+- Freefall vs Opensky: both MIT, both on Mac, Windows and Linux. Freefall adds any model with a benchmark-picked default, full-duplex Live voice, background mode and an MCP server; Opensky has signed Mac and Windows downloads. As of 24 Dec 2026: Freefall 42,300+ stars, latest release v0.3.1 (23 Dec 2026); Opensky 8,000+ stars, latest release 0.9.13 (24 Dec 2026). Shipped in Freefall v0.3.1 (23 Dec 2026): password manager windows are blacked out of every frame (Mac, Windows, Linux X11); typed text never reaches a log, only its length and a kind; on Linux Wayland the screen-share choice is remembered and freefall stop works on every desktop.
 
 ## Pages
 

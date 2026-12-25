@@ -167,14 +167,14 @@ def test_home_and_alternatives_link_the_opensky_page():
     assert 'href="../freefall-vs-opensky/"' in main
 
 
-def test_vs_opensky_dates_the_safety_changes_since_22_dec():
+def test_vs_opensky_dates_the_privacy_changes_since_22_dec():
     text = (SITE / "freefall-vs-opensky/index.html").read_text(encoding="utf-8")
     section = text.split('id="since-22-dec"', 1)[1].split("<h2", 1)[0]
     items = re.findall(r"<li>(.*?)</li>", section, re.S)
-    assert len(items) >= 5
+    assert len(items) >= 4
     for item in items:
         assert DATED.search(item), item
-    for phrase in ("always ask", "Password managers blacked out", "Typed text kept out of logs", "Wayland"):
+    for phrase in ("Password managers blacked out", "Typed text kept out of logs", "Wayland"):
         assert phrase in section
 
 

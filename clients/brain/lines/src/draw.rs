@@ -1,11 +1,9 @@
 //! Draw lines: shapes, ink and the answer card on the client's overlay.
 //! Port of the parser half of `freefall/draw.py` (parse, format_line,
-//! to_frame, asks_for_secret, strip_links); the draw budget comes with the
-//! session (phase 6).
+//! to_frame, strip_links).
 
 use std::sync::OnceLock;
 
-use freefall_pycompat::pattern::Flags;
 use freefall_pycompat::re::{PyRe, group};
 use freefall_pycompat::text::{self, is_printable, is_printable_char, is_space, len, lower, repr, strip};
 use serde_json::{Map, Value, json};
@@ -66,7 +64,6 @@ pub const COLORS: &[&str] = &[
     "red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray",
     "white", "black",
 ];
-pub const REFUSED_ICONS: &[&str] = &["apple.logo", "applelogo"];
 pub const MIN_ALPHA: i64 = 0x40;
 const LABELED: &[&str] = &["box", "highlight", "circle", "ellipse", "arrow", "step"];
 const NEEDS_TEXT: &[&str] = &["label", "card", "text", "answer"];
@@ -136,7 +133,6 @@ struct Res {
     hex: PyRe,
     icon: PyRe,
     elem: PyRe,
-    asks_secret: PyRe,
     md_link: PyRe,
     autolink: PyRe,
 }
@@ -148,25 +144,9 @@ fn res() -> &'static Res {
         hex: PyRe::plain(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})"),
         icon: PyRe::plain(r"[a-z0-9.]{1,48}"),
         elem: PyRe::plain(r"#(\d{1,6})"),
-        asks_secret: PyRe::new(
-            concat!(
-                r"\b(?:enter|type|give|send|share|tell|provide|paste|input|write|re-?enter|confirm|submit|say|read out|",
-                r"what(?:'s| is))\b[^.\n]{0,30}?\b(?:password|passcode|passphrase|pin|",
-                r"(?:verification|security|one[- ]time|2fa|login|sms|authentication) code)s?\b"
-            ),
-            Flags {
-                ignore_case: true,
-                ..Flags::default()
-            },
-        ),
         md_link: PyRe::plain(r"\[([^\]\n]*)\]\(([^)\n]*)\)"),
         autolink: PyRe::plain(r"<([a-zA-Z][a-zA-Z0-9+.-]*:[^>\s]*)>"),
     })
-}
-
-/// Text that asks the user for a password or code: never drawn.
-pub fn asks_for_secret(text: &str) -> bool {
-    res().asks_secret.is_search(text)
 }
 
 /// Markdown links and autolinks become their plain text.
@@ -245,11 +225,6 @@ fn draw_text(raw: &str, verb: &str) -> Result<String, String> {
             return Err(format!("{verb} text must be 1-{limit} printable chars on one line"));
         }
     }
-    if asks_for_secret(&t) {
-        return Err(format!(
-            "{verb} text asks for a password or code: Freefall never asks for one on screen"
-        ));
-    }
     Ok(t)
 }
 
@@ -294,12 +269,6 @@ fn options(verb: &str, opts: &[String]) -> Result<Map<String, Value>, String> {
         } else if key == "icon" && eq && ICONS.contains(&verb) {
             if !r.icon.is_full(value) {
                 return Err(format!("bad icon {}: an SF Symbol name like star.fill", repr(value)));
-            }
-            if REFUSED_ICONS.contains(&value) {
-                return Err(format!(
-                    "icon {} is not allowed: a drawing never wears the system's marks",
-                    repr(value)
-                ));
             }
             out.insert("icon".into(), json!(value));
         } else if key == "width" && eq && WIDTHS.contains(&verb) {
@@ -694,138 +663,4 @@ pub fn to_frame(cmd: Command, width: i64, height: i64) -> Parsed {
     out.source = Some(cmd.source.clone().unwrap_or_else(|| cmd.raw.clone()));
     out.raw = format_line(&out);
     Parsed::Command(out)
-}
-
-/// `DrawBudget`: what the brain lets a model draw before any line reaches
-/// the client: `per_turn` draw lines in one model turn, `per_window` in any
-/// `window_s` seconds (a stuck model cannot flood), `max_kept` kept
-/// drawings at once (`clear` and `erase` free them), `answers_per_turn`
-/// answer cards. The client keeps its own limits too.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DrawBudget {
-    pub per_turn: i64,
-    pub per_window: i64,
-    pub window_s: f64,
-    pub max_kept: i64,
-    pub answers_per_turn: i64,
-    pub times: Vec<f64>,
-    pub turn_count: i64,
-    pub turn_answers: i64,
-    /// Named kept drawings (a set: order does not matter).
-    pub kept: std::collections::BTreeSet<String>,
-    pub kept_anonymous: i64,
-}
-
-impl Default for DrawBudget {
-    fn default() -> DrawBudget {
-        DrawBudget {
-            per_turn: 12,
-            per_window: 24,
-            window_s: 10.0,
-            max_kept: 8,
-            answers_per_turn: 2,
-            times: vec![],
-            turn_count: 0,
-            turn_answers: 0,
-            kept: Default::default(),
-            kept_anonymous: 0,
-        }
-    }
-}
-
-fn id_of(args: &Map<String, Value>) -> Option<String> {
-    args.get("id").and_then(Value::as_str).map(str::to_string)
-}
-
-impl DrawBudget {
-    pub fn new_turn(&mut self) {
-        self.turn_count = 0;
-        self.turn_answers = 0;
-    }
-
-    /// `check`: None when the line may go out (and it is counted), else why
-    /// not.
-    pub fn check(&mut self, verb: &str, args: &Map<String, Value>, now: f64) -> Option<String> {
-        let verb = base_verb(verb);
-        if verb == "clear" {
-            self.kept.clear();
-            self.kept_anonymous = 0;
-            return None;
-        }
-        if verb == "erase" {
-            if let Some(id) = id_of(args) {
-                self.kept.remove(&id);
-            }
-            return None;
-        }
-        let window = self.window_s;
-        self.times.retain(|t| now - t < window);
-        if self.turn_count >= self.per_turn {
-            return Some(format!(
-                "too many drawings this turn (at most {}); clear or erase first",
-                self.per_turn
-            ));
-        }
-        if self.times.len() as i64 >= self.per_window {
-            return Some(format!(
-                "drawing too fast (at most {} in {:.0} s)",
-                self.per_window, self.window_s
-            ));
-        }
-        if verb == "answer" && self.turn_answers >= self.answers_per_turn {
-            return Some(format!("at most {} answer cards per turn", self.answers_per_turn));
-        }
-        let name = id_of(args).filter(|n| !n.is_empty());
-        if truthy(args.get("keep")) {
-            let known = name.as_ref().is_some_and(|n| self.kept.contains(n));
-            if !known && self.kept.len() as i64 + self.kept_anonymous >= self.max_kept {
-                return Some(format!("at most {} kept drawings; erase or clear first", self.max_kept));
-            }
-            match name {
-                Some(n) => {
-                    self.kept.insert(n);
-                }
-                None => self.kept_anonymous += 1,
-            }
-        } else if let Some(n) = name {
-            self.kept.remove(&n); // redrawn without keep: it fades now
-        }
-        self.turn_count += 1;
-        self.turn_answers += i64::from(verb == "answer");
-        self.times.push(now);
-        None
-    }
-
-    /// `cleared`: the user wiped the drawings; nothing is kept any more.
-    pub fn cleared(&mut self) {
-        self.kept.clear();
-        self.kept_anonymous = 0;
-    }
-
-    /// `release`: a kept line counted by `check` never stayed on screen
-    /// (the gate or the client refused it); its kept slot is free again.
-    pub fn release(&mut self, verb: &str, args: &Map<String, Value>) {
-        if !truthy(args.get("keep")) || matches!(base_verb(verb), "clear" | "erase") {
-            return;
-        }
-        match id_of(args).filter(|n| !n.is_empty()) {
-            Some(n) => {
-                self.kept.remove(&n);
-            }
-            None if self.kept_anonymous > 0 => self.kept_anonymous -= 1,
-            None => {}
-        }
-    }
-
-    /// `dismissed`: named drawings free their kept slot; an unnamed one
-    /// frees one unnamed slot.
-    pub fn dismissed(&mut self, ids: &[String]) {
-        if !ids.is_empty() {
-            for id in ids {
-                self.kept.remove(id);
-            }
-        } else if self.kept_anonymous > 0 {
-            self.kept_anonymous -= 1;
-        }
-    }
 }

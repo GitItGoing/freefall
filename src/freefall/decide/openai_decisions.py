@@ -41,7 +41,7 @@ class OpenAIDecisions:
             "questions": [question(q) for q in questions],
         }
         key = self.api_key or os.environ["OPENAI_API_KEY"]
-        # Pooled per base URL: risk, step_done and replan questions reuse one
+        # Pooled per base URL: the questions of a session reuse one
         # warm TLS connection instead of a fresh handshake per call.
         response = await client(self.base_url).post(
             f"{self.base_url}/decisions",

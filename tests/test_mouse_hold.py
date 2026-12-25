@@ -1,13 +1,9 @@
-import asyncio
-
 import pytest
 
 from freefall.act.events import HeldState, plan_events, release_all
 from freefall.act.mapping import Mapping
 from freefall.commands import Command, Rejected, parse_line
-from freefall.decide.fake import FakeDecider
 from freefall.providers.gemini_computer_use import action_to_lines
-from freefall.safety.gate import SafetyGate
 from brain_host import as_brain_host
 
 
@@ -47,12 +43,6 @@ def test_mouse_hold_drag_release_events():
     plan_events(parse_line("hold mouse right"), M, held)
     assert [e.kind for e in release_all(held)] == ["mouse_up"]
     assert isinstance(parse_line("hold mouse sideways"), Rejected)
-
-
-def test_mouse_hold_is_risk_checked():
-    d = FakeDecider({"risk": 0})
-    asyncio.run(SafetyGate(d, platform="macos").check(parse_line("hold mouse")))
-    assert d.calls and d.calls[0]["questions"] == ["risk"]
 
 
 def test_gemini_vendors_registered(monkeypatch):

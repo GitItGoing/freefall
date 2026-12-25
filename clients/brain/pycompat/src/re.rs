@@ -1,5 +1,5 @@
-//! A Python `re` pattern on fancy-regex: `search`, `match`, `fullmatch`,
-//! `sub` and `split` with Python's semantics, the pattern text unchanged
+//! A Python `re` pattern on fancy-regex: `match`, `fullmatch`, `sub`
+//! and `split` with Python's semantics, the pattern text unchanged
 //! (translated by [`crate::pattern`]).
 //!
 //! An engine error (the backtrack limit) reads as "no match". The brain's
@@ -7,7 +7,7 @@
 
 use fancy_regex::{Captures, Regex, RegexBuilder};
 
-use crate::pattern::{Flags, translate};
+use crate::pattern::translate;
 
 /// Steps per search before fancy-regex gives up (its default is 1 million).
 pub const BACKTRACK_LIMIT: usize = 50_000_000;
@@ -26,26 +26,22 @@ fn build(p: &str) -> Regex {
 }
 
 impl PyRe {
-    pub fn new(pattern: &str, flags: Flags) -> PyRe {
+    fn new(pattern: &str, dotall: bool) -> PyRe {
         PyRe {
-            search: build(&translate(pattern, flags)),
-            at_start: build(&translate(&format!(r"\A(?:{pattern})"), flags)),
-            full: build(&translate(&format!(r"\A(?:{pattern})\Z"), flags)),
+            search: build(&translate(pattern, dotall)),
+            at_start: build(&translate(&format!(r"\A(?:{pattern})"), dotall)),
+            full: build(&translate(&format!(r"\A(?:{pattern})\Z"), dotall)),
         }
     }
 
     /// `re.compile(pattern)` without flags.
     pub fn plain(pattern: &str) -> PyRe {
-        PyRe::new(pattern, Flags::default())
+        PyRe::new(pattern, false)
     }
 
-    /// `pattern.search(text)`.
-    pub fn search<'t>(&self, text: &'t str) -> Option<Captures<'t, str>> {
-        self.search.captures(text).ok().flatten()
-    }
-
-    pub fn is_search(&self, text: &str) -> bool {
-        self.search(text).is_some()
+    /// `re.compile(pattern, re.S)`.
+    pub fn dotall(pattern: &str) -> PyRe {
+        PyRe::new(pattern, true)
     }
 
     /// `pattern.match(text)`: anchored at the start.

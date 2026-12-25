@@ -512,9 +512,7 @@ struct OnboardingView: View {
                           text: "Press Esc twice to stop everything, any time.",
                           spoken: "Press Escape twice to stop everything, any time.")
                 safetyRow(lead: Image(systemName: "hand.raised.fill").font(.system(size: 16, weight: .semibold)).foregroundStyle(OB.ink),
-                          text: state.confirmRisky
-                            ? "It asks first before sends, deletes, purchases, payments and passwords."
-                            : "Asking first is off. Turn it on in Settings > Safety.")
+                          text: "Freefall runs what the model writes. Nothing is checked first, and only the model can ask you a question.")
             }
             VStack(spacing: 10) {
                 OBSwitch(title: "Open Freefall at login", detail: launchNote,

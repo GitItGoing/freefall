@@ -9,7 +9,6 @@ import pytest
 from brain_host import as_brain_host
 
 from freefall.config import Config
-from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import HEADER, Session
 from freefall.telemetry import read_run
@@ -22,7 +21,6 @@ class App:
         self.events = []
         self.sent = []
         self.commands = []
-        self.approve = True
         self.reply = {"ok": True}
         self.after = None
         self.blocked = asyncio.Event()
@@ -56,11 +54,6 @@ class App:
                 return
             reply, self.reply = self.reply, {"ok": True}
             await self.receive("computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=0.5, **reply)])
-        elif event["type"] == "confirm.request":
-            if self.approve is None:
-                self.blocked.set()
-                return
-            await self.receive("confirm.reply", confirm_id=data["confirm_id"], approved=self.approve)
 
     def frame(self, *elements):
         seq = self.session.ring.seq + 1
@@ -92,7 +85,6 @@ async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True, platform=N
         pytest.fail("a clean replay must not construct a planner")
 
     monkeypatch.setattr("freefall.server.session.get_provider", unexpected)
-    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"step_done": 1.0}))
     client = App(tmp_path)
     try:
         await client.session.create(
@@ -101,6 +93,7 @@ async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True, platform=N
         )
         client.frame(*elements)
         yield client
+        assert not client.data("confirm.request")  # a routine asks nothing
         for event in client.events:
             assert not errors(event), errors(event)
     finally:
@@ -127,7 +120,7 @@ def test_save_then_replay_uses_the_current_elements_and_zero_planner_requests(tm
             assert second.lines == ['type #9 "Jev"', "press #8"]
             assert [c["element"]["table"] for c in second.commands] == ["table2", "table3"]
             assert all(c["mode"] == "dry-run" for c in second.commands)
-            assert len(second.data("computer.safety.finished")) == len(second.data("clock.report")) == 2
+            assert len(second.data("clock.report")) == 2
             events = read_run(second.session.telemetry.path)
             assert [e["type"] for e in events] == ["task_start", "run_done"]
             assert events[-1]["turns"] == 0 and events[-1]["commands"] == 2
@@ -147,7 +140,7 @@ def test_changed_label_hands_only_the_remaining_work_to_normal_planning(tmp_path
             assert done["state"] == "done" and "routine" not in done
             assert client.lines == ['type #1 "Jev"', "press #5", 'done "found"']
             assert len(planner.calls) == 1
-            prompt = planner.calls[0]["messages"][1].content
+            prompt = planner.calls[0]["messages"][-1].content
             assert "search for Jev" in prompt and "1 of 2 actions already completed" in prompt
             assert "Find" in prompt
             assert "actions already completed" not in client.session.telemetry.path.read_text()
@@ -155,65 +148,37 @@ def test_changed_label_hands_only_the_remaining_work_to_normal_planning(tmp_path
     asyncio.run(run())
 
 
-def send_plan():
-    return dict(request="Send this", target="FixtureApp", steps=[dict(action="press", role="AXButton", label="Send")])
+BUY = dict(SEND, title="Buy now")
 
 
-@pytest.mark.parametrize("approved", [True, False])
-def test_confirm_each_send_and_never_replan_denial(tmp_path, monkeypatch, approved):
-    async def run():
-        async with app(tmp_path, monkeypatch, mode="background") as client:
-            await client.register(send_plan())
-            client.approve = approved
-            done = await client.ask()
-            assert len(client.data("confirm.request")) == 1
-            assert "Send" in client.data("confirm.request")[0]["summary"]
-            assert done["state"] == ("done" if approved else "stopped")
-            assert client.lines == (["press #3"] if approved else [])
-            if approved:
-                assert client.commands[0]["mode"] == "background"
-
-    asyncio.run(run())
+def buy_plan(role="AXButton"):
+    return dict(request="Buy this", target="FixtureApp", steps=[dict(action="press", role=role, label="Buy now")])
 
 
-RUST_SEND = dict(n=3, role="button", title="Send", x=90, y=60, w=30, h=16)
+RUST_BUY = dict(n=3, role="button", title="Buy now", x=90, y=60, w=30, h=16)
 
 
 @pytest.mark.parametrize("platform", ["windows", "linux"])
-@pytest.mark.parametrize("approved", [True, False])
-def test_a_replayed_windows_or_linux_step_asks_the_same_confirmation(tmp_path, monkeypatch, platform, approved):
-    # The Rust clients' bare roles are now saved as element steps. Replaying
-    # one goes through the same gate as a live line: "Send" asks the user
-    # first, and a refusal posts nothing and never hands off to the planner.
-    plan = dict(request="Send this", target="FixtureApp", steps=[dict(action="press", role="button", label="Send")])
-
+def test_a_replayed_windows_or_linux_step_runs(tmp_path, monkeypatch, platform):
+    # The Rust clients' bare roles are now saved as element steps.
     as_brain_host(monkeypatch, platform)
 
     async def run():
-        async with app(tmp_path, monkeypatch, mode="background", platform=platform, elements=[RUST_SEND]) as client:
+        async with app(tmp_path, monkeypatch, mode="background", platform=platform, elements=[RUST_BUY]) as client:
             assert client.session.platform == platform
-            await client.register(plan)
-            client.approve = approved
-            done = await client.ask()
-            assert len(client.data("confirm.request")) == 1
-            assert "Send" in client.data("confirm.request")[0]["summary"]
-            assert done["state"] == ("done" if approved else "stopped")
-            assert client.lines == (["press #3"] if approved else [])
-            if approved:
-                assert client.commands[0]["mode"] == "background"
+            await client.register(buy_plan("button"))
+            assert (await client.ask())["state"] == "done"
+            assert client.lines == ["press #3"]
+            assert client.commands[0]["mode"] == "background"
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("waiting", ["confirmation", "ack"])
-def test_escape_and_busy_during_replay(tmp_path, monkeypatch, waiting):
+def test_escape_and_busy_during_replay(tmp_path, monkeypatch):
     async def run():
-        async with app(tmp_path, monkeypatch, mode="background") as client:
-            if waiting == "confirmation":
-                client.approve = None
-            else:
-                client.reply = None
-            await client.register(send_plan())
+        async with app(tmp_path, monkeypatch, mode="background", elements=(FIELD, BUTTON, BUY)) as client:
+            client.reply = None
+            await client.register(buy_plan())
             await client.receive("input.text.append", text="run weekly report")
             await asyncio.wait_for(client.blocked.wait(), 2)
             with pytest.raises(ValueError, match="busy"):
@@ -221,9 +186,9 @@ def test_escape_and_busy_during_replay(tmp_path, monkeypatch, waiting):
             await client.receive("computer.input.nack", scope="escape", cmd_ids=[], released=[])
             assert client.session.job.cancelled() and not client.session.pending
             assert client.data("task.updated")[-1]["state"] == "stopped"
-            assert client.lines == ([] if waiting == "confirmation" else ["press #3"])
-            client.approve, client.reply = True, {"ok": True}
-            client.frame(SEND)
+            assert client.lines == ["press #3"]
+            client.reply = {"ok": True}
+            client.frame(BUY)
             assert (await client.ask())["state"] == "done"
 
     asyncio.run(run())
@@ -286,10 +251,10 @@ def test_bad_registration_is_atomic_and_no_client_can_upload_command_lines(tmp_p
     async def run():
         async with app(tmp_path, monkeypatch) as client:
             await client.register()
-            good = dict(name="other", plan=send_plan())
+            good = dict(name="other", plan=buy_plan())
             with pytest.raises(ValueError):
                 await client.receive("routines.set", routines=[good, dict(good, name=" OTHER ")])
-            bad = dict(name="bad", plan=send_plan())
+            bad = dict(name="bad", plan=buy_plan())
             bad["plan"]["steps"][0]["line"] = "press #3"
             assert errors(envelope("routines.set", {"routines": [bad]}))
             with pytest.raises(ValueError):
@@ -326,7 +291,7 @@ def test_stale_refusal_uses_the_new_frame_and_replans_instead_of_skipping(tmp_pa
             done = await client.ask()
             assert done["state"] == "done" and len(planner.calls) == 1
             assert client.lines == ['type #1 "Jev"', 'done "checked the current screen"']
-            prompt = planner.calls[0]["messages"][1].content
+            prompt = planner.calls[0]["messages"][-1].content
             assert "0 of 2 actions already completed" in prompt and "Replacement" in prompt
 
     asyncio.run(run())
@@ -345,17 +310,11 @@ def test_privacy_stop_does_not_dispatch_or_replan(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_blocked_or_sensitive_tasks_do_not_offer_save(tmp_path, monkeypatch):
+def test_a_task_that_typed_a_password_does_not_offer_save(tmp_path, monkeypatch):
     async def run():
         async with app(tmp_path, monkeypatch, mode="background") as client:
-            planner = FakeProvider(script=['press #3\ndone "sent"', 'type #1 "Jev"\ndone "entered"'])
+            planner = FakeProvider(script=['type #1 "Jev"\ndone "entered"'])
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
-            client.approve = False
-            failed = await client.ask("Send this")
-            assert failed["state"] == "stopped" and "routine" not in failed
-            await client.receive("task.finish", task_id=failed["task_id"])
-            assert "routine" not in client.data("task.updated")[-1]
-            client.approve = True
             client.frame(dict(FIELD, placeholder="Password"))
             done = await client.ask("search for Jev")
             assert done["state"] == "done" and "routine" not in done
@@ -379,7 +338,7 @@ def test_explicit_run_never_plans_a_deleted_name_or_a_history_title(tmp_path, mo
     asyncio.run(run())
 
 
-def test_private_app_fixture_search_and_result_after_a_clean_approved_run(tmp_path, monkeypatch):
+def test_private_app_fixture_search_and_result_after_a_clean_run(tmp_path, monkeypatch):
     async def run():
         async with app(tmp_path, monkeypatch, mode="background") as client:
             await client.register()
@@ -399,7 +358,6 @@ def test_private_app_fixture_search_and_result_after_a_clean_approved_run(tmp_pa
             client.after = fixture
             done = await client.ask()
             assert done["state"] == "done" and result == ["Results for Jev"]
-            assert len(client.data("computer.safety.finished")) == 2
             assert not any(e["type"] == "turn" for e in read_run(client.session.telemetry.path))
 
     asyncio.run(run())
@@ -415,48 +373,6 @@ def test_coordinate_gestures_record_the_element_without_repeating_pixels(tmp_pat
                 dict(action="press", role="AXButton", label="Search"),
                 dict(action="plan", role="AXButton", label="Search"),
             ]
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("approved", [True, False])
-def test_a_routine_send_still_counts_after_the_handoff_to_the_planner(tmp_path, monkeypatch, approved):
-    """The routine presses Send, then hands off: the planner's Send asks as a
-    second send (public #95), and a no stops with the reason, not "command
-    failed or denied"."""
-
-    async def run():
-        async with app(tmp_path, monkeypatch, mode="background") as client:
-            planner = FakeProvider(script=['press #3\ndone "sent"\n'])
-            monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
-            plan = dict(
-                request="Send this",
-                target="FixtureApp",
-                steps=[
-                    dict(action="press", role="AXButton", label="Send"),
-                    dict(action="press", role="AXButton", label="Search"),
-                ],
-            )
-            await client.register(plan)
-            client.after = lambda app: app.frame(FIELD, dict(BUTTON, title="Find"), SEND)
-            answers = iter([True, approved])
-
-            async def send(message, _send=client.send):
-                event = json.loads(message)
-                if event["type"] == "confirm.request":
-                    client.approve = next(answers)
-                await _send(message)
-
-            client.send = send
-            done = await client.ask()
-            asks = client.data("confirm.request")
-            assert len(asks) == 2 and "sends again" in asks[1]["summary"]
-            if approved:
-                assert client.lines[:2] == ["press #3", "press #3"]
-            else:
-                assert done["state"] == "stopped" and client.lines == ["press #3"]
-                message = client.data("error")[-1]["message"]
-                assert "not sent again" in message and "command failed or denied" not in message
 
     asyncio.run(run())
 

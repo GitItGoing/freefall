@@ -7,10 +7,13 @@ httpx fails with "Event loop is closed" before sending anything.
 """
 
 import asyncio
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from freefall.providers._http import _origin, aclose_all, client, post_json, sse_json
+import pytest
+
+from freefall.providers._http import _origin, aclose_all, client, json_body, post_json, sse_json
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -129,3 +132,21 @@ def test_loopback_forms_that_skip_the_proxy():
             await aclose_all()
 
     asyncio.run(check())
+
+
+def test_the_request_body_reads_back_the_same():
+    payload = {
+        "text": 'Grüße "42 €"\n\\ \x01 日本 🙂',
+        "n": 1.5,
+        "none": None,
+        "list": [True, {"image": "a+/=" * 5000}],
+    }
+    request = json_body({"Content-Type": "application/json; charset=utf-8", "x-key": "1"}, payload)
+    assert json.loads(request["content"]) == payload
+    # A header the vendor already sets stays, once.
+    assert [v for k, v in request["headers"].multi_items() if k == "content-type"] == [
+        "application/json; charset=utf-8"
+    ]
+    assert json_body({}, payload)["headers"]["content-type"] == "application/json"
+    with pytest.raises(ValueError):  # as httpx did: no server reads NaN
+        json_body({}, {"n": float("nan")})

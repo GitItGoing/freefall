@@ -256,8 +256,6 @@ class Bench:
             "FixtureApp",
             "--capture",
             "app",
-            "--confirm",
-            "yes",
             "--fps",
             "4",
         ]

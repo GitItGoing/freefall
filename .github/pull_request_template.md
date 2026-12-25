@@ -18,6 +18,6 @@
 - [ ] Tests cover the change, offline: fake provider, synthetic frames, no network, no real input.
 - [ ] No new dependency, or it is pinned to an exact version and the reason is in the PR.
 - [ ] No new network endpoint, telemetry or hosted service; anything local listens on loopback only.
-- [ ] Safety rules hold: dry run by default, Esc twice stops everything, secure text fields are never read,
-      sends, deletes, purchases, payments and credentials still ask first.
+- [ ] Dry run is still the default, Esc twice stops everything, and the values of password fields are never read.
+- [ ] Nothing new filters, checks or asks about what the model writes. The only question is the model's own `pu(question)`.
 - [ ] Docs updated for anything a user or contributor will notice.

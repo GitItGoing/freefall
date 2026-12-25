@@ -15,7 +15,6 @@ clients/
   protocol/                Rust: the wire contract (events, envelope, payloads) for clients and the Rust brain
   core/                    Rust: session, safety, privacy, fakes (Windows and Linux); re-exports protocol
   brain/pycompat/          Rust brain: how Python's str and re read text (generated tables, pattern translator)
-  brain/gate/              Rust brain, phase 1: the safety gate's deny and key-combination rules
   brain/lines/             Rust brain, phase 2a: the command line grammar, key names and draw lines
   windows/                 Rust: Windows backends and the freefall-windows binary
   linux/                   Rust: Linux backends and the freefall-linux binary
@@ -79,7 +78,10 @@ The brain stays Python and ships inside each installer.
 - Accessibility reads only the bound target. Secure text fields and
   everything under them are never read or listed. Another app's name never
   goes to the brain.
-- Esc twice stops everything. A client without UI denies every confirmation.
+- Esc twice stops everything.
+- Run what the brain sends: no filter and no question of the client's own. The
+  only question is the model's (`confirm.request`, from `pu(question)`). A
+  client that can not ask replies at once that nobody was asked.
 - Guide mode never acts: the client refuses every input-posting line itself.
 - `session.create` names the client's `platform` (macos, windows, linux), so
   the brain plans ctrl shortcuts on Windows and Linux.

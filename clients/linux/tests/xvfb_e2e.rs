@@ -10,29 +10,37 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Accessibility, AxAction, Capture, Input};
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{CaptureScope, ProcessProbe, TargetBinding, element_table, plan_capture};
+use freefall_client_core::privacy::{
+    CapturePlan, CaptureScope, ProcessProbe, TargetBinding, element_table, plan_capture,
+};
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 use freefall_client_core::safety::{EVENT_TAG, UserEventKind};
 use freefall_linux::atspi_dbus::DbusSource;
 use freefall_linux::ax::AtspiAx;
+use freefall_linux::drawn::Drawn;
 use freefall_linux::monitor::{ChannelMonitor, InputCount, Posted};
-use freefall_linux::pixels::Canvas;
+use freefall_linux::pixels::{Canvas, PixelFormat, to_rgb};
 use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
 use x11rb::connection::Connection as _;
+use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, WindowClass,
+    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, ImageFormat, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    PropMode, Window, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 fn enabled() -> bool {
     if std::env::var("FREEFALL_LINUX_E2E").as_deref() == Ok("1") {
@@ -200,6 +208,269 @@ fn a_frozen_app_never_shows(target: TargetBinding) {
     conn.destroy_window(cover).unwrap().check().unwrap();
 }
 
+/// Windows of this test's own, on a server without a window manager.
+struct Desk {
+    conn: RustConnection,
+    root: Window,
+}
+
+impl Desk {
+    fn new() -> Desk {
+        let (conn, screen) = RustConnection::connect(None).unwrap();
+        let root = conn.setup().roots[screen].root;
+        Desk { conn, root }
+    }
+    fn atom(&self, name: &str) -> u32 {
+        let atom = self.conn.intern_atom(false, name.as_bytes()).unwrap();
+        atom.reply().unwrap().atom
+    }
+    /// A mapped window of this process, called `class`.
+    fn open(&self, parent: Window, [x, y, w, h]: [i32; 4], popup: bool, class: &str) -> Window {
+        let id = self.conn.generate_id().unwrap();
+        let look = CreateWindowAux::new()
+            .background_pixel(0x00ff00)
+            .override_redirect(u32::from(popup));
+        let (x, y, w, h) = (x as i16, y as i16, w as u16, h as u16);
+        let kind = WindowClass::INPUT_OUTPUT;
+        let made = self.conn.create_window(0, id, parent, x, y, w, h, 0, kind, 0, &look);
+        made.unwrap().check().unwrap();
+        if !class.is_empty() {
+            let (pid, name) = (self.atom("_NET_WM_PID"), format!("{class}\0{class}\0"));
+            let put = PropMode::REPLACE;
+            let set = self
+                .conn
+                .change_property32(put, id, pid, AtomEnum::CARDINAL, &[std::process::id()]);
+            set.unwrap().check().unwrap();
+            let set = self
+                .conn
+                .change_property8(put, id, AtomEnum::WM_CLASS, AtomEnum::STRING, name.as_bytes());
+            set.unwrap().check().unwrap();
+        }
+        self.conn.map_window(id).unwrap().check().unwrap();
+        id
+    }
+    fn close(&self, id: Window) {
+        self.conn.destroy_window(id).unwrap().check().unwrap();
+    }
+    /// What a window manager says it manages.
+    fn manage(&self, ids: &[Window]) {
+        let list = self.atom("_NET_CLIENT_LIST_STACKING");
+        let set = self
+            .conn
+            .change_property32(PropMode::REPLACE, self.root, list, AtomEnum::WINDOW, ids);
+        set.unwrap().check().unwrap();
+    }
+}
+
+fn windows_that_come_and_go_are_listed_right(target: TargetBinding) {
+    let (desk, x) = (Desk::new(), X11::connect().unwrap());
+    let vaults = || x.password_manager_windows();
+    assert_eq!(vaults(), Vec::<[f64; 4]>::new());
+    // One that opens between two looks is in the second one, and one that a
+    // window opens over is hidden where it still shows.
+    let vault = desk.open(desk.root, [600, 500, 200, 100], false, "keepassxc");
+    assert_eq!(vaults(), [[600.0, 500.0, 200.0, 100.0]]);
+    let over = desk.open(desk.root, [600, 500, 200, 40], false, "editor");
+    assert_eq!(vaults(), [[600.0, 540.0, 200.0, 60.0]]);
+    desk.close(over);
+    desk.close(vault);
+    assert_eq!(vaults(), Vec::<[f64; 4]>::new());
+
+    // With a window manager: the app's window sits two levels deep in its
+    // frame, a menu is on the root, and the list still names a window that
+    // is gone.
+    let frame = desk.open(desk.root, [500, 400, 220, 140], false, "");
+    let inner = desk.open(frame, [4, 20, 210, 110], false, "");
+    let client = desk.open(inner, [1, 2, 200, 100], false, "bitwarden");
+    let menu = desk.open(desk.root, [900, 600, 50, 60], true, "bitwarden");
+    let unmanaged = desk.open(desk.root, [20, 700, 50, 60], false, "bitwarden");
+    let gone = desk.open(desk.root, [0, 0, 9, 9], false, "bitwarden");
+    desk.manage(&[gone, client]);
+    desk.close(gone);
+    let mine: Vec<_> = x
+        .list()
+        .into_iter()
+        .filter(|w| w.pid == Some(std::process::id()))
+        .map(|w| (w.id, w.frame, w.rect, w.offset, w.viewable))
+        .collect();
+    assert_eq!(
+        mine,
+        [
+            (client, frame, [505, 422, 200, 100], [5, 22], true),
+            (menu, menu, [900, 600, 50, 60], [0, 0], true),
+        ]
+    );
+    assert_eq!(
+        vaults(),
+        [[900.0, 600.0, 50.0, 60.0], [505.0, 422.0, 200.0, 100.0]],
+        "front to back"
+    );
+    for w in [frame, menu, unmanaged] {
+        desk.close(w);
+    }
+    let list = desk.atom("_NET_CLIENT_LIST_STACKING");
+    desk.conn.delete_property(desk.root, list).unwrap().check().unwrap();
+
+    // Windows that close while they are asked about spoil nothing.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let busy = Desk::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let ids = [0; 5].map(|_| busy.open(busy.root, [0, 700, 30, 30], false, "busy"));
+                ids.iter().for_each(|id| busy.close(*id));
+            }
+        });
+        let vault = desk.open(desk.root, [600, 500, 200, 100], false, "keepassxc");
+        let looks: Vec<bool> = (0..300)
+            .map(|_| {
+                let there = x.list().iter().any(|w| w.pid == Some(target.pid) && w.viewable);
+                there && vaults() == [[600.0, 500.0, 200.0, 100.0]]
+            })
+            .collect();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        desk.close(vault);
+        assert!(looks.iter().all(|ok| *ok), "{looks:?}");
+    });
+}
+
+/// The server reached as through `ssh -X`: every byte arrives, no file handle does.
+fn a_connection_without_file_handles_still_gives_pictures(plan: &CapturePlan) {
+    let number = std::env::var("DISPLAY").unwrap();
+    let server = format!("/tmp/.X11-unix/X{}", number.trim_start_matches(':'));
+    let door = TcpListener::bind("127.0.0.1:0").unwrap();
+    let display = door.local_addr().unwrap().port() - 6000; // where X looks for display N
+    std::thread::spawn(move || {
+        let (mut client, _) = door.accept().unwrap();
+        let mut server = UnixStream::connect(server).unwrap();
+        let (mut asked, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+        std::thread::spawn(move || std::io::copy(&mut asked, &mut to)); // both end with the test
+        std::io::copy(&mut server, &mut client)
+    });
+    let far = X11::connect_to(Some(&format!("127.0.0.1:{display}"))).unwrap();
+    let mut far = X11Capture::new(far, None).unwrap();
+    let mut near = X11Capture::new(X11::connect().unwrap(), None).unwrap();
+    wait_for("the same picture through both", || {
+        far.grab_canvas(1, plan).unwrap().0.rgb == near.grab_canvas(1, plan).unwrap().0.rgb
+    });
+    assert_eq!((near.shares_memory(), far.shares_memory()), (true, false));
+}
+
+/// Its own display, closed at the end.
+fn another_display(more: &[&str]) -> (Child, String) {
+    let mut xvfb = Command::new("Xvfb")
+        .args(["-displayfd", "1", "-screen", "0", "640x480x24", "-nolisten", "tcp"])
+        .args(more)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut number = String::new();
+    let mut out = BufReader::new(xvfb.stdout.take().unwrap());
+    out.read_line(&mut number).unwrap();
+    (xvfb, format!(":{}", number.trim()))
+}
+
+/// `Capture::drawn`: at once when something is drawn, and not without that.
+fn drawing_is_noticed_at_once(full: &mut X11Capture, plan: &CapturePlan) {
+    let desk = Desk::new();
+    let window = desk.open(desk.root, [700, 600, 90, 60], true, "");
+    let draw = |desk: &Desk| {
+        let cleared = desk.conn.clear_area(false, window, 0, 0, 5, 5).unwrap();
+        cleared.check().unwrap();
+    };
+    assert_eq!(full.drawn(Duration::ZERO), Some(true), "not known yet: look");
+    // The fixtures have a text cursor that may blink.
+    wait_for("a still screen", || {
+        full.grab_pixels(1, plan).unwrap();
+        full.drawn(Duration::from_millis(40)) == Some(false)
+    });
+    full.grab_pixels(1, plan).unwrap();
+    std::thread::scope(|s| {
+        let start = Instant::now();
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(30));
+            draw(&desk);
+        });
+        assert_eq!(full.drawn(Duration::from_secs(5)), Some(true));
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    });
+    // It stays true until the next picture, however often it is asked.
+    draw(&desk);
+    assert_eq!(full.drawn(Duration::ZERO), Some(true));
+    assert_eq!(full.drawn(Duration::ZERO), Some(true));
+    wait_for("nothing drawn since the picture", || {
+        full.grab_pixels(1, plan).unwrap();
+        full.drawn(Duration::from_millis(5)) == Some(false)
+    });
+    desk.close(window);
+
+    // A server without Damage: not offered. One that goes away: not any more.
+    let (mut plain, name) = another_display(&["-extension", "DAMAGE"]);
+    assert!(Drawn::watch(Some(&name)).is_none());
+    let (mut leaving, name) = another_display(&[]);
+    let watch = Drawn::watch(Some(&name)).unwrap();
+    watch.reset();
+    assert_eq!(watch.wait(Duration::ZERO), Some(false));
+    for xvfb in [&mut plain, &mut leaving] {
+        xvfb.kill().unwrap();
+        xvfb.wait().unwrap();
+    }
+    assert_eq!(watch.wait(Duration::from_secs(5)), None);
+    watch.reset();
+    assert_eq!(watch.wait(Duration::ZERO), None);
+}
+
+/// Two monitors side by side: the picture of one is its own half.
+fn each_monitor_has_its_own_pixels(full: &mut X11Capture, bounds: [f64; 4]) {
+    let desk = Desk::new();
+    let half = |x: i16| {
+        let name = desk.atom(&format!("freefall-test-{x}"));
+        let monitor = MonitorInfo {
+            name,
+            primary: false,
+            automatic: false,
+            x,
+            y: 0,
+            width: 640,
+            height: 800,
+            width_in_millimeters: 0,
+            height_in_millimeters: 0,
+            outputs: vec![],
+        };
+        desk.conn
+            .randr_set_monitor(desk.root, monitor)
+            .unwrap()
+            .check()
+            .unwrap();
+        name
+    };
+    let names = [0, 640].map(half);
+    let ids: Vec<u32> = full.displays().iter().map(|d| d.id).collect();
+    let grab = |full: &mut X11Capture, area: [f64; 4]| {
+        let id = ids.iter().find(|id| full.display_bounds(**id) == Some(area));
+        let id = *id.unwrap_or_else(|| panic!("no monitor at {area:?}"));
+        let plan = plan_capture(&CaptureScope::FullScreen { display: id }, area, &[]).unwrap();
+        full.grab_pixels(id, &plan).unwrap().unwrap().0
+    };
+    wait_for("both halves of one picture", || {
+        let left = grab(full, [0.0, 0.0, 640.0, 800.0]);
+        let right = grab(full, [640.0, 0.0, 640.0, 800.0]);
+        let mut both = Vec::new();
+        for (l, r) in left.rgb.chunks(640 * 3).zip(right.rgb.chunks(640 * 3)) {
+            both.extend([l, r].concat());
+        }
+        left != right && both == grab(full, bounds).rgb
+    });
+    for name in names {
+        desk.conn
+            .randr_delete_monitor(desk.root, name)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+}
+
 fn is_red(p: &[u8]) -> bool {
     p[0] > 150 && p[1] < 100 && p[2] < 100
 }
@@ -238,8 +509,49 @@ fn xvfb_end_to_end() {
         canvas.rgb.chunks(3).any(is_red),
         "the other app shows in a full-screen frame"
     );
+    // The shared memory holds what the server sends over the connection, for
+    // a small picture, then for one that needs more memory, and small again.
+    let desk = Desk::new();
+    for [x, y, w, h] in [[90, 90, 33, 7], [0, 0, 1280, 800], [300, 200, 401, 300]] {
+        let mut part = plan.clone();
+        part.region = [x, y, w, h].map(f64::from);
+        let seen = |full: &mut X11Capture| {
+            let kind = ImageFormat::Z_PIXMAP;
+            let sent = desk
+                .conn
+                .get_image(kind, desk.root, x as i16, y as i16, w as u16, h as u16, !0);
+            let raw = sent.unwrap().reply().unwrap().data;
+            let rgb = to_rgb(&raw, w as u32, h as u32, w as usize * 4, PixelFormat::BGRX).unwrap();
+            full.grab_canvas(1, &part).unwrap().0.rgb == rgb
+        };
+        wait_for("the same picture both ways", || seen(&mut full));
+        assert!(full.shares_memory(), "Xvfb offers it, so it is used");
+    }
+    let mut outside = plan.clone();
+    outside.region = [1200.0, 0.0, 200.0, 100.0];
+    assert!(full.grab_canvas(1, &outside).is_err(), "past the edge of the screen");
+    assert!(!full.shares_memory(), "and no earlier picture stays behind");
     let frame = full.grab(1, &plan).unwrap();
     assert_eq!(&frame.jpeg[..2], &[0xff, 0xd8]);
+    // As pixels: the same picture, black where a password manager is.
+    let mut hiding = plan.clone();
+    hiding.hide = vec![[100.0, 90.0, 300.0, 200.0]];
+    wait_for("the same picture as pixels", || {
+        let mut canvas = full.grab_canvas(1, &plan).unwrap().0;
+        let (p, owner) = full.grab_pixels(1, &hiding).unwrap().unwrap();
+        assert_eq!((p.width, p.height, owner), (1280, 800, None));
+        for y in 90..290 {
+            let row = (y * 1280 + 100) * 3..(y * 1280 + 400) * 3;
+            assert!(p.rgb[row.clone()].iter().all(|v| *v == 0), "row {y} is hidden");
+            canvas.rgb[row].fill(0);
+        }
+        p.rgb == canvas.rgb
+    });
+    a_connection_without_file_handles_still_gives_pictures(&plan);
+    drawing_is_noticed_at_once(&mut full, &plan);
+    each_monitor_has_its_own_pixels(&mut full, bounds);
+
+    windows_that_come_and_go_are_listed_right(target);
 
     // An app that cannot draw (stopped) never shows: the server fills a newly
     // redirected or resized window with a copy of the screen, the other app
@@ -298,6 +610,26 @@ fn xvfb_end_to_end() {
     let dump = serde_json::to_string(&table).unwrap();
     assert!(!dump.contains("hunter2"), "the password text leaked");
 
+    // The same tree read next to the session, and an app that hangs: said
+    // after one timeout, and fine again once the app goes on.
+    let started = |ax: &mut AtspiAx<DbusSource>| {
+        assert!(ax.start(target, plan.region, size));
+        let mut read = None;
+        wait_for("the read", || {
+            read = ax.finished();
+            read.is_some()
+        });
+        read.unwrap()
+    };
+    assert_eq!(started(&mut ax), Ok(tree.clone()));
+    {
+        let _frozen = Frozen::new(target.pid);
+        let asked = Instant::now();
+        assert_eq!(started(&mut ax), Err("at-spi: the app does not answer".into()));
+        assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+    }
+    assert_eq!(ax.tree(target, plan.region, size), Ok(tree));
+
     // 5. Background mode acts through AT-SPI without the pointer.
     let el = |t: &str| table.iter().find(|e| e.title.as_deref() == Some(t)).unwrap().clone();
     assert_eq!(ax.act(target, &el("Press me"), &AxAction::Press), Ok("ax-press"));
@@ -316,6 +648,12 @@ fn xvfb_end_to_end() {
             status("FREEFALL_FIXTURE_STATUS")["name"] == name.as_str()
         });
     }
+    // A password field takes text the same way; what is in it is not read.
+    let chars = status("FREEFALL_FIXTURE_STATUS")["password_chars"].as_u64().unwrap();
+    assert_eq!(ax.act(target, pw[0], &AxAction::Insert("x9".into())), Ok("ax-insert"));
+    wait_for("the password", || {
+        status("FREEFALL_FIXTURE_STATUS")["password_chars"] == chars + 2
+    });
     assert_eq!(status("FREEFALL_OTHER_STATUS")["name"], "");
     assert_eq!(
         status("FREEFALL_OTHER_STATUS")["pressed"],

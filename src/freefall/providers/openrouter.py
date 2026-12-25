@@ -54,6 +54,10 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             # Keep latency low: no reasoning tokens unless the model requires them.
             p["reasoning"] = {"enabled": False}
         p["usage"] = {"include": True}
+        if messages and messages[-1].cache and self.model.startswith(("anthropic/", "~anthropic/")):
+            # Claude caches only when asked; OpenRouter moves the mark along
+            # with the newest message. The other vendors cache by themselves.
+            p["cache_control"] = {"type": "ephemeral"}
         return p
 
     async def stream(

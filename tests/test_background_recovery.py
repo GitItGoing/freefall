@@ -19,7 +19,6 @@ import pytest
 
 from freefall.brain.loop import Brain, BrainConfig
 from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
-from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
@@ -76,8 +75,8 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
 
     asyncio.run(run())
     system, context = seen[0]
-    # The app client's prompt offers open "Name" and no longer sends the model to Spotlight.
-    assert 'open "Name"' in system and "cmd+space opens Spotlight" not in system
+    # The app client's prompt offers o NAME and no longer sends the model to Spotlight.
+    assert ": o NAME\n" in system and "Spotlight" not in system
     assert BACKGROUND_HINT in context
     # The second turn was told what happened and what to do instead.
     feedback = seen[1][1]
@@ -122,13 +121,11 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
         (["click 10 10", "press cmd+space"], ["click 10 10"]),
     ],
 )
-def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, first, sent):
+def test_a_refusal_gets_another_turn_and_drops_the_done_after_it(monkeypatch, first, sent):
     as_brain_host(monkeypatch, "macos")
-    # The verifier sees only the screen. Even a confident guess cannot undo a
-    # known refusal, including one after a successful click in the same turn.
+    # Also when an earlier click of the same turn went through.
     seen, lines = [], []
     planner(monkeypatch, [first, ['open "Safari"', 'done "opened Safari"']], seen)
-    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"step_done": 0.95}))
 
     async def request(key, kind, timeout, *, cmds):
         line = cmds[0]["line"]
@@ -147,11 +144,41 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
     assert result.status == "done" and result.summary == "opened Safari"
 
 
+@pytest.mark.parametrize("mode", ["background", "drive"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        "at-spi: the app does not answer",
+        "bad_command: the app in front does not respond, so typing stopped",
+    ],
+)
+def test_an_app_that_hangs_does_not_end_the_task(monkeypatch, mode, error):
+    # Linux: an app that loads for a second is an app that hangs for a second.
+    as_brain_host(monkeypatch, "linux")
+    seen, lines = [], []
+    planner(monkeypatch, [["press tab", "press return"], ["wait 1"], ['done "saved"']], seen)
+
+    async def request(key, kind, timeout, *, cmds):
+        lines.append(cmds[0]["line"])
+        return {"ok": False, "error": error} if lines == ["press tab"] else {"ok": True}
+
+    async def run():
+        async with client(mode, platform="linux", drive_consent=True) as (_, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            monkeypatch.setattr(s, "request", request)
+            return await s.brain(planning=True).run("save it")
+
+    result = asyncio.run(run())
+    assert (result.status, result.summary) == ("done", "saved")
+    assert lines == ["press tab", "wait 1", 'done "saved"'], "the lines after it did not run"
+    # It may have run all the same: the model must not be told that it did not.
+    assert "press tab may have run or not" in seen[1][1] and "did not run" not in seen[1][1]
+
+
 def test_refusals_in_a_row_are_capped(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     seen = []
-    # A different line each turn: the same line three times in a row is the
-    # repeat guard's to stop (#107), not the refusal cap's.
     planner(monkeypatch, [[f"press cmd+{k}"] for k in "lkjhg"], seen)
 
     async def run():
@@ -208,14 +235,14 @@ def test_recoverable_table_and_prompts():
     for error in ("stale_target", "open_failed", "", None, "deny"):
         assert recoverable(error, "background") is None
     # The terminal runner has no open command: its prompt is unchanged.
-    assert "cmd+space opens Spotlight" in system_prompt(platform="macos")
+    assert "p cmdspace opens Spotlight" in system_prompt(platform="macos")
     app = system_prompt(platform="macos", app_client=True)
-    assert "Spotlight (cmd+space)" in app and "cmd+tab switches apps" not in app
+    assert ": o NAME\n" in app and "Spotlight" not in app and ": copy X Y W H\n" in app
     assert system_prompt(platform="windows", app_client=True) == system_prompt(platform="windows")
     linux = system_prompt(platform="linux", app_client=True)
-    assert linux.count('\nopen "Name" ') == 1 and "app search" not in linux
-    assert "copy X Y W H" not in linux and "cmd+v" not in linux
-    assert "app search" in system_prompt(platform="linux") and "\nopen " not in system_prompt(platform="linux")
+    assert linux.count(": o NAME\n") == 1 and "app search" not in linux
+    assert "copy X Y W H" not in linux and "cmd" not in linux
+    assert "app search" in system_prompt(platform="linux") and "o NAME" not in system_prompt(platform="linux")
     assert system_prompt(platform="linux", app_client=True, guide=True) == system_prompt(platform="linux", guide=True)
     assert system_prompt(platform="macos", app_client=True, guide=True) == system_prompt(platform="macos", guide=True)
 
@@ -397,36 +424,10 @@ def test_copy_grammar():
     assert "copy X Y W H" not in system_prompt(platform="macos")
 
 
-def test_drive_uses_the_display_name_reported_for_an_opened_app(monkeypatch):
-    as_brain_host(monkeypatch, "macos")
-    seen = []
-    planner(monkeypatch, [['open "Δ42"', 'done "OK"']], seen)
-
-    async def run():
-        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
-            s.cfg.provider = "openrouter:test/planner"
-            await send(ws, "input.text.append", text="Δ42")
-            cmd = (await until(ws, "computer.commands"))["cmds"][0]
-            assert cmd["line"] == 'open "Δ42"'
-            await send(ws, "client.state", frontmost_app="XYZ")
-            await send(
-                ws,
-                "computer.command.results",
-                results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True, observed={"opened_app": "XYZ"})],
-            )
-            last = (await until(ws, "computer.commands"))["cmds"][0]
-            assert last["line"] == 'done "OK"'
-            await ack(ws, last)
-            await until(ws, "task.updated", state="done")
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize("mode", ["background", "drive"])
 def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(monkeypatch, mode):
-    """A localized name only changes which app `open` targets. What the client
-    reports back never touches the --exclude-app bundle list, the app Private
-    mode shares, or what is captured; Background drops the name entirely."""
+    """What the client reports back after `open` never touches the --exclude-app
+    bundle list, the app Private mode shares, or what is captured."""
     from freefall.server.dispatch import WireSink
 
     as_brain_host(monkeypatch, "macos")
@@ -451,7 +452,6 @@ def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(m
             await send(ws, "input.text.append", text="Partagé")
             cmd = (await until(ws, "computer.commands"))["cmds"][0]
             assert cmd["line"] == 'open "Partagé"' and cmd["mode"] == mode
-            # The client says "Other" came forward: Drive checks the reported name.
             await send(ws, "client.state", frontmost_app="Other")
             await send(
                 ws,
@@ -468,4 +468,3 @@ def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(m
     asyncio.run(run())
     opened = [r for r in results if r.command.verb == "open"]
     assert len(opened) == 1 and opened[0].error is None
-    assert opened[0].opened_app == ("Other" if mode == "drive" else None)

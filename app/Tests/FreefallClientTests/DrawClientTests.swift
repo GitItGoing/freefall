@@ -5,8 +5,8 @@ import Testing
 @testable import FreefallCore
 
 /// Drawing on screen, client side (docs/draw.md). Offline: no capture, no
-/// shown windows, no real screen reads (the window and password-field lookup
-/// is a fake), nothing posted.
+/// shown windows, no real screen reads (the window lookup is a fake), nothing
+/// posted.
 @MainActor @Suite struct DrawClientTests {
     let m = Mapping(shotW: 1000, shotH: 500, display: DisplayGeometry(id: 1, x: 100, y: 50, widthPt: 500, heightPt: 250, scale: 2))
 
@@ -16,13 +16,13 @@ import Testing
     }
 
     /// A Guide session with an overlay (never shown) and a fake screen.
-    func session(fields: [CGRect] = [], mode: InputMode = .guide) -> (ClientSession, Box<[(String, ExecOutcome)]>, Box<[DrawEvent]>) {
+    func session(mode: InputMode = .guide) -> (ClientSession, Box<[(String, ExecOutcome)]>, Box<[DrawEvent]>) {
         var cfg = SessionConfig()
         cfg.mode = mode
         cfg.inputTap = false
         let s = ClientSession(config: cfg, overlay: OverlayController())
         s.latest = m
-        s.drawLookup = { _, _, window in (window ? (id: 9, origin: CGPoint(x: 100, y: 50), pid: 1) : nil, fields) }
+        s.drawLookup = { _ in (id: 9, origin: CGPoint(x: 100, y: 50), pid: 1) }
         let done = Box<[(String, ExecOutcome)]>([])
         let events = Box<[DrawEvent]>([])
         s.events.commandDone = { c, out in done.value.append((c.line, out)) }
@@ -68,22 +68,10 @@ import Testing
         }
     }
 
-    @Test func neverOverAPasswordField() async {
-        // The fake app has a password field at 150,100 (global points): line 300 100 in frame px.
-        let (s, done, _) = session(fields: [CGRect(x: 240, y: 90, width: 120, height: 24)])
-        await run(s, done, ["box 260 60 200 120", "box 0 0 40 40"])
-        #expect(done.value[0].1.error?.hasPrefix("draw_secure_field") == true)
-        #expect(done.value[1].1.ok)
-        #expect(s.overlay?.drawing.store.items.count == 1)
-    }
-
-    @Test func limitsOnScreen() async {
+    @Test func aFullScreenPushesOutTheOldest() async {
         let (s, done, _) = session()
-        await run(s, done, (0...DrawLimits.maxKept).map { "box 10 10 20 20 @k\($0) keep" })
-        let errors = done.value.compactMap(\.1.error)
-        #expect(errors.count == 1 && errors[0].hasPrefix("draw_limit"))
-        #expect(s.overlay?.drawing.store.board.kept == DrawLimits.maxKept)
-        await run(s, done, (0..<30).map { "circle 100 100 \($0 + 5)" })
+        await run(s, done, (0..<30).map { "box 10 10 20 20 @k\($0) keep" })
+        #expect(done.value.allSatisfy { $0.1.ok })
         #expect(s.overlay?.drawing.store.items.count == DrawLimits.maxOnScreen)
     }
 
@@ -117,7 +105,7 @@ import Testing
         store.onEvent = { events.append($0) }
         let box = DrawItem(spec: DrawSpec(shape: .box, text: "Save", id: "save"),
                            place: DrawPlacement(rect: CGRect(x: 100, y: 100, width: 200, height: 80)), start: 0)
-        try store.add(box)
+        store.add(box)
         let t = 1.0
         func hit(_ p: CGPoint, hover: String? = nil) -> DrawHit? {
             DrawHitTest.hit(p, items: store.items, cards: store.cardFrames, hover: hover, time: t, bounds: { _ in nil })
@@ -157,8 +145,8 @@ import Testing
         named.window = 42
         var unnamed = DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: CGRect(x: 100, y: 10, width: 50, height: 20)), start: 0)
         unnamed.window = 42
-        try store.add(named)
-        try store.add(unnamed)
+        store.add(named)
+        store.add(unnamed)
         // A window dragged for a second: 8 tracker ticks a second, 60 frames a second.
         var t = 1.0
         for _ in 0..<8 {

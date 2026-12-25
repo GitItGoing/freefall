@@ -1,11 +1,10 @@
-"""Bring the target app back to the front before keyboard input (issue #236).
+"""Bring the app that was in front back after a question in the terminal (issue #236).
 
-The CLI posts keys to whichever app has focus. To answer a terminal
-confirmation the user brings the terminal forward (cmd-tab or a click), so
-after the prompt an approved `type` or `press` would land in the terminal.
-The brain records the app in front when a prompt opens and, before the next
-keyboard line, activates it again and checks it is frontmost
-(`bring_to_front`); if it cannot, the line is refused and nothing is typed.
+The CLI posts keys to whichever app has focus. To answer a question the user
+brings the terminal forward (cmd-tab or a click), so the lines after it would
+land in the terminal. The brain records the app in front when a question
+opens and activates it again after the answer (`bring_to_front`); if it does
+not come back, the run goes on and the model is told.
 Activation is asked of AppKit first; `activateWithOptions_` is deprecated
 from macOS 14 and may be declined for a process that is not an app with a
 main run loop (the CLI), so when the target is not read back in front the
@@ -15,7 +14,7 @@ macOS only. The frontmost app is read from LaunchServices (`lsappinfo`),
 which is always current: NSWorkspace's frontmostApplication is refreshed on
 the main run loop, which the CLI does not run, so it can be stale. Other
 platforms have no reader (`make_front_app` returns None): no target is
-recorded and keyboard lines go to whichever app has focus, as before.
+recorded and keyboard lines go to whichever app has focus.
 """
 
 from __future__ import annotations
@@ -37,7 +36,6 @@ _PID = re.compile(r'"pid"\s*=\s*(\d+)')
 # A bundle id as `open -b` takes it; anything else (NULL, an option-like
 # string) is not passed on.
 _BUNDLE = re.compile(r'"CFBundleIdentifier"\s*=\s*"([A-Za-z0-9][A-Za-z0-9.\-]*)"')
-_NAME = re.compile(r'"LSDisplayName"\s*=\s*"(.*)"\s*$', re.M)
 
 
 class FrontApp(Protocol):
@@ -52,9 +50,6 @@ class FrontApp(Protocol):
 
     def bundle_id(self, pid: int) -> str | None:
         """The app's bundle id, None if it cannot be read."""
-
-    def app_name(self, pid: int) -> str | None:
-        """The app's display name, None if it cannot be read."""
 
 
 class MacFrontApp:
@@ -86,18 +81,6 @@ class MacFrontApp:
         except Exception:
             return None
         return m.group(1) if m else None
-
-    def app_name(self, pid: int) -> str | None:
-        """The display name for a prompt: control characters dropped, at
-        most 60 characters."""
-        try:
-            m = _NAME.search(self._run("info", "-only", "name", f"#{pid}"))
-        except Exception:
-            return None
-        if not m:
-            return None
-        name = "".join(ch for ch in m.group(1) if ch.isprintable())[:60].strip()
-        return name or None
 
     def open_app(self, pid: int) -> bool:
         """`/usr/bin/open -b <bundle id>`: a fixed argv, no shell. If several

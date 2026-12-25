@@ -1,0 +1,393 @@
+"""send_only_new: the vendor holds the conversation, a step sends only what is
+new. The real brain and adapters against a local vendor (fake_vendor.py) that
+keeps, loses and refuses as the documentation says."""
+
+import asyncio
+import json
+import logging
+import os
+import time
+
+import pytest
+from fake_vendor import Vendor
+from test_pieces import DOT, frame, screen
+from test_real_steps import BLUE, KEY, RED, set_up, unmarked
+
+from freefall import config as config_module
+from freefall.config import Config, ConfigError, load_config
+from freefall.providers import _http
+from freefall.providers.base import Frame, Kept, Message, ProviderError
+
+SPECS = {"openai": "openai:gpt-6-luna", "anthropic": "anthropic:claude-opus-5-6"}
+LINES = ["c 11 12\n", "w 1\n", "w 2\n", "w 3\n", "w 4\n", "done ok\n"]
+both = pytest.mark.parametrize("vendor", SPECS)
+
+
+def run(vendor, monkeypatch, tmp_path, lines=LINES, on=True, screens=(RED, BLUE), brain_ready=None, **server):
+    """One task. Returns the vendor's side, the brain and the result."""
+
+    async def go():
+        there = await Vendor(lines, **server).serve()
+        cfg = Config(send_only_new=[vendor] if on else [])
+        brain = set_up(SPECS[vendor], there.url, monkeypatch, tmp_path, cfg)
+        there.after = lambda n: brain.ring.push(frame(screens[(n - 1) % len(screens)]))
+        if brain_ready:
+            brain_ready(there, brain)
+        try:
+            async with asyncio.timeout(30):
+                result = await brain.run("check the totals")
+            await asyncio.sleep(0.05)
+            left = there.open
+        finally:
+            await _http.aclose_all()
+            there.listener.close()
+        await asyncio.sleep(0.05)
+        assert there.open == 0, "aclose_all closes what was kept"
+        return there, brain, result, left
+
+    return asyncio.run(go())
+
+
+def sent(there):
+    """What the model read at each step, without the moving cache marks."""
+    return [json.dumps(unmarked(a["whole"]), sort_keys=True) for a in there.asked if a.get("whole")]
+
+
+def ran(brain):
+    return [p for p in brain.printed if p.startswith("cmd ")]
+
+
+def is_new(asked):
+    return "previous_response_id" in asked["body"] or asked["body"].get("thread", {}).get("type") == "continue"
+
+
+@pytest.fixture
+def plain(monkeypatch, tmp_path):
+    """The same run with the setting off."""
+
+    def go(vendor, **kw):
+        there, brain, result, _ = run(vendor, monkeypatch, tmp_path / "plain", on=False, **kw)
+        assert result.status == "done"
+        assert there.opened == 1 and not any(is_new(a) or "thread" in a["body"] for a in there.asked)
+        assert all(a["how"] == "http" for a in there.asked)
+        return there, brain
+
+    (tmp_path / "plain").mkdir()
+    return go
+
+
+@both
+def test_the_model_reads_the_same_and_far_less_goes_out(vendor, plain, monkeypatch, tmp_path):
+    there, brain, result, _ = run(vendor, monkeypatch, tmp_path)
+    old, old_brain = plain(vendor)
+    assert result.status == "done", brain.printed
+    assert sent(there) == sent(old) and ran(brain) == ran(old_brain)
+    assert [is_new(a) for a in there.asked] == [False] + [True] * 5
+    assert there.opened == 1, "one connection for all steps"
+    picture = there.asked[0]["bytes"]
+    assert all(a["bytes"] < picture / 4 for a in there.asked[1:])
+    assert all(a["bytes"] > picture * 0.9 for a in old.asked)
+
+
+@both
+@pytest.mark.parametrize("trouble", ["lose", "close"])
+def test_a_lost_conversation_is_sent_again_once_and_nothing_runs_twice(
+    vendor, trouble, plain, monkeypatch, tmp_path, caplog
+):
+    caplog.set_level(logging.INFO)
+    there, brain, result, _ = run(vendor, monkeypatch, tmp_path, trouble={2: trouble})
+    old, old_brain = plain(vendor)
+    assert result.status == "done", brain.printed
+    assert ran(brain) == ran(old_brain)
+    assert sent(there) == sent(old), "what the model read, each step once"
+    assert len(there.asked) == len(LINES) + 1
+    # Anthropic's thread outlives a dropped connection: the same request goes again.
+    again = trouble == "close" and vendor == "anthropic"
+    assert [is_new(a) for a in there.asked] == [False, True, True, again, True, True, True]
+    assert "again" in caplog.text
+
+
+@both
+def test_a_reply_cut_off_after_a_line_runs_that_line_once(vendor, monkeypatch, tmp_path):
+    there, brain, result, _ = run(vendor, monkeypatch, tmp_path, trouble={1: "half"})
+    assert result.status == "error" and [c.split("  ")[1] for c in ran(brain)][-1] == "wait 1"
+    assert len(ran(brain)) == 2 and len(there.asked) == 2
+
+
+@both
+def test_a_new_conversation_starts_in_full(vendor, plain, monkeypatch, tmp_path):
+    lines = [f"w {n}\n" for n in range(1, 16)] + ["done ok\n"]
+    there, brain, result, _ = run(vendor, monkeypatch, tmp_path, lines=lines)
+    assert result.status == "done"
+    assert sent(there) == sent(plain(vendor, lines=lines)[0])
+    assert [n for n, a in enumerate(there.asked) if not is_new(a)] == [0, 12]
+    assert there.opened == 1
+
+
+@both
+def test_a_takeover_in_the_middle_of_a_reply_ends_it_at_once(vendor, monkeypatch, tmp_path):
+    stopped = []
+
+    def ready(there, brain):
+        async def stop():
+            while len(there.asked) < 3 or "said" not in there.asked[-1]:
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0.05)
+            stopped.append(time.monotonic())
+            brain.killswitch.trigger("the user moved the mouse")
+
+        brain.stopper = asyncio.create_task(stop())
+        brain.vendor = there
+
+    there, brain, result, left = run(
+        vendor, monkeypatch, tmp_path, trouble={2: "hang"}, brain_ready=ready, screens=(RED,)
+    )
+    assert result.status != "done" and there.gone.is_set()
+    assert left == 0, "the vendor was hung up on, not left to finish"
+
+
+@both
+def test_two_runs_with_one_provider_do_not_mix(vendor, monkeypatch, tmp_path):
+    async def go():
+        there = await Vendor(["w 1\n"], think=lambda: 0.02).serve()
+        p = set_up(SPECS[vendor], there.url, monkeypatch, tmp_path, Config(send_only_new=[vendor])).provider
+
+        async def talk(name):
+            said = [Message("system", "rules"), Message("user", f"{name} 0", cache=True)]
+            for n in range(1, 4):
+                reply = "".join([t async for t in p.stream(said)])
+                said = [*said, Message("assistant", reply), Message("user", f"{name} {n}", cache=True)]
+
+        await asyncio.gather(talk("one"), talk("two"))
+        await _http.aclose_all()
+        there.listener.close()
+        return sent(there)
+
+    read = asyncio.run(go())
+    assert len(read) == 6 and not any("one" in r and "two" in r for r in read)
+    for name in ("one", "two"):
+        assert sorted(sum(f"{name} {n}" in r for n in range(4)) for r in read if name in r) == [1, 2, 3]
+
+
+@both
+def test_a_run_that_ends_during_another_ones_reply_does_not_leave_it_its_own(vendor, monkeypatch, tmp_path):
+    async def go():
+        waits = iter([0.3, 0])
+        there = await Vendor(["w 1\n"], think=lambda: next(waits, 0)).serve()
+        p = set_up(SPECS[vendor], there.url, monkeypatch, tmp_path, Config(send_only_new=[vendor])).provider
+
+        async def ask(*said):
+            return "".join([t async for t in p.stream([Message("user", s, cache=True) for s in said])])
+
+        slow = asyncio.create_task(ask("one 0"))
+        while not there.asked:
+            await asyncio.sleep(0.005)
+        assert await ask("two 0") == "w 1\n" and not slow.done()
+        reply = await slow
+        said = [Message("user", "one 0"), Message("assistant", reply), Message("user", "one 1", cache=True)]
+        assert [t async for t in p.stream(said)] == ["w 1\n"]
+        await _http.aclose_all()
+        there.listener.close()
+        return sent(there)
+
+    read = asyncio.run(go())
+    assert "one 1" in read[-1] and "one 0" in read[-1] and "two" not in read[-1]
+
+
+def test_a_provider_used_in_two_event_loops(monkeypatch, tmp_path):
+    for vendor in SPECS:
+        made = {}
+
+        async def go(vendor=vendor, made=made):
+            there = await Vendor(["w 1\n"]).serve()
+            p = made.setdefault(
+                "p", set_up(SPECS[vendor], there.url, monkeypatch, tmp_path, Config(send_only_new=[vendor])).provider
+            )
+            if p.__dict__.get("socket"):
+                p.socket.url = there.url.replace("http", "ws") + "/responses"
+            p.base_url = there.url
+            said = [Message("user", "a", cache=True)]
+            assert [t async for t in p.stream(said)] == ["w 1\n"]
+            there.listener.close()
+
+        asyncio.run(go())
+        asyncio.run(go())
+
+
+def test_the_next_task_uses_the_open_socket_and_starts_in_full(monkeypatch, tmp_path):
+    async def go():
+        there = await Vendor(["done ok\n"]).serve()
+        for name in ("one", "two"):
+            (tmp_path / name).mkdir()
+            brain = set_up(SPECS["openai"], there.url, monkeypatch, tmp_path / name, Config(send_only_new=["openai"]))
+            assert (await brain.run(f"task {name}")).status == "done"
+        await _http.aclose_all()
+        there.listener.close()
+        return there
+
+    there = asyncio.run(go())
+    assert there.opened == 1 and not any(is_new(a) for a in there.asked)
+    assert "task one" not in json.dumps(there.asked[1]["whole"])
+
+
+def test_no_websocket_there_means_http_from_then_on(plain, monkeypatch, tmp_path, caplog):
+    there, brain, result, _ = run("openai", monkeypatch, tmp_path, upgrades=False)
+    assert result.status == "done" and there.refused_upgrades == 1
+    assert sent(there) == sent(plain("openai")[0]) and not any(is_new(a) for a in there.asked)
+    assert "no WebSocket" in caplog.text and "426" in caplog.text
+
+
+def test_the_socket_closes_when_no_step_comes(monkeypatch, tmp_path):
+    monkeypatch.setattr(_http, "LIMITS", _http.httpx.Limits(keepalive_expiry=0.05))
+
+    async def go():
+        there = await Vendor(["w 1\n"]).serve()
+        p = set_up(SPECS["openai"], there.url, monkeypatch, tmp_path, Config(send_only_new=["openai"])).provider
+        said = [Message("user", "a", cache=True)]
+        reply = "".join([t async for t in p.stream(said)])
+        assert there.open == 1
+        await asyncio.sleep(0.2)
+        assert there.open == 0, "nothing of the screen stays in the vendor's memory"
+        said = [*said, Message("assistant", reply), Message("user", "b", cache=True)]
+        assert [t async for t in p.stream(said)] == ["w 1\n"]
+        assert not is_new(there.asked[1])
+        await _http.aclose_all()
+        there.listener.close()
+
+    asyncio.run(go())
+
+
+def test_a_silent_socket_is_an_error_not_a_hang(monkeypatch, tmp_path):
+    async def go():
+        there = await Vendor(["w 1\n"], trouble={0: "hang"}).serve()
+        p = set_up(SPECS["openai"], there.url, monkeypatch, tmp_path, Config(send_only_new=["openai"])).provider
+        p.socket.timeout = 0.1
+        with pytest.raises(ProviderError, match="sent nothing for") as e:
+            async for _ in p.stream([Message("user", "a", cache=True)]):
+                pass
+        assert e.value.status == 504, "one that the brain tries again"
+        async with asyncio.timeout(2):
+            await there.gone.wait()
+        there.listener.close()
+
+    asyncio.run(go())
+
+
+def test_a_socket_that_stops_taking_the_request_is_an_error_not_a_hang(monkeypatch, tmp_path):
+    class Deaf(Vendor):
+        async def reply(self, *a):
+            self.asked.append(None)
+            return False
+
+        async def handle(self, reader, writer):
+            real = writer.write
+
+            def write(data):  # says yes to the WebSocket and reads nothing after that
+                real(data)
+                writer.transport.pause_reading()
+
+            writer.write = write
+            await super().handle(reader, writer)
+
+    async def go():
+        there = await Deaf(["w 1\n"]).serve()
+        p = set_up(SPECS["openai"], there.url, monkeypatch, tmp_path, Config(send_only_new=["openai"])).provider
+        p.socket.write_timeout = 0.3
+        large = Frame(os.urandom(12_000_000), 1280, 800, 0.0)  # more than the system's buffers take
+        with pytest.raises(ProviderError, match="did not take the whole request") as e:
+            async with asyncio.timeout(20):
+                async for _ in p.stream([Message("user", "a", (large,), cache=True)]):
+                    pass
+        assert e.value.status == 504, "one that the brain tries again"
+        loop = asyncio.get_running_loop()
+        assert not there.asked and not [ws for ws in _http.sockets if ws.loop is loop], "closed, not kept"
+        there.listener.close()
+
+    asyncio.run(go())
+
+
+REFUSALS = {
+    "wrong key": ((401, {"code": "invalid_api_key", "message": f"Incorrect API key: {KEY}"}), "HTTP 401"),
+    "too busy": ((429, {"code": "rate_limit_exceeded", "message": f"Slow down {KEY}"}), "HTTP 429"),
+    "no such model": ((404, {"code": "model_not_found", "message": f"no model for {KEY}"}), "HTTP 404"),
+}
+
+
+@both
+@pytest.mark.parametrize("what", REFUSALS)
+def test_a_refusal_is_told_as_before_and_never_shows_the_key(vendor, what, monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    trouble, said = REFUSALS[what]
+    monkeypatch.setattr("freefall.providers.base.BLIP_WAIT_S", 0.01)
+    there, brain, result, _ = run(vendor, monkeypatch, tmp_path, trouble={n: trouble for n in range(9)})
+    assert result.status == "error" and said in result.error
+    logs = caplog.text + "\n".join(brain.printed) + brain.telemetry.path.read_text(encoding="utf-8")
+    assert KEY not in logs + str(result)
+
+
+def test_a_refused_effort_is_asked_without_it_over_the_socket(monkeypatch, tmp_path):
+    no = (400, {"code": "unsupported_value", "message": "not supported", "param": "reasoning.effort"})
+    there, _, result, _ = run("openai", monkeypatch, tmp_path, trouble={0: no})
+    assert result.status == "done"
+    assert ["reasoning" in a["body"] for a in there.asked] == [True] + [False] * 6
+    assert [is_new(a) for a in there.asked] == [False, False] + [True] * 5
+
+
+@pytest.mark.parametrize("status", [400, 404])
+def test_no_threads_there_means_whole_conversations_from_then_on(status, plain, monkeypatch, tmp_path, caplog):
+    details = {"error_code": "thread_unsupported_request"}
+    no = (status, {"type": "invalid_request_error", "message": "no threads", "details": details})
+    there, _, result, _ = run("anthropic", monkeypatch, tmp_path, trouble={0: no})
+    assert result.status == "done"
+    assert ["thread" in a["body"] for a in there.asked] == [True] + [False] * 6
+    assert sent(there)[-6:] == sent(plain("anthropic")[0]) and "no message threads" in caplog.text
+
+
+def test_a_conversation_lost_twice_in_a_row_goes_on_without_threads(monkeypatch, tmp_path):
+    there, _, result, _ = run("anthropic", monkeypatch, tmp_path, trouble={1: "lose", 3: "lose"})
+    assert result.status == "done"
+    kinds = [(a["body"].get("thread") or {}).get("type") for a in there.asked]
+    assert kinds == ["create", "continue", "create", "continue", None, None, None, None]
+
+
+def test_one_question_without_a_conversation_is_not_kept(monkeypatch, tmp_path):
+    async def go(vendor):
+        there = await Vendor(["ok\n"]).serve()
+        p = set_up(SPECS[vendor], there.url, monkeypatch, tmp_path, Config(send_only_new=[vendor])).provider
+        assert [t async for t in p.stream([Message("user", "hi")])] == ["ok\n"]
+        await _http.aclose_all()
+        there.listener.close()
+        return there.asked[0]
+
+    for vendor in SPECS:
+        asked = asyncio.run(go(vendor))
+        assert asked["how"] == "http" and "thread" not in asked["body"]
+
+
+def test_only_the_same_conversation_goes_on():
+    a, b, c = frame(screen()), frame(screen((DOT, "red"))), Message("user", "c")
+    kept = Kept("id", [Message("system", "s"), Message("user", "u", (a,), cache=True), Message("assistant", "r")])
+    same = [Message("system", "s"), Message("user", "u", (a,)), Message("assistant", "r")]
+    assert kept.rest([*same, c]) == [c]
+    assert kept.rest(same) is None and kept.rest([]) is None
+    for n, other in [(0, Message("system", "t")), (1, Message("user", "u", (b,))), (2, Message("assistant", "r2"))]:
+        assert kept.rest([*same[:n], other, *same[n + 1 :], c]) is None
+
+
+def test_it_is_off_unless_the_user_asks(monkeypatch):
+    assert Config().send_only_new == []
+    monkeypatch.setenv("FREEFALL_SEND_ONLY_NEW", "openai, anthropic")
+    monkeypatch.setattr(config_module, "CONFIG_PATHS", [])
+    assert load_config().send_only_new == ["openai", "anthropic"]
+    monkeypatch.setenv("FREEFALL_SEND_ONLY_NEW", "opnai")
+    with pytest.raises(ConfigError, match="opnai"):
+        load_config()
+
+
+def test_a_cloned_repo_cannot_turn_it_on(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("FREEFALL_SEND_ONLY_NEW", raising=False)
+    (tmp_path / "freefall.toml").write_text('send_only_new = ["openai"]\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_module, "CONFIG_PATHS", [config_module.CWD_CONFIG])
+    assert load_config().send_only_new == []
+    assert "send_only_new" in capsys.readouterr().err

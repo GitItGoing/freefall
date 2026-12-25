@@ -39,9 +39,7 @@ public enum AXSearch {
     }
 
     /// The role the brain sees. A search field is a text field with subrole
-    /// AXSearchField and is reported as AXSearchField: the safety gate lets
-    /// Return there search without asking, and never trusts a field's label
-    /// for that ("Email address" is a form field).
+    /// AXSearchField and is reported as AXSearchField.
     public static func reportedRole(role: String, subrole: String) -> String {
         role == "AXTextField" && subrole == "AXSearchField" ? "AXSearchField" : role
     }
@@ -63,13 +61,13 @@ public enum AXSearch {
         // Only this app's tree: the same root, the same secure-field rule.
         let transient = transientRoots(root, windows: windows)
         // Each node with the nearest named ancestor and the dialog text it
-        // inherits (ElementContext), for the brain's safety gate, and the
-        // open container it sits in (`layer`).
+        // inherits (ElementContext), and the open container it sits in
+        // (`layer`).
         // The last field is true only for an open container's own entry.
         var stack: [(AXNode, String, String, String?, Bool)] = windows.map { ($0, "", "", nil, false) }
         // An open container starts with the dialog text of the dialog it sits
         // in (a popover in a "Delete account?" dialog window), as it would
-        // have had walked from its window: the gate reads it.
+        // have had walked from its window.
         stack += transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) }
         var seen = 0
         while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast(), seen < maxNodes, out.count < limit {
@@ -81,8 +79,7 @@ public enum AXSearch {
             let role = n.role, subrole = n.subrole
             if isSecure(role: role, subrole: subrole) {
                 // Listed by role and frame only (never a name or value), so
-                // the brain's gate can tell a click or typing lands in a
-                // password field; nothing under it is walked.
+                // the model can still act on it; nothing under it is walked.
                 if let f = n.frame, f.width > 1, f.height > 1, let r = shotRect(f, m) {
                     out.append((n, AXElementInfo(role: "AXSecureTextField", x: r.x, y: r.y, w: r.w, h: r.h)))
                 }
@@ -164,8 +161,8 @@ public enum AXSearch {
     }
 
     /// A dialog's title and the text in it (static texts, a bounded walk,
-    /// never under a password field), for the gate: "Delete “Report 12”?
-    /// This cannot be undone."
+    /// never under a password field): "Delete “Report 12”? This cannot be
+    /// undone."
     static func dialogText(_ d: AXNode, title: String, maxNodes: Int = 80) -> String {
         ElementContext.dialogText(of: d, title: title, maxNodes: maxNodes)
     }

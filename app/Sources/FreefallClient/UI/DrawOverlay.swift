@@ -21,13 +21,14 @@ public final class DrawingStore: ObservableObject {
 
     public var items: [DrawItem] { board.items }
 
-    /// Add a drawing. Throws `draw_limit` (too many kept or on screen) or `draw_paused`.
-    public func add(_ item: DrawItem, element: AXNode? = nil) throws {
-        if paused { throw DrawError.limit("draw_paused: the user turned drawing off") }
-        let evicted = try board.add(item)
-        for id in evicted { forget(id) }
+    /// Add a drawing. False when the user turned drawing off.
+    @discardableResult
+    public func add(_ item: DrawItem, element: AXNode? = nil) -> Bool {
+        if paused { return false }
+        for id in board.add(item) { forget(id) }
         if let element { elements[item.id] = element }
         now = BuddyModel.now
+        return true
     }
 
     func forget(_ id: String) {
@@ -478,36 +479,4 @@ final class BlockMenuItem: NSMenuItem {
 
     required init(coder: NSCoder) { fatalError("not used") }
     @objc func run() { block() }
-}
-
-/// Password fields of an app: their frames only (never their values), so
-/// nothing is drawn over one.
-public enum SecureFields {
-    public static func rects(pid: pid_t, maxNodes: Int = 3000) -> [CGRect] {
-        var out: [CGRect] = []
-        var seen = 0
-        var stack = AXNode.application(pid: pid).windows
-        while let n = stack.popLast(), seen < maxNodes {
-            seen += 1
-            if n.isSecure {
-                if let f = n.frame { out.append(f) }
-                continue  // nothing under a password field is read
-            }
-            stack.append(contentsOf: n.children)
-        }
-        return out
-    }
-
-    /// True when the drawing's ink would cover part of a password field.
-    public static func covers(_ place: DrawPlacement, shape: DrawShape, fields: [CGRect]) -> Bool {
-        guard !fields.isEmpty else { return false }
-        let r: CGRect
-        switch shape {
-        case .step, .label, .text, .card, .answer:
-            r = CGRect(x: place.anchor.x - 14, y: place.anchor.y - 14, width: 28, height: 28).union(place.rect)
-        default:
-            r = place.rect.insetBy(dx: -4, dy: -4)
-        }
-        return fields.contains { $0.intersects(r) }
-    }
 }

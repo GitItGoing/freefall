@@ -6,9 +6,8 @@ channel. A closed TCP pair keeps its ports in TIME_WAIT for up to four
 minutes. The suite starts thousands of event loops (each asyncio.run makes
 one), so a run can use up the loopback ports. The pair's connect is
 non-blocking, so when it fails the accept() after it has no timeout and waits
-forever: the Windows job hung in tests/test_gate_always_ask.py until its
-30 minute limit. tests/conftest.py installs `socketpair` below on Windows:
-each pair closes with a reset (SO_LINGER on, 0 seconds), which leaves no
+forever: the Windows job hung in one test until its 30 minute limit.
+tests/conftest.py installs `socketpair` below on Windows: each pair closes with a reset (SO_LINGER on, 0 seconds), which leaves no
 TIME_WAIT. A wake-up channel holds nothing that matters once it closes.
 """
 

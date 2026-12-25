@@ -2,14 +2,17 @@
 
 import asyncio
 import json
+from io import BytesIO
 from unittest.mock import patch
 
 import pytest
 from PIL import Image
 
+from freefall.brain.conversation import Conversation
 from freefall.capture import encode_jpeg
 from freefall.config import Config
 from freefall.privacy import FrameGuard
+from freefall.providers.base import picture_tokens
 from freefall.server.session import HEADER, Session
 
 
@@ -88,3 +91,24 @@ def test_dropped_jpeg_is_not_reused(session):
         session.media(packet(2, jpeg))
     assert decode.call_count == 1
     assert session.ring.newest().changed
+
+
+def test_only_the_newest_picture_stays_decoded_and_nobody_draws_on_it(session):
+    """The brain decoded each picture when it came and again to compare it."""
+    shots = [Image.new("RGB", (1280, 800), "white") for _ in range(3)]
+    shots[1].paste("black", (10, 10, 40, 30))
+    shots[2].paste("black", (900, 600, 960, 640))
+    with patch.object(Image, "open", wraps=Image.open) as decode:
+        session.media(packet(1, encode_jpeg(shots[0])))
+        first = session.ring.newest()
+        talk = Conversation("prompt", first)
+        for seq, shot in enumerate(shots[1:], 2):
+            session.media(packet(seq, encode_jpeg(shot)))
+            frame = session.ring.newest()
+            before = frame.image.tobytes()
+            assert len(talk.pieces("prompt", frame, picture_tokens)) == seq - 1
+            assert frame.image.tobytes() == before
+    assert decode.call_count == 3
+    assert [f.image is None for f in session.ring.latest(3)] == [True, True, False]
+    # An older one is decoded again for whoever still needs it.
+    assert first.picture().tobytes() == Image.open(BytesIO(first.jpeg)).convert("RGB").tobytes()

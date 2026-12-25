@@ -160,7 +160,7 @@ def test_the_target_app_decides_over_the_frontmost_report(monkeypatch, target, f
             await send(ws, "client.state", held=[], frontmost_app=front)
             await send(ws, "input.text.append", text="reload")
             if instant_reload:
-                assert (await until(ws, "computer.safety.finished"))["outcome"] == "allow"
+                await until(ws, "computer.commands")
             else:
                 await until(ws, "error")
 

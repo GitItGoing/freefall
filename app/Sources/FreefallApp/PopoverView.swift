@@ -268,7 +268,7 @@ struct PopoverView: View {
                 Button("Copy") { state.copyAnswer() }.buttonStyle(SecondaryButton())
                 if !state.answerIsProblem {  // an error is for reading, never for typing into an app
                     Button("Insert") { state.insertAnswer() }.buttonStyle(SecondaryButton())
-                        .help("Types the answer into the field you were in, through the safety checks, in the current mode.")
+                        .help("Types the answer into the field you were in, in the current mode.")
                 } else {
                     Button("Copy a report") { state.copyReport() }.buttonStyle(SecondaryButton())
                         .help(DiagnosticReport.contents)
@@ -323,12 +323,10 @@ struct PopoverView: View {
     func stepRow(_ s: Step, time: Double) -> some View {
         HStack(spacing: 8) {
             StepGlyph(status: s.status, time: time).background(Circle().fill(P.surfaceSunken))
-            Text(s.text).font(s.status == .active || s.status == .waiting ? T.headline : T.body)
+            Text(s.text).font(s.status == .active ? T.headline : T.body)
                 .foregroundStyle(s.status == .todo ? P.ink3 : P.ink).lineLimit(1)
             Spacer()
-            if s.status == .waiting {
-                Text("in \(state.countdown) s").font(T.mono).foregroundStyle(P.hold)
-            } else if s.totalMs > 0 {
+            if s.totalMs > 0 {
                 Text(String(format: "%.1f s", s.totalMs / 1000)).font(T.mono.monospacedDigit()).foregroundStyle(P.ink3)
             }
         }

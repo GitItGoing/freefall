@@ -26,9 +26,6 @@ __all__ = [
     "Frame",
     "addressed_to_agent",
     "target",
-    "step_done",
-    "risk",
-    "needs_replan",
     "MalformedDecision",
 ]
 
@@ -36,9 +33,7 @@ __all__ = [
 class MalformedDecision(ValueError):
     """The backend answered, but with nothing usable: an error status, no
     JSON, an empty or incomplete answer set, a wrong type or an out-of-range
-    value. Unlike a backend that cannot be reached, this fails closed: the
-    safety gate asks instead of falling back to the offline check. The
-    message never carries the reply body or the URL."""
+    value. The message never carries the reply body or the URL."""
 
 
 @dataclass
@@ -77,7 +72,7 @@ class Decider(Protocol):
     ) -> list[Answer]: ...
 
 
-# The five standard questions. Builders keep wording in one place
+# The standard questions. Builders keep wording in one place
 # so every backend sees identical instructions.
 
 
@@ -102,40 +97,4 @@ def target(options: list[str]) -> Question:
             "Which candidate element do they most likely mean?"
         ),
         options=options,
-    )
-
-
-def step_done() -> Question:
-    return Question(
-        name="step_done",
-        kind="predicate",
-        instructions=("Looking at the latest screenshot, has the expected effect described in the text happened?"),
-    )
-
-
-def risk(levels: int = 5) -> Question:
-    return Question(
-        name="risk",
-        kind="score",
-        instructions=(
-            "Is executing this computer action right now irreversible and high-risk? High "
-            "only for: sending a message, email or post (pressing Send, or Return in a "
-            "message box), deleting files or data, purchases and payments, entering a "
-            "password or other credentials. Everything else is low, even when it changes "
-            "something: opening, navigating, scrolling, typing into ordinary fields, "
-            "editing a draft, saving, closing or quitting an app, dragging, copying, pasting."
-        ),
-        levels=levels,
-    )
-
-
-def needs_replan() -> Question:
-    return Question(
-        name="needs_replan",
-        kind="predicate",
-        instructions=(
-            "Given the latest screenshot and the plan in the text, is the plan stale "
-            "(the screen changed in a way that makes the remaining steps wrong, e.g. a "
-            "dialog, error, login wall or a different app appeared)?"
-        ),
     )

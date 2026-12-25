@@ -18,7 +18,7 @@ END = "data: [DONE]\n\n"
 
 
 def plan(monkeypatch, body, *, stop=False):
-    brain, _, backend, _ = make("", verify_done=False)
+    brain, _, backend, _ = make("")
     brain.provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
     requests = []
 

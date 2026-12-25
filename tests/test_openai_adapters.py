@@ -25,9 +25,10 @@ QUESTIONS = [
 @contextmanager
 def mock_http(handler):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    # Decisions uses the pooled client from providers._http; Jev opens its own.
+    # All of them use the pooled client from providers._http.
     with (
-        patch("httpx.AsyncClient", return_value=client),
+        patch("freefall.providers._http.client", return_value=client),
+        patch("freefall.decide.jev.client", return_value=client),
         patch("freefall.decide.openai_decisions.client", return_value=client),
         patch("freefall.decide.nemotron.client", return_value=client),
     ):
@@ -249,7 +250,7 @@ class AdapterTests(IsolatedAsyncioTestCase):
         )
 
     async def test_responses_missing_key_is_a_provider_error_before_connection(self):
-        with patch.dict("os.environ", {}, clear=True), patch("httpx.AsyncClient") as client:
+        with patch.dict("os.environ", {}, clear=True), patch("freefall.providers._http.client") as client:
             stream = OpenAIResponses().stream([Message("user", "Hello")])
             with self.assertRaisesRegex(ProviderError, "OPENAI_API_KEY"):
                 await anext(stream)

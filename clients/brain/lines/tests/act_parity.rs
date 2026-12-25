@@ -1,5 +1,5 @@
 //! Differential test for phase 2b: element tables, the element store,
-//! input event plans, the screenshot mapping and the draw budget, against
+//! input event plans and the screenshot mapping, against
 //! the Python brain's answers in `tests/fixtures/lines_cases.json` (`act`).
 //!
 //! The dev repo's line parity generator writes them from every input the
@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use freefall_lines::draw::DrawBudget;
 use freefall_lines::elements::{ElementStore, ElementTable, clean_text, element_role, parse_table};
 use freefall_lines::events::{HeldState, OsEvent, PlanError, plan_events, release_all};
 use freefall_lines::keys::{KEY_NAMES, MODIFIER_FLAGS, key_code};
@@ -264,83 +263,6 @@ fn mappings_match_python() {
         }
     }
     report("mapping", cases.len(), &diffs);
-}
-
-#[test]
-fn draw_budgets_match_python() {
-    let a = act();
-    let cases = a["budgets"].as_array().unwrap();
-    let mut diffs = vec![];
-    for c in cases {
-        let init = &c["in"]["init"];
-        let mut b = DrawBudget::default();
-        if let Some(v) = init.get("per_turn") {
-            b.per_turn = v.as_i64().unwrap();
-        }
-        if let Some(v) = init.get("per_window") {
-            b.per_window = v.as_i64().unwrap();
-        }
-        if let Some(v) = init.get("window_s") {
-            b.window_s = v.as_f64().unwrap();
-        }
-        if let Some(v) = init.get("max_kept") {
-            b.max_kept = v.as_i64().unwrap();
-        }
-        if let Some(v) = init.get("answers_per_turn") {
-            b.answers_per_turn = v.as_i64().unwrap();
-        }
-        let mut results = vec![];
-        for op in c["in"]["ops"].as_array().unwrap() {
-            let r = match op[0].as_str().unwrap() {
-                "check" => b.check(op[1].as_str().unwrap(), &obj(&op[2]), op[3].as_f64().unwrap()),
-                "release" => {
-                    b.release(op[1].as_str().unwrap(), &obj(&op[2]));
-                    None
-                }
-                "dismissed" => {
-                    let ids: Vec<String> = op[1]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|v| v.as_str().unwrap().to_string())
-                        .collect();
-                    b.dismissed(&ids);
-                    None
-                }
-                "new_turn" => {
-                    b.new_turn();
-                    None
-                }
-                _ => {
-                    b.cleared();
-                    None
-                }
-            };
-            results.push(json!(r));
-        }
-        let got = json!({
-            "results": results,
-            "state": [b.turn_count, b.turn_answers, b.kept, b.kept_anonymous, b.times],
-        });
-        // Times are compared by value (Python may write an int time as 3).
-        let same = got["results"] == c["out"]["results"]
-            && got["state"].as_array().unwrap()[..4] == c["out"]["state"].as_array().unwrap()[..4]
-            && got["state"][4]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(Value::as_f64)
-                .eq(c["out"]["state"][4].as_array().unwrap().iter().map(Value::as_f64));
-        if !same {
-            diffs.push(format!(
-                "{}\n  rust   {}\n  python {}",
-                show(&c["in"]),
-                show(&got),
-                show(&c["out"])
-            ));
-        }
-    }
-    report("draw budget", cases.len(), &diffs);
 }
 
 #[test]

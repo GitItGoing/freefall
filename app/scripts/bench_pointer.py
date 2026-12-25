@@ -2,7 +2,7 @@
 
 Compares the path the fake planner uses today (an AX lookup, `freefall-client locate`,
 exact by construction) with the Dexter pointer lane (`point "..."` through a
-running brain, its safety gate and the connected freefall-client client). Needs a brain
+running brain and the connected freefall-client client). Needs a brain
 started with FREEFALL_POINTER=dexter and an `freefall-client connect --target-app
 FixtureApp` session (see app/scripts/bench_pointer.sh).
 

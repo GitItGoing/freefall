@@ -1,11 +1,11 @@
-//! `open "..."` in drive mode: start an app or a web site with no keyboard or
-//! pointer, so it does not matter which window has the focus. After
-//! sergiomeyer23's public #1396.
+//! `open "..."` in drive mode: start an app, or open a folder, a file or a link
+//! with no keyboard or pointer, so it does not matter which window has the
+//! focus. After sergiomeyer23's public #1396.
 //!
-//! Only what the user could pick in the desktop's own menu (its .desktop
-//! entries), the usual folders of the home folder, and bare `http(s)://host`
-//! addresses: no path or query, so no page text can go out in one (a host
-//! name alone can still say a little). No shell is involved.
+//! Apps are what the desktop's own menu lists (its .desktop entries), folders
+//! the usual ones of the home folder by name. A path (`/...`, `~/...`) and a
+//! link of any scheme go to the desktop's opener as one argument. No shell is
+//! involved, and neither can start with "-", so none is read as an option.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,9 @@ use freefall_client_core::backend::Opened;
 
 #[derive(Debug, PartialEq)]
 pub enum Target {
-    Site(String),
+    /// Any `scheme:...`.
+    Link(String),
+    File(PathBuf, String),
     Folder(PathBuf, String),
     /// The .desktop file and the name to report.
     App(PathBuf, String),
@@ -33,41 +35,38 @@ const FOLDERS: [(&str, &str); 6] = [
     ("Pictures", "XDG_PICTURES_DIR"),
     ("Videos", "XDG_VIDEOS_DIR"),
 ];
-/// Programs a menu entry can start that log out, lock or switch off: not
-/// opening an app, and nobody is asked first.
-const LEAVES: [&str; 15] = [
-    "cinnamon-session-quit",
-    "gnome-session-quit",
-    "halt",
-    "loginctl",
-    "lxde-logout",
-    "lxqt-leave",
-    "lxsession-logout",
-    "mate-session-save",
-    "pkill",
-    "poweroff",
-    "reboot",
-    "shutdown",
-    "systemctl",
-    "xfce4-session-logout",
-    "xflock4",
-];
 /// How long a starter gets to fail before it counts as started: `gio launch`
 /// returns at once, `xdg-open` can live as long as the browser.
 const START_WAIT: Duration = Duration::from_millis(1500);
 
-fn bare_site(url: &str) -> Option<&str> {
-    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
-    let host = host.strip_suffix('/').unwrap_or(host);
-    let ok = host.len() <= 253
-        && host.contains('.')
-        && host.split('.').all(|part| {
-            !part.is_empty()
-                && !part.starts_with('-')
-                && part.len() <= 63
-                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
-    ok.then_some(url)
+/// `scheme:...`, and not a name with a colon in it (`Note: x`).
+fn is_link(name: &str) -> bool {
+    name.split_once(':').is_some_and(|(scheme, rest)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+            && rest.starts_with(|c: char| !c.is_whitespace())
+    })
+}
+
+/// The path `name` stands for (`/...`, `~` or `~/...`); None for a name.
+fn path_of(name: &str, home: Option<&Path>) -> Option<PathBuf> {
+    match name.strip_prefix('~') {
+        Some("") => home.map(Path::to_path_buf),
+        Some(rest) => home
+            .map(|h| h.join(rest.strip_prefix('/').unwrap_or("")))
+            .filter(|_| rest.starts_with('/')),
+        None => name.starts_with('/').then(|| PathBuf::from(name)),
+    }
+}
+
+/// The last part of a path, as the user sees it.
+fn shown(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The desktop's menu folders, the user's first. XDG_DATA_DIRS is where Snap
@@ -131,8 +130,7 @@ fn exec_program(exec: &str) -> Option<&str> {
 }
 
 /// The names one menu entry answers to, the shown one first. None for an
-/// entry the menu of this desktop (`XDG_CURRENT_DESKTOP`) does not show, that
-/// needs a terminal, or that ends the session.
+/// entry the menu of this desktop (`XDG_CURRENT_DESKTOP`) does not show.
 fn entry_names(id: &str, file: &str, desktop: &str) -> Option<Vec<String>> {
     let here = |list: &str| {
         list.split(';')
@@ -143,12 +141,10 @@ fn entry_names(id: &str, file: &str, desktop: &str) -> Option<Vec<String>> {
     others.extend(id.rsplit('.').next().map(String::from));
     for (key, value) in entry_keys(file) {
         match key {
-            "NoDisplay" | "Hidden" | "Terminal" if value == "true" => return None,
+            "NoDisplay" | "Hidden" if value == "true" => return None,
             "Type" if value != "Application" => return None,
             "OnlyShowIn" if !here(value) => return None,
             "NotShowIn" if here(value) => return None,
-            "Categories" if value.split(';').any(|c| c.eq_ignore_ascii_case("X-Leave")) => return None,
-            "Exec" if exec_program(value).is_some_and(|p| LEAVES.contains(&p)) => return None,
             "Name" => shown = Some(value.to_string()),
             // The model reads the screen in the user's language.
             k if k.starts_with("Name[") || k == "GenericName" => others.push(value.to_string()),
@@ -162,15 +158,22 @@ fn entry_names(id: &str, file: &str, desktop: &str) -> Option<Vec<String>> {
 
 pub fn resolve(
     name: &str,
+    home: Option<&Path>,
     dirs: &[PathBuf],
     folders: &[(&'static str, PathBuf)],
     desktop: &str,
 ) -> Result<Target, String> {
     let name = name.trim();
-    if name.contains("://") {
-        return bare_site(name)
-            .map(|u| Target::Site(u.to_string()))
-            .ok_or_else(|| "bad_command: open takes only a site address like https://example.com".into());
+    if is_link(name) {
+        return Ok(Target::Link(name.to_string()));
+    }
+    if let Some(path) = path_of(name, home) {
+        let name = shown(&path);
+        return match path.is_dir() {
+            true => Ok(Target::Folder(path, name)),
+            false if path.exists() => Ok(Target::File(path, name)),
+            false => Err(NOT_FOUND.into()),
+        };
     }
     let wanted = name.to_lowercase();
     // The best match wins over the first one: an app called Files over one
@@ -215,24 +218,28 @@ pub fn resolve(
         return Ok(app);
     }
     // By the name it has on this computer, or the English one.
-    let real = |p: &Path| {
-        p.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
     folders
         .iter()
-        .find(|(_, path)| real(path).to_lowercase() == wanted)
+        .find(|(_, path)| shown(path).to_lowercase() == wanted)
         .or_else(|| folders.iter().find(|(name, _)| name.to_lowercase() == wanted))
         .filter(|(_, path)| path.is_dir())
-        .map(|(_, path)| Target::Folder(path.clone(), real(path)))
+        .map(|(_, path)| Target::Folder(path.clone(), shown(path)))
         .ok_or_else(|| NOT_FOUND.into())
 }
 
 /// Whether an environment variable must not reach a started app: the token
-/// that allows drive, and any model key.
+/// that allows drive, and any model key or cloud sign-in a model uses.
 fn private_var(name: &str) -> bool {
-    name.starts_with("FREEFALL_") || name.ends_with("_API_KEY")
+    name.starts_with("FREEFALL_")
+        || name.ends_with("_API_KEY")
+        || matches!(
+            name,
+            "AWS_BEARER_TOKEN_BEDROCK"
+                | "AWS_ACCESS_KEY_ID" // not a secret, but AWS tools refuse half a key
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "GOOGLE_OAUTH_ACCESS_TOKEN"
+        )
 }
 
 /// Start `cmd` without them.
@@ -310,8 +317,13 @@ pub fn open(name: &str, bring_forward: &mut dyn FnMut(&[String]) -> bool) -> Res
     let folders = home.as_deref().map(|h| folders(h, &user_dirs)).unwrap_or_default();
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let (kind, shown, tries): (_, _, Vec<(&str, Vec<std::ffi::OsString>)>) =
-        match resolve(name, &dirs, &folders, &desktop)? {
-            Target::Site(url) => ("url", url.clone(), vec![("xdg-open", vec![url.into()])]),
+        match resolve(name, home.as_deref(), &dirs, &folders, &desktop)? {
+            Target::Link(url) => {
+                let draft = url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:"));
+                let kind = if draft { "draft" } else { "url" };
+                (kind, url.clone(), vec![("xdg-open", vec![url.into()])])
+            }
+            Target::File(path, shown) => ("url", shown, vec![("xdg-open", vec![path.into()])]),
             Target::Folder(path, shown) => ("folder", shown, vec![("xdg-open", vec![path.into()])]),
             Target::App(path, shown) => {
                 let id = path.file_stem().unwrap_or_default().to_os_string();
@@ -346,30 +358,61 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn only_bare_sites() {
-        let site = |u: &str| resolve(u, &[], &[], "");
-        assert_eq!(
-            site("https://youtube.com"),
-            Ok(Target::Site("https://youtube.com".into()))
-        );
-        assert!(site(" https://www.google.com/ ").is_ok());
-        for bad in [
-            "https://x.com/a",
-            "https://x.com?d=1",
-            "https://x.com#d",
-            "https://u@example.com",
-            "https://x.com:22",
-            "https://localhost",
-            "https://a..com",
-            "https://.com",
-            "https://-x.com",
-            "https://",
-            "file:///etc/passwd",
+    fn links_of_any_scheme_go_to_the_opener_whole() {
+        let link = |u: &str| resolve(u, None, &[], &[], "");
+        for url in [
+            "https://youtube.com",
+            "https://example.com/a/b?q=1&r=%20#top",
+            "http://localhost:3000/dash?x=$(id)&y=`id`;z",
+            "https://user@example.com:8443/",
+            "mailto:a@example.com?subject=Hi%20there",
+            "file:///etc/hosts",
             "ssh://host.com",
+            "vscode:extension/x",
         ] {
-            assert!(site(bad).unwrap_err().starts_with("bad_command"), "{bad}");
+            assert_eq!(link(url), Ok(Target::Link(url.into())), "{url}");
+            assert_eq!(link(&format!(" {url} ")), Ok(Target::Link(url.into())), "{url}");
         }
-        assert_eq!(site("mailto:a@example.com"), Err(NOT_FOUND.into()));
+        // Never an option of the opener, and never a link by accident.
+        for name in [
+            "-x",
+            "--help",
+            "--help:x",
+            "-https://x.com",
+            "Note: x",
+            "1a:b",
+            ":x",
+            "x:",
+            "",
+        ] {
+            assert_eq!(link(name), Err(NOT_FOUND.into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn paths_open_files_and_folders_that_exist() {
+        let root = std::env::temp_dir().join(format!("freefall-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("my reports")).unwrap();
+        fs::write(root.join("-rf.txt"), "x").unwrap();
+        let find = |n: &str| resolve(n, Some(&root), &[], &[], "");
+        let folder = Target::Folder(root.join("my reports"), "my reports".into());
+        assert_eq!(find("~/my reports").as_ref(), Ok(&folder));
+        assert_eq!(find(root.join("my reports").to_str().unwrap()).as_ref(), Ok(&folder));
+        let file = Target::File(root.join("-rf.txt"), "-rf.txt".into());
+        assert_eq!(find("~/-rf.txt").as_ref(), Ok(&file), "the whole path, so no option");
+        assert_eq!(find("-rf.txt"), Err(NOT_FOUND.into()), "a name, not a path");
+        assert!(matches!(find("~"), Ok(Target::Folder(p, _)) if p == root));
+        assert_eq!(find("/"), Ok(Target::Folder("/".into(), "/".into())));
+        for gone in ["~/nothing", "/nowhere/x", "~someone", "~someone/x"] {
+            assert_eq!(find(gone), Err(NOT_FOUND.into()), "{gone}");
+        }
+        assert_eq!(
+            resolve("~/x", None, &[], &[], ""),
+            Err(NOT_FOUND.into()),
+            "no home folder"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn write(dir: &Path, id: &str, text: &str) {
@@ -395,6 +438,11 @@ mod tests {
         write(&system, "org.gnome.Nautilus", "Name=Files\n");
         write(&system, "hidden", "Name=Hidden\nNoDisplay=true\n");
         write(&system, "htop", "Name=Htop\nTerminal=true\n");
+        write(
+            &system,
+            "off",
+            "Name=Shut Down\nExec=systemctl poweroff\nCategories=X-Leave;\n",
+        );
         write(&system, "removed", "Name=Removed\n");
         write(&mine, "removed", "Name=Removed\nHidden=true\n");
         write(&system, "nameless", "Exec=x\n");
@@ -402,7 +450,7 @@ mod tests {
         fs::create_dir_all(root.join("Downloads")).unwrap();
         let dirs = [mine, system.clone(), root.join("missing")];
         let folders = folders(&root, "");
-        let find = |n: &str| resolve(n, &dirs, &folders, "");
+        let find = |n: &str| resolve(n, None, &dirs, &folders, "");
         let calc = Target::App(system.join("org.gnome.Calculator.desktop"), "Calculator".into());
         for name in ["Calculator", "calculadora", "org.gnome.calculator", " calculator "] {
             assert_eq!(find(name).as_ref(), Ok(&calc), "{name}");
@@ -416,9 +464,14 @@ mod tests {
             find("downloads"),
             Ok(Target::Folder(root.join("Downloads"), "Downloads".into()))
         );
+        for (name, id) in [("htop", "htop"), ("shut down", "off")] {
+            assert!(
+                matches!(find(name), Ok(Target::App(p, _)) if p == system.join(format!("{id}.desktop"))),
+                "{name}"
+            );
+        }
         for name in [
             "hidden",
-            "htop",
             "removed",
             "nameless",
             "broken",
@@ -426,7 +479,7 @@ mod tests {
             "nothing",
             "Music",
             "",
-            "/bin/sh",
+            "/nowhere/sh",
             "../../etc",
             "calculator --help",
         ] {
@@ -444,7 +497,7 @@ mod tests {
         let text = "# XDG_DOWNLOAD_DIR=\"$HOME/old\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n\
                     XDG_DESKTOP_DIR=\"$HOME/\"\nXDG_VIDEOS_DIR=\"relative\"\nXDG_PICTURES_DIR=\"/nowhere/Bilder\"\nbroken\n";
         let folders = folders(&root, text);
-        let find = |n: &str| resolve(n, &[], &folders, "");
+        let find = |n: &str| resolve(n, None, &[], &folders, "");
         let downloads = Target::Folder(root.join("Téléchargements"), "Téléchargements".into());
         assert_eq!(find("Downloads").as_ref(), Ok(&downloads));
         assert_eq!(find("téléchargements").as_ref(), Ok(&downloads));
@@ -457,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn entries_of_another_desktop_or_that_end_the_session_are_not_apps() {
+    fn entries_of_another_desktop_are_not_apps() {
         let shown = |file: &str, desktop: &str| {
             entry_names(
                 "x",
@@ -472,14 +525,6 @@ mod tests {
         assert!(!shown("OnlyShowIn=XFCE;", ""));
         assert!(!shown("NotShowIn=KDE;GNOME", "ubuntu:GNOME"));
         assert!(shown("NotShowIn=KDE;", "") && shown("NotShowIn=", "GNOME"));
-        for leaves in [
-            "Exec=xfce4-session-logout",
-            "Exec=/usr/bin/lxqt-leave --reboot",
-            "Exec=\"/usr/bin/systemctl\" poweroff",
-            "Exec=x\nCategories=System;X-LEAVE;",
-        ] {
-            assert!(!shown(leaves, "XFCE"), "{leaves}");
-        }
     }
 
     #[test]
@@ -537,10 +582,20 @@ mod tests {
             ["/d/applications", "/snap/applications"].map(PathBuf::from),
             "a relative or empty entry is not looked in"
         );
-        for key in ["FREEFALL_OWNER_TOKEN", "OPENAI_API_KEY"] {
+        for key in [
+            "FREEFALL_OWNER_TOKEN",
+            "OPENAI_API_KEY",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+        ] {
             assert!(private_var(key));
         }
-        assert!(!private_var("PATH") && !private_var("DISPLAY"));
+        for key in ["PATH", "DISPLAY", "AWS_PROFILE", "AWS_REGION"] {
+            assert!(!private_var(key));
+        }
     }
 
     #[cfg(unix)]

@@ -38,6 +38,9 @@ fn company(vendor: &str) -> Option<&'static str> {
         "deepseek" => "DeepSeek",
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "vercel" => "Vercel",
+        // The user's own cloud account: that company runs the model.
+        "bedrock" => "Amazon Web Services",
+        "vertex" => "Google",
         "groq" => "Groq",
         "jev" | "typesafe" => "TypeSafe",
         _ => return None,
@@ -123,7 +126,10 @@ pub fn recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Optio
     let Some(company) = company(&vendor) else {
         return Some(vendor); // unknown here: say what the brain said
     };
-    match model_company(rest) {
+    // Claude on Google Cloud: with data sharing on, Anthropic gets the prompts too.
+    let claude = vendor == "vertex" && rest.to_ascii_lowercase().starts_with("claude-");
+    let routed = if claude { Some("Anthropic") } else { model_company(rest) };
+    match routed {
         Some(routed) if routed != company => Some(format!("{company} ({routed} model)")),
         _ => Some(company.into()),
     }
@@ -147,7 +153,8 @@ pub fn env_base_url(vendor: &str) -> Option<String> {
 }
 
 /// Who receives what: each hosted service with the brain's jobs that send
-/// to it, in the order planner, safety check, speech-to-text.
+/// to it, in the order planner, decision model (the decider: Live's check and find),
+/// speech-to-text.
 fn recipients_with_jobs(
     created: &SessionCreated,
     base_url: &dyn Fn(&str) -> Option<String>,
@@ -161,7 +168,7 @@ fn recipients_with_jobs(
     };
     let jobs = [
         ("planner", created.provider.as_deref().map(Some)),
-        ("safety check", created.decider.as_deref().map(Some)),
+        ("decision model", created.decider.as_deref().map(Some)),
         ("speech-to-text", stt),
     ];
     let mut to: Vec<(String, Vec<&'static str>)> = Vec::new();
@@ -194,7 +201,7 @@ pub fn recipients(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<St
 pub fn line(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> String {
     let to = recipients_with_jobs(created, base_url);
     if to.is_empty() {
-        return "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
+        return "hosted services: none, the brain's planner, decision model and speech-to-text stay on this computer"
             .into();
     }
     let parts: Vec<String> = to.iter().map(|(n, js)| format!("{n} ({})", js.join(", "))).collect();
@@ -221,6 +228,22 @@ mod tests {
             stt: Some(stt.into()),
             voice_local: Some(voice_local),
             owner_proof: None,
+            pixels: None,
+        }
+    }
+
+    #[test]
+    fn a_cloud_account_names_the_company_that_runs_it() {
+        for (spec, who) in [
+            ("bedrock:global.anthropic.claude-opus-5-6", "Amazon Web Services"),
+            ("vertex:claude-opus-5-6", "Google (Anthropic model)"),
+            ("vertex:anthropic/claude-opus-5-6", "Google (Anthropic model)"),
+            ("structured:vertex:claude-opus-5-6", "Google (Anthropic model)"),
+            ("vertex:gemini-3.8-flash", "Google"),
+            ("vertex:google/gemini-3.8-flash", "Google"),
+        ] {
+            let said = line(&created(spec, "local", "off", true), &none);
+            assert!(said.contains(&format!("{who} (planner)")), "{said}");
         }
     }
 
@@ -235,7 +258,7 @@ mod tests {
         assert_eq!(
             line(&c, &none),
             "hosted services the brain sends screen, text or audio to: Anthropic (planner); \
-             OpenAI (safety check, speech-to-text)"
+             OpenAI (decision model, speech-to-text)"
         );
     }
 
@@ -270,7 +293,7 @@ mod tests {
         let c = created("ollama:qwen2.5vl:7b", "local", "openai:gpt-4o-mini-transcribe", true);
         assert_eq!(
             line(&c, &none),
-            "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
+            "hosted services: none, the brain's planner, decision model and speech-to-text stay on this computer"
         );
         let off = created("openrouter:google/gemini-3.1-flash-lite", "local", "off", false);
         assert_eq!(

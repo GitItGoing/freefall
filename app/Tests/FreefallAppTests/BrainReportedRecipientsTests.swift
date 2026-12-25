@@ -5,7 +5,7 @@ import Testing
 @testable import FreefallCore
 
 /// Public #1250: a brain started by hand with a hosted planner and an OpenAI
-/// key in its shell uses OpenAI for the safety check and speech-to-text. The
+/// key in its shell uses OpenAI for the decision model and speech-to-text. The
 /// app names what the brain reports in `session.created`, and closes the
 /// session before sending anything to a company the user has not accepted.
 @MainActor
@@ -54,7 +54,7 @@ struct BrainReportedRecipientsTests {
     }
 
     /// The default setup: OpenRouter with its key saved, no OpenAI key, voice
-    /// not on this Mac. The brain the app starts turns the checker and
+    /// not on this Mac. The brain the app starts turns the decision model and
     /// speech-to-text it has no key for off (serve_notes), so it reports
     /// nothing the consent does not already cover.
     @Test func theDefaultSetupConnectsWithoutAskingAgain() {
@@ -112,7 +112,7 @@ struct BrainReportedRecipientsTests {
         state.voiceEngine = .openai
         #expect(state.menuBarTitle == "Screen → OpenAI")
 
-        // The same names with the safety check in the cloud, and an older brain.
+        // The same names with the decision model in the cloud, and an older brain.
         #expect(voice(screenLocal: false, decider: "openai:gpt-6-luna").menuBarTitle == "Screen → OpenAI")
         #expect(voice(screenLocal: nil).sendingText == "Sending your screen, voice and app text to OpenAI")
 

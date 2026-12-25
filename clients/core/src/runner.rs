@@ -12,8 +12,8 @@
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A client without a confirmer (`RunHooks::confirmer`) denies every
-//! confirmation.
+//! exist. A client without a confirmer (`RunHooks::confirmer`) answers every
+//! question with no.
 
 use std::time::{Duration, Instant};
 
@@ -211,7 +211,7 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
-    /// Asks the user the safety gate's questions. None: every answer is no.
+    /// Asks the user the model's questions. None: every answer is no.
     pub confirmer: Option<Box<dyn Confirmer>>,
     /// The drive consent step, before anything connects. Drive without it is
     /// refused.
@@ -344,8 +344,6 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    // The first turn may type at once.
-    c.report_focus()?;
     if let Some(text) = &a.text {
         c.send_text(text)?;
     }
@@ -378,7 +376,7 @@ pub fn run_with_output(
         output(hint);
     }
     // The rest of the session log: capture refusals, brain errors,
-    // confirmations and release failures (public #907, #806).
+    // questions and release failures (public #907, #806).
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
@@ -404,6 +402,82 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
+/// How often the screen is sent when nothing happens.
+const SLOW: Duration = Duration::from_secs(1);
+/// From the start of one picture to the next while the brain waits for them. A
+/// capture that takes longer still leaves a `PAUSE` for commands.
+const QUICK: Duration = Duration::from_millis(40);
+const PAUSE: Duration = Duration::from_millis(10);
+/// How long the pictures come quickly after an action that changes nothing, and
+/// after the first change: a little longer than the brain waits (answer_limit in
+/// brain/loop.py, CHANGING_S and TYPED_S in capture/ring.py).
+const ANSWER: Duration = Duration::from_millis(400);
+const CHANGING: Duration = Duration::from_millis(150);
+const TYPED: Duration = Duration::from_millis(5);
+/// The same while no picture can be taken: the brain gives up after as long
+/// (app_response_timeout_s).
+const NO_PICTURE: Duration = Duration::from_millis(1500);
+
+/// When the next picture is due: soon after an action and then often, for as
+/// long as the brain may wait for one.
+#[derive(Default)]
+struct Pace {
+    /// When the last picture was begun and done.
+    began: Duration,
+    taken: Duration,
+    acted: Duration,
+    /// The first one after an action is due then.
+    first: Duration,
+    /// Characters typed, by lines less than a second apart (as the brain counts).
+    typed: usize,
+    /// Quick pictures until one was started after that.
+    until: Option<Duration>,
+    changed: bool,
+}
+
+impl Pace {
+    fn acted(&mut self, now: Duration, first: Duration, typed: usize) {
+        let on = now < self.acted + SLOW;
+        self.typed = typed + if on { self.typed } else { 0 };
+        (self.acted, self.first) = (now, now + first);
+        self.until = Some(now + ANSWER);
+        self.changed = false;
+    }
+
+    fn quick(&self) -> bool {
+        self.until.is_some()
+    }
+
+    fn due(&self) -> Duration {
+        if self.quick() {
+            // One from before the action does not put it off.
+            if self.began < self.acted {
+                return self.first;
+            }
+            (self.began + QUICK).max(self.taken + PAUSE)
+        } else {
+            self.taken + SLOW
+        }
+    }
+
+    /// A picture was sent, and whether it differs from the one before it;
+    /// `None`: it could not be taken.
+    fn took(&mut self, began: Duration, now: Duration, sent: Option<bool>) {
+        (self.began, self.taken) = (began, now);
+        if sent == Some(true) && self.quick() && !self.changed {
+            self.changed = true;
+            self.until = Some(now + (CHANGING + TYPED * self.typed as u32).min(NO_PICTURE));
+        }
+        let over = match sent {
+            Some(_) => self.until.is_some_and(|t| began >= t),
+            None => began >= self.acted + NO_PICTURE,
+        };
+        if over {
+            self.until = None;
+        }
+    }
+}
+
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
@@ -413,7 +487,11 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
-    let mut last_frame = Duration::ZERO;
+    let mut pace = Pace::default();
+    if !c.sent_a_picture() {
+        // An app just bound for Private mode may first have to draw itself anew.
+        pace.acted(Duration::ZERO, QUICK, 0);
+    }
     // Time a question was open is the user's, not the task's.
     let mut asked = Duration::ZERO;
     let mut before = Duration::ZERO;
@@ -431,8 +509,8 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        c.report_focus()?;
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        let wait = pace.due().saturating_sub(now).min(Duration::from_millis(100));
+        let event = c.pump(remaining.min(wait))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -453,9 +531,26 @@ fn wait_for_task<T: Transport>(
         if !c.asking() && now >= budget.saturating_add(asked) {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
-            c.capture_once()?;
-            last_frame = elapsed();
+        if let Some((first, typed)) = c.take_acted() {
+            pace.acted(now, first, typed);
+        }
+        if now >= pace.due() {
+            let taken = if pace.quick() {
+                c.capture_quick()
+            } else {
+                c.capture_once()
+            };
+            let sent = match taken {
+                Ok(sent) => sent.then(|| c.picture_changed()),
+                // A window that opens or closes just now can fail a picture.
+                // Only one at the slow rate ends the run.
+                Err(e) if pace.quick() => {
+                    c.log.push(format!("no frame right after an action: {e}"));
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            pace.took(now, elapsed(), sent);
         }
     }
     Err(TASK_TIMEOUT.into())
@@ -549,7 +644,7 @@ mod tests {
             let create: Value = serde_json::from_str(&create).unwrap();
             let nonce = create["data"]["owner_nonce"].as_str().unwrap().to_string();
             // Before session.created: a click, an element query and a
-            // confirmation. A brain that is not ours must not get any of them run.
+            // question. A brain that is not ours must not get any of them run.
             let click = json!({"cmds": [{"cmd_id": "c_1", "line": "click 10 10", "mode": "background"}]});
             brain
                 .send_text(encode(ev::COMMANDS, Some("s_1"), 0.0, 1, &click))
@@ -578,7 +673,6 @@ mod tests {
         let mut cfg = ClientConfig::new("test");
         cfg.owner_token = Some(token);
         cfg.mode = Mode::Background;
-        cfg.confirm = crate::safety::ConfirmPolicy::Approve;
         let mut c = Client::new(cfg, transport, backends);
         let created = c.start(Duration::from_secs(5)).unwrap();
         assert_eq!(created.session, "s_1");
@@ -739,7 +833,7 @@ mod tests {
         assert!(brain.join().unwrap().frames >= 1);
         assert!(asked.borrow().is_empty());
 
-        // A hosted safety check adds OpenAI: ask again before any frame.
+        // A hosted decision model adds OpenAI: ask again before any frame.
         let mut more = anthropic_brain();
         more["decider"] = "openai:gpt-6-luna".into();
         let (url, brain) = stub_brain(more);
@@ -844,6 +938,179 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn a_first_picture_that_was_refused_is_tried_again_at_once() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        // Private mode: the app's window has not drawn itself anew yet.
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let window = h.windows.replace(Vec::new());
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        assert!(!c.capture_once().unwrap());
+        let start = Instant::now();
+        let outcome = wait_for_task(&mut c, Duration::from_millis(500), || {
+            if start.elapsed() > Duration::from_millis(100) && h.windows.borrow().is_empty() {
+                h.windows.replace(window.clone());
+            }
+            start.elapsed()
+        });
+        assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+        assert!(*h.grabs.borrow() > 0, "within half a second: {:?}", c.log);
+    }
+
+    /// When pictures are taken, in ms, after an action at 0. `sent(ms)`: what
+    /// `took` hears about the one begun then; each takes `cost` ms. Up to 2.6 s.
+    fn pictures_after_an_action(cost: u64, sent: impl Fn(u64) -> Option<bool>) -> Vec<u64> {
+        let ms = Duration::from_millis;
+        // The last slow picture was just before the action.
+        let (mut pace, mut at) = (Pace::default(), Vec::new());
+        pace.took(ms(990), ms(995), Some(false));
+        pace.acted(ms(1000), ms(30), 0);
+        while pace.due() < ms(3600) {
+            let t = pace.due().as_millis() as u64 - 1000;
+            at.push(t);
+            pace.took(ms(1000 + t), ms(1000 + t + cost), sent(t));
+        }
+        at
+    }
+
+    #[test]
+    fn pictures_come_quickly_for_as_long_as_the_brain_may_wait_for_one() {
+        // Nothing changes: until one began 0.4 s after the action.
+        let at = pictures_after_an_action(20, |_| Some(false));
+        assert_eq!(at, [30, 70, 110, 150, 190, 230, 270, 310, 350, 390, 430, 1450, 2470]);
+        // The screen changed: until one began 0.15 s after that one.
+        let at = pictures_after_an_action(20, |t| Some(t == 70));
+        assert_eq!(at, [30, 70, 110, 150, 190, 230, 270, 1290, 2310]);
+        // A spinner or a video: no longer than any other change.
+        let at = pictures_after_an_action(20, |_| Some(true));
+        assert_eq!(at, [30, 70, 110, 150, 190, 230, 1250, 2270]);
+        // After long typing a busy app may draw for longer.
+        let ms = Duration::from_millis;
+        let mut pace = Pace::default();
+        pace.acted(ms(1000), ms(30), 100);
+        pace.acted(ms(1010), ms(30), 0); // Return
+        pace.took(ms(1040), ms(1050), Some(true));
+        pace.took(ms(1690), ms(1695), Some(true));
+        assert!(pace.quick());
+        pace.took(ms(1700), ms(1705), Some(false));
+        assert!(!pace.quick());
+        // A slow capture still leaves a pause for commands in between, and
+        // the last one still began late enough.
+        let at = pictures_after_an_action(300, |_| Some(false));
+        assert_eq!(at, [30, 340, 650, 1950]);
+        let at = pictures_after_an_action(300, |_| Some(true));
+        assert_eq!(at, [30, 340, 650, 1950]);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_taken_does_not_end_the_quick_ones() {
+        let at = pictures_after_an_action(20, |t| (t > 700).then_some(false));
+        assert_eq!(at[16..], [670, 710, 1730], "until one was sent");
+        let at = pictures_after_an_action(20, |_| None);
+        assert_eq!(at[36..], [1470, 1510, 2530], "as long as the brain waits");
+    }
+
+    #[test]
+    fn a_later_action_starts_over_and_puts_the_next_picture_off() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace::default();
+        pace.acted(ms(5000), ms(30), 0);
+        assert_eq!(pace.due(), ms(5030), "however long ago the last picture was");
+        pace.acted(ms(5025), ms(30), 0);
+        assert_eq!(pace.due(), ms(5055));
+        pace.took(ms(5055), ms(5080), Some(true));
+        pace.acted(ms(5200), ms(30), 0);
+        pace.took(ms(5590), ms(5600), Some(false));
+        assert!(pace.quick(), "what came before the second action does not count");
+        pace.took(ms(5630), ms(5640), Some(false));
+        assert!(!pace.quick());
+        pace.acted(ms(5645), Duration::ZERO, 0);
+        assert_eq!(pace.due(), ms(5645), "after a `wait` at once");
+    }
+
+    #[test]
+    fn a_picture_that_fails_right_after_an_action_does_not_end_the_run() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        // `line` runs in a client whose next pictures are `pictures`. The
+        // outcome, the seqs sent after it, the log, how often the elements were read.
+        let run = |mode: Mode, line: &str, pictures: &[Result<Vec<u8>, String>], budget: u64| {
+            let (transport, mut brain) = mem_pair();
+            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+            let mut cfg = ClientConfig::new("test");
+            cfg.mode = mode;
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Fixture".into(),
+            };
+            let mut c = Client::new(cfg, transport, backends);
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            c.capture_once().unwrap();
+            h.pictures.borrow_mut().extend(pictures.iter().cloned());
+            let cmds = json!({"cmds": [{"cmd_id": "c1", "line": line, "frame_seq": 1, "mode": mode.as_str()}]});
+            brain
+                .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 2, &cmds))
+                .unwrap();
+            let start = Instant::now();
+            let outcome = wait_for_task(&mut c, Duration::from_millis(budget), || start.elapsed());
+            let mut seqs = Vec::new();
+            while let Ok(Some(m)) = brain.recv(Duration::from_millis(1)) {
+                if let Incoming::Binary(b) = m {
+                    seqs.push(crate::media::decode(&b).unwrap().2);
+                }
+            }
+            (outcome, seqs, c.log.join("\n"), h.ax_reads.borrow().len())
+        };
+        let timeout = || Err(TASK_TIMEOUT.to_string());
+        let gone = || Err("no target pixels".to_string());
+
+        let mut some = vec![gone()];
+        some.extend((0..20).map(|_| Ok(vec![1])));
+        let (outcome, seqs, log, reads) = run(Mode::Background, "click 10 10", &some, 1200);
+        assert_eq!(outcome, timeout());
+        assert_eq!(reads, 2, "at the start, and once for the changed picture");
+        // About 0.1 to 0.25 s after the click, then none for a second.
+        assert!((2..=6).contains(&seqs.len()), "{seqs:?}");
+        assert!(
+            log.contains("no frame right after an action: no target pixels"),
+            "{log}"
+        );
+        // Nothing is posted in dry run, so nothing is hurried.
+        let (outcome, seqs, ..) = run(Mode::DryRun, "click 10 10", &[], 500);
+        assert_eq!((outcome, seqs), (timeout(), vec![1]));
+        // The model waited to see what comes next; a note changes nothing.
+        let (_, seqs, ..) = run(Mode::Background, "wait 100", &[], 500);
+        assert!(seqs.len() > 2, "{seqs:?}");
+        let (_, seqs, ..) = run(Mode::Background, "say \"hi\"", &[], 500);
+        assert_eq!(seqs, [1]);
+        // A screen that stays away still ends the run.
+        let all: Vec<_> = (0..40).map(|_| gone()).collect();
+        let (outcome, ..) = run(Mode::Background, "click 10 10", &all, 5000);
+        assert_eq!(outcome, gone().map(|_: Vec<u8>| ()));
     }
 
     #[test]

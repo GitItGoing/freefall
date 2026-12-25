@@ -9,27 +9,18 @@ public struct SessionConfig {
     public var driveConsent = false
     /// The owner token of the brain the app started (BrainProcess), proved
     /// (never sent) in session.create so that brain honors the user's Drive
-    /// consent, confirmations and Live provider, and required back from it
+    /// consent and Live provider, and required back from it
     /// before anything else leaves the app. nil for any other brain: there
     /// the brain's own settings decide and this client can only be stricter.
     public var ownerToken: String?
     public var targetApp: String?
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
-    /// Ask before sending, deleting, paying or entering credentials. Off: ask
-    /// only before quitting an app or closing a window or tab.
-    public var confirmations = true
-    /// How long the confirmation pill waits before answering no. The brain's
-    /// countdown is a backstop (it keeps the request open longer); Settings
-    /// picks this shorter one. 10 matches the old hard cap.
-    public var confirmCountdown: Double = 10
     public var capture = CaptureOptions()
     /// Private mode with a target app: frames, element tables, AX answers and
     /// the reported frontmost app stay limited to that app.
     public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
     public var captureEnabled = true
-    /// Without an overlay (freefall-client), confirmations are answered by this policy.
-    public var autoConfirm: Bool? = nil
     public var staleMs: Double = 1500
     /// The companion flies to each pointer or element action. It flies
     /// alongside the action: the action never waits for it to land.
@@ -102,7 +93,6 @@ public struct SessionEvents {
     public var say: (String) -> Void = { _ in }
     public var error: (ErrorEvent) -> Void = { _ in }
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
-    public var safety: (SafetyEvent, Bool) -> Void = { _, _ in }  // (event, finished)
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
@@ -117,9 +107,6 @@ public struct SessionEvents {
 /// acknowledges every line, NACKs on user input, releases held input on stop.
 public final class ClientSession {
     public let config: SessionConfig
-    /// Pill timeout, copied from `config` so Settings can change it on the
-    /// session that is already open.
-    public var confirmCountdown: Double
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
     public var speakLive: Bool { didSet { if oldValue, !speakLive { voice.flush() } } }
@@ -136,10 +123,16 @@ public final class ClientSession {
     private(set) var closed = false
     private var planning = false
     private var takeoverPending = false
+    /// The clicks and keys that answer a question are not a takeover.
     var acceptsTakeover: Bool {
-        config.interruptsOnInput && !takeoverPending && !stopped &&
+        config.interruptsOnInput && !takeoverPending && !stopped && overlay?.model.confirm == nil &&
             (planning || busy || !executor.held.isEmpty)
     }
+    /// When the user last answered a question, and how long the pointer may
+    /// still move away from it.
+    private var answeredAt = -Double.infinity
+    static let answerGrace = 1.0
+    var justAnswered: Bool { clock.now() - answeredAt < Self.answerGrace }
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
     /// Replaced in tests, so no real input tap is needed.
@@ -202,18 +195,12 @@ public final class ClientSession {
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
 
-    /// For a drawing at a point: the window under it (the drawing follows it)
-    /// and the password fields of the app to check (frames only). Tests
-    /// replace it so they never read the real screen.
-    public var drawLookup: (_ at: CGPoint, _ pid: pid_t?, _ window: Bool) -> (window: (id: UInt32, origin: CGPoint, pid: pid_t)?, fields: [CGRect]) = { p, pid, window in
-        let win = window ? DrawOverlayController.window(at: p) : nil
-        let owner = pid ?? win?.pid
-        return (win, owner.map { SecureFields.rects(pid: $0) } ?? [])
-    }
+    /// For a drawing at a point: the window under it (the drawing follows it).
+    /// Tests replace it so they never read the real screen.
+    public var drawLookup: (_ at: CGPoint) -> (id: UInt32, origin: CGPoint, pid: pid_t)? = { DrawOverlayController.window(at: $0) }
 
     public init(config: SessionConfig, overlay: OverlayController? = nil) {
         self.config = config
-        confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
@@ -293,6 +280,7 @@ public final class ClientSession {
             let t = makeTap(clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
+            t.ignoresMotion = { [weak self] in self?.justAnswered ?? false }
             t.onDecision = { [weak self] d, _ in
                 DispatchQueue.main.async { self?.userInput(d) }
             }
@@ -314,7 +302,10 @@ public final class ClientSession {
         overlay?.model.onStop = { [weak self] in self?.userStop() }
         overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
-            self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
+            guard let self else { return }
+            self.answeredAt = self.clock.now()
+            self.overlay?.releaseKeyboard()
+            self.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
         overlay?.drawing.store.onEvent = { [weak self] e in
             guard let self, !self.stopped else { return }
@@ -350,7 +341,7 @@ public final class ClientSession {
     func opened() {
         let displays = Displays.all().map(Displays.info)
         let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
-                                   capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
+                                   capture: config.captureMode, capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
             o["drive_consent"] = .bool(config.driveConsent)
@@ -762,7 +753,7 @@ public final class ClientSession {
     }
 
     /// Ask the brain to type `text` into the focused field. It runs as a
-    /// `type` command through the safety gate in the session's mode, and
+    /// `type` command in the session's mode, and
     /// comes back down as a normal command. False when there is nothing to type.
     @discardableResult
     public func insertAnswer(_ text: String) -> Bool {
@@ -871,7 +862,7 @@ public final class ClientSession {
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
         frames[f.seq] = f.mapping
-        if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
+        while askedOn == nil, frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
@@ -972,6 +963,11 @@ public final class ClientSession {
     var framesHeld: (why: SecureFieldMask.Hold, since: Double)?
     /// The last frame seq sent this session, across capture restarts.
     var lastFrameSeq: UInt32 = 0
+    /// The newest frame when the last question went up. The lines after it
+    /// were planned on that frame or an older one, however long the user
+    /// reads: until a line planned on a newer one comes, frames and tables are
+    /// kept and no line is dropped as stale.
+    var askedOn: UInt32? { didSet { tables.capacity = askedOn == nil ? 8 : .max } }
 
     /// When ScreenCaptureKit last delivered a real frame (never the gray
     /// self-test frames). Proof that Screen Recording works even when
@@ -1003,10 +999,10 @@ public final class ClientSession {
         let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
         let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
                                                hasTarget: config.isPrivate, targetPID: targetPID)
-        // What Space or Return would press, for the brain's safety gate: read
-        // only from the app AX may read (the target, else the frontmost app),
-        // off the main thread so an app that hangs cannot stall the client;
-        // the next report carries it.
+        // What Space or Return would press: read only from the app AX
+        // may read (the target, else the frontmost app), off the main thread
+        // so an app that hangs cannot stall the client; the next report
+        // carries it.
         // Each read carries the last command that had run when it started
         // (`after_cmd`): the brain discards a read that a later focus-moving
         // command may have made stale, however late the read arrives.
@@ -1027,9 +1023,7 @@ public final class ClientSession {
         var s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
                             axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
                             focusAfterCmd: lastFocusAfter)
-        // Its bundle id under the same rule, and only while keys go to it:
-        // the safety gate lets Return in a text area run only in a short list
-        // of editor apps it names.
+        // Its bundle id under the same rule, and only while keys go to it.
         s.frontmost_bundle = Self.reportedBundle(
             Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
                                    hasTarget: config.isPrivate, targetPID: targetPID),
@@ -1053,7 +1047,7 @@ public final class ClientSession {
 
     func handle(_ env: Envelope) {
         // Before the brain is verified only session.created counts: no
-        // command, AX query or confirmation from it runs.
+        // command, AX query or question from it runs.
         guard mayTalk || env.type == EventType.sessionCreated else { return }
         switch env.type {
         case EventType.sessionCreated:
@@ -1065,7 +1059,7 @@ public final class ClientSession {
             }
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {
-                // The first response can take seconds. A confirmation
+                // The first response can take seconds. A question
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
                 if l.label == "Paused" || l.label == "Listening" {
@@ -1087,15 +1081,6 @@ public final class ClientSession {
                 }
                 queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
                 pump()
-            }
-        case EventType.safetyStarted, EventType.safetyFinished:
-            if let s = try? env.payload(SafetyEvent.self) {
-                if env.type == EventType.safetyStarted { preview(s) }
-                events.safety(s, env.type == EventType.safetyFinished)
-                // Blocked, or allowed and then not sent after all (stale target,
-                // repeat guard): no click comes, so the Drop goes back now.
-                if s.outcome == "block" || s.withdrawn == true { overlay?.model.cancelPreview() }
-                if s.outcome == "block" { overlay?.model.showError(s.reason ?? "Blocked for safety") }  // showError fits it in 40
             }
         case EventType.confirmRequest:
             guard !takeoverPending else { return }
@@ -1151,42 +1136,17 @@ public final class ClientSession {
         }
     }
 
-    /// The gate is deciding a line that acts at a point: fly the Drop there
-    /// now, so the user sees where it will act before the decision lands.
-    /// Feedback only: nothing is posted until the line itself arrives, and
-    /// the preview lands with no click ripple. A block, a declined or timed
-    /// out confirmation, a withdrawn line or Stop takes it back
-    /// (`BuddyModel.cancelPreview`).
-    func preview(_ s: SafetyEvent) {
-        guard !takeoverPending, !stopped, config.flyToTargets, let o = overlay,
-              let p = Self.previewPoint(s, mapping: s.frame_seq.flatMap { frames[$0] } ?? latest) else { return }
-        o.model.preview(to: p)
-    }
-
-    /// The global point a `computer.safety.started` target names, or nil.
-    static func previewPoint(_ s: SafetyEvent, mapping: Mapping?) -> CGPoint? {
-        guard let t = s.target, let m = mapping, t.x.isFinite, t.y.isFinite else { return nil }
-        let g = m.toGlobal(t.x, t.y)
-        return CGPoint(x: g.x, y: g.y)
-    }
-
-    /// The pill waits the shorter of the brain's countdown and Settings.
-    /// A missing or nonsense value falls back to the 10 s cap.
-    static func confirmWait(requested: Double, limit: Double) -> Double {
-        let cap = limit.isFinite && limit > 0 ? limit : 10
-        let asked = requested.isFinite && requested > 0 ? requested : cap
-        return min(asked, cap)
-    }
-
+    /// The model's question (`pu(...)`): the pill shows it as long as the brain
+    /// waits. Without an overlay nobody can be asked, and the brain hears that at once.
     func confirm(_ r: ConfirmRequest) {
-        if let o = overlay {
-            o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
-        } else {
-            let ok = config.autoConfirm ?? false
-            events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
-            send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
+        guard let o = overlay else {
+            events.log("question not answered (this client has no way to ask): \(r.summary)")
+            send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: false, answered: false))
+            return
         }
+        let wait = r.countdown_s.isFinite && r.countdown_s > 0 ? r.countdown_s : 60
+        askedOn = lastFrameSeq
+        o.model.requestConfirm(id: r.confirm_id, summary: r.summary, countdown: wait)
     }
 
     func ink(_ i: InkDraw) {
@@ -1264,11 +1224,11 @@ public final class ClientSession {
             o.model.point(to: p)
             var below = p.y + 34  // under the companion, which lands on the point
             if let r = mark.rect, r.width > 2, r.height > 2 {  // an element: outline it too
-                try? store.add(DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: r.insetBy(dx: -4, dy: -4)), start: now))
+                store.add(DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: r.insetBy(dx: -4, dy: -4)), start: now))
                 below = max(below, r.maxY + 8)
             }
             if let label = mark.label, !label.isEmpty {
-                try? store.add(DrawItem(spec: DrawSpec(shape: .label, text: label),
+                store.add(DrawItem(spec: DrawSpec(shape: .label, text: label),
                                         place: DrawPlacement(rect: CGRect(origin: p, size: .zero), anchor: CGPoint(x: p.x, y: below)),
                                         start: now))
             }
@@ -1277,10 +1237,9 @@ public final class ClientSession {
         }
     }
 
-    /// A draw line: place it, check it (drawing paused, password fields,
-    /// limits), show it, then acknowledge. A refusal is an ordinary error
-    /// (draw_secure_field, draw_limit, draw_paused); the brain only tells the
-    /// model, the run goes on.
+    /// A draw line: place it, show it, then acknowledge. While the user has
+    /// drawing turned off it comes back as an ordinary error (draw_paused);
+    /// the brain only tells the model, the run goes on.
     func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode, frame: CGRect)?, ticket: UUID) {
         func done(_ out: ExecOutcome) { if generation == ticket { finish(cmd, out) } }
         guard let o = overlay else {
@@ -1314,27 +1273,19 @@ public final class ClientSession {
             done(ExecOutcome(ok: false, error: "no_frame_mapping", via: "none"))
             return
         }
+        let paused = ExecOutcome(ok: false, error: "draw_paused: the user turned drawing off", via: "none")
         if store.paused {
-            done(ExecOutcome(ok: false, error: "draw_paused: the user turned drawing off", via: "none"))
+            done(paused)
             return
         }
-        let target = config.targetApp
         let free = spec.shape == .answer && spec.nums.isEmpty && element == nil
         let center = CGPoint(x: place.rect.midX, y: place.rect.midY)
         axWork.async { [weak self] in
-            // The window it sits on (it follows that window), and that app's
-            // password fields: frames only, never values, never sent.
+            // The window it sits on: it follows that window.
             guard let self else { return }
-            let pid = target.flatMap { Apps.find($0)?.processIdentifier } ?? element?.node.pid
-            let found = free ? (window: nil, fields: []) : self.drawLookup(center, pid, element == nil)
-            let win = found.window
-            let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
+            let win = free || element != nil ? nil : self.drawLookup(center)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
-                if covers {
-                    done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
-                    return
-                }
                 var start = BuddyModel.now
                 var drawTime = 0.45
                 if spec.shape.isInk || spec.shape == .stroke {
@@ -1344,13 +1295,8 @@ public final class ClientSession {
                 }
                 let item = DrawItem(spec: spec, place: place, start: start, drawTime: drawTime, window: win?.id,
                                     onElement: element != nil)
-                do {
-                    try store.add(item, element: element?.node)
-                } catch DrawError.limit(let why) {
-                    done(ExecOutcome(ok: false, error: why, via: "none"))
-                    return
-                } catch {
-                    done(ExecOutcome(ok: false, error: "draw_limit", via: "none"))
+                guard store.add(item, element: element?.node) else {
+                    done(paused)
                     return
                 }
                 if let w = win { o.drawing.anchor(window: w.id, origin: w.origin) }
@@ -1368,6 +1314,7 @@ public final class ClientSession {
     func pump() {
         guard inFlight == nil, !queue.isEmpty else { return }
         let cmd = queue.removeFirst()
+        if let asked = askedOn, let seq = cmd.frame_seq, seq > asked { askedOn = nil }
         inFlight = cmd
         busy = true
         // An Insert's `type` line, checked before any backend is picked.
@@ -1406,7 +1353,7 @@ public final class ClientSession {
         // own frame: a screen that changed since is not a reason to fail it
         // (public #938).
         let readsItsFrame: Bool = { if case .inspect = command { return true } else { return false } }()
-        if !readsItsFrame, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
+        if !readsItsFrame, askedOn == nil, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }
@@ -1438,7 +1385,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true)
+            let out = backend.execute(command, mapping: mapping)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
@@ -1463,8 +1410,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true, confirmed: cmd.confirmed == true)
+            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
@@ -1525,9 +1471,10 @@ public final class ClientSession {
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
+        overlay?.model.dropConfirm()
+        askedOn = nil
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
-        overlay?.model.cancelPreview()  // nothing previewed runs after a stop
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
         insertPending = false

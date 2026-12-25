@@ -3,13 +3,14 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Focus, Input};
+use freefall_client_core::backend::{AxAction, Input};
 use freefall_client_core::fakes::{self, FakeConfirmer, FakeHandles};
 use freefall_client_core::media;
+use freefall_client_core::picture::Pixels;
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding};
+use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
-use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use freefall_client_core::safety::{Decision, UserEvent, UserEventKind};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -40,6 +41,25 @@ impl Brain {
             }
             Incoming::Closed => panic!("closed"),
         }
+    }
+    /// The next frame, which came as pixels: its seq, the seq of the frame it
+    /// changes (0: none), its size, and x, y, width, height of each area.
+    fn pixels(&mut self) -> (u32, u32, [u16; 2], Vec<[u16; 4]>) {
+        let Some(Incoming::Binary(b)) = self.0.recv(T).unwrap() else {
+            panic!("no frame");
+        };
+        let (kind, _, seq, data) = media::decode(&b).unwrap();
+        assert_eq!(kind, media::MediaKind::ScreenPixels);
+        assert_eq!(self.expect("media.frame.meta")["seq"], json!(seq));
+        let short = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]);
+        let (mut at, mut areas) = (8, vec![]);
+        while at < data.len() {
+            let area = [0, 2, 4, 6].map(|i| short(at + i));
+            at += 8 + usize::from(area[2]) * usize::from(area[3]) * 3;
+            areas.push(area);
+        }
+        let base = u32::from_be_bytes(data[..4].try_into().unwrap());
+        (seq, base, [short(4), short(6)], areas)
     }
     fn expect(&mut self, kind: &str) -> Value {
         let (k, d) = self.next();
@@ -126,6 +146,379 @@ fn password_manager_windows_are_hidden_from_every_frame_unless_turned_off() {
     );
 }
 
+fn grey(width: u32, height: u32) -> Pixels {
+    let rgb = vec![128; width as usize * height as usize * 3];
+    Pixels { width, height, rgb }
+}
+
+/// A session whose brain takes frames as pixels, and a screen that has them.
+fn pixel_session() -> (Client<MemTransport>, Brain, FakeHandles) {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    brain.say(
+        "session.created",
+        json!({"session": "s_1", "brain": "freefall/0.2", "pixels": true}),
+    );
+    c.pump(T).unwrap();
+    *h.pixels.borrow_mut() = Some(grey(640, 400));
+    (c, brain, h)
+}
+
+fn paint(h: &FakeHandles, x: usize, y: usize) {
+    let mut p = h.pixels.borrow_mut();
+    let p = p.as_mut().unwrap();
+    p.rgb[(y * p.width as usize + x) * 3] ^= 0xff;
+}
+
+#[test]
+fn a_brain_that_takes_pixels_gets_only_what_changed() {
+    let (mut c, mut brain, h) = pixel_session();
+    let whole = vec![[0, 0, 640, 400]];
+    c.capture_once().unwrap();
+    assert_eq!(brain.pixels(), (1, 0, [640, 400], whole.clone()));
+    c.capture_once().unwrap();
+    assert_eq!(brain.pixels(), (2, 1, [640, 400], vec![]), "a still screen");
+    paint(&h, 10, 20);
+    paint(&h, 639, 399);
+    c.capture_once().unwrap();
+    assert_eq!(
+        brain.pixels(),
+        (3, 2, [640, 400], vec![[10, 20, 1, 1], [639, 399, 1, 1]])
+    );
+    // The screen gets another size in the middle: all of it.
+    *h.pixels.borrow_mut() = Some(grey(400, 640));
+    c.capture_once().unwrap();
+    assert_eq!(brain.pixels(), (4, 0, [400, 640], vec![[0, 0, 400, 640]]));
+    // The brain did not take a frame, and one was on its way already.
+    c.capture_once().unwrap();
+    assert_eq!(brain.pixels().1, 4);
+    brain.say(
+        "error",
+        json!({"code": "bad_event", "message": "Invalid event or busy session"}),
+    );
+    c.pump(T).unwrap();
+    c.capture_once().unwrap();
+    assert_eq!(brain.pixels(), (6, 0, [400, 640], vec![[0, 0, 400, 640]]));
+    c.capture_once().unwrap();
+    assert_eq!(brain.pixels(), (7, 6, [400, 640], vec![]));
+    // Another session, from a brain that started again: it has no picture.
+    let created = |pixels: Value| json!({"session": "s_2", "brain": "freefall/0.2", "pixels": pixels});
+    brain.say("session.created", created(json!(true)));
+    c.pump(T).unwrap();
+    c.capture_once().unwrap();
+    assert_eq!(brain.pixels(), (8, 0, [400, 640], vec![[0, 0, 400, 640]]));
+    // And one from an older brain, which cannot take pixels.
+    brain.say("session.created", created(Value::Null));
+    c.pump(T).unwrap();
+    c.capture_once().unwrap();
+    assert_eq!(brain.expect("media")["kind"], json!(1));
+}
+
+#[test]
+fn a_frame_of_pixels_says_whether_the_screen_changed() {
+    // The runner stops the quick pictures sooner after a change.
+    let (mut c, mut brain, h) = pixel_session();
+    let changed = |c: &mut Client<MemTransport>| {
+        assert!(c.capture_quick().unwrap());
+        c.picture_changed()
+    };
+    assert!(changed(&mut c), "the first one");
+    assert!(!changed(&mut c));
+    paint(&h, 10, 20);
+    assert!(changed(&mut c));
+    assert!(!changed(&mut c));
+    // The same picture sent whole again is no change.
+    let error = json!({"code": "bad_event", "message": "Invalid event or busy session"});
+    while !brain.idle() {}
+    brain.say("error", error);
+    c.pump(T).unwrap();
+    assert!(!changed(&mut c));
+    // The backend has only JPEGs from now on.
+    *h.pixels.borrow_mut() = None;
+    assert!(changed(&mut c));
+    assert!(!changed(&mut c));
+}
+
+/// A session with an app whose elements are read on their own thread (once
+/// `ax_may_end` allows it), after its first frame.
+fn quick_session(pixels: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    if pixels {
+        brain.say(
+            "session.created",
+            json!({"session": "s_1", "brain": "freefall/0.2", "pixels": true}),
+        );
+        c.pump(T).unwrap();
+        *h.pixels.borrow_mut() = Some(grey(640, 400));
+    }
+    *h.ax_may_end.borrow_mut() = Some(9);
+    h.tree.borrow_mut().extend(login_tree());
+    frame(&mut c, &mut brain);
+    assert_eq!(brain.expect("ax.elements")["frame_seq"], json!(1));
+    (c, brain, h)
+}
+
+/// Another picture, right after an action.
+fn quick(c: &mut Client<MemTransport>, brain: &mut Brain) {
+    assert!(c.capture_quick().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+}
+
+/// The screen shows something else from now on.
+fn redraw(h: &FakeHandles, i: u8) {
+    if h.pixels.borrow().is_some() {
+        paint(h, usize::from(i), 0);
+    } else {
+        *h.pictures.borrow_mut() = vec![Ok(vec![i]); 20].into();
+    }
+}
+
+#[test]
+fn quick_pictures_read_the_elements_again_only_when_the_screen_changed() {
+    for pixels in [false, true] {
+        let (mut c, mut brain, h) = quick_session(pixels);
+        let reads = || h.ax_reads.borrow().len();
+        let table = |c: &mut Client<MemTransport>, brain: &mut Brain| {
+            c.pump(Duration::ZERO).unwrap();
+            let t = brain.expect("ax.elements");
+            assert!(brain.idle());
+            (t["frame_seq"].as_u64().unwrap(), t["unchanged"] == json!(true))
+        };
+        // Nothing changes: every picture has its list and none is read.
+        for seq in 2..6 {
+            quick(&mut c, &mut brain);
+            assert_eq!(table(&mut c, &mut brain), (seq, true));
+        }
+        assert_eq!(reads(), 1);
+        // The slow pictures always read: an app can change what a picture does not show.
+        frame(&mut c, &mut brain);
+        assert_eq!(table(&mut c, &mut brain), (6, true));
+        assert_eq!(reads(), 2);
+        let rest = || std::thread::sleep(Duration::from_millis(100)); // see the next test
+        rest();
+        // Another picture, then two like it while the elements are read: one read, for the newest of them.
+        *h.ax_may_end.borrow_mut() = Some(0);
+        h.tree.borrow_mut().push(button("New", [100, 350, 80, 30], true));
+        redraw(&h, 1);
+        for _ in 0..3 {
+            quick(&mut c, &mut brain);
+        }
+        *h.ax_may_end.borrow_mut() = Some(1);
+        assert_eq!(table(&mut c, &mut brain), (9, false));
+        assert_eq!(reads(), 3);
+        // The app does not answer: its empty list is no other picture's.
+        *h.ax_may_end.borrow_mut() = Some(9);
+        *h.ax_fail.borrow_mut() = Some("at-spi: the app does not answer".into());
+        rest();
+        redraw(&h, 2);
+        quick(&mut c, &mut brain);
+        assert_eq!(table(&mut c, &mut brain), (10, false));
+        *h.ax_fail.borrow_mut() = None;
+        quick(&mut c, &mut brain);
+        assert_eq!(table(&mut c, &mut brain), (11, false));
+        assert_eq!(reads(), 5);
+        // The window moved, and shows the same.
+        rest();
+        h.windows.borrow_mut()[0].rect[0] += 40.0;
+        quick(&mut c, &mut brain);
+        table(&mut c, &mut brain);
+        assert_eq!(reads(), 6);
+    }
+}
+
+#[test]
+fn a_screen_that_goes_on_changing_has_its_elements_read_now_and_then() {
+    for own_thread in [true, false] {
+        let (mut c, mut brain, h) = quick_session(true);
+        if !own_thread {
+            *h.ax_may_end.borrow_mut() = None;
+        }
+        // A spinner: thirty pictures at once, every one another.
+        let reads = || h.ax_reads.borrow().len();
+        for i in 1..=30 {
+            redraw(&h, i);
+            assert!(c.capture_quick().unwrap());
+            c.pump(Duration::ZERO).unwrap();
+        }
+        assert!((2..=3).contains(&reads()), "{} for 30 pictures", reads());
+        // Later the newest one gets its list, without another picture.
+        std::thread::sleep(Duration::from_millis(160));
+        c.pump(Duration::ZERO).unwrap();
+        c.pump(Duration::ZERO).unwrap();
+        let mut last = 0;
+        while let Ok(Some(m)) = brain.0.recv(Duration::from_millis(20)) {
+            if let Incoming::Text(t) = m
+                && let v = serde_json::from_str::<Value>(&t).unwrap()
+                && v["type"] == json!("ax.elements")
+            {
+                last = v["data"]["frame_seq"].as_u64().unwrap();
+            }
+        }
+        assert_eq!(last, 31);
+        // After the next action the first change is read at once again.
+        let r = command(&mut brain, &mut c, json!([bg("c1", "click 150 215")]));
+        assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+        let before = reads();
+        redraw(&h, 35);
+        quick(&mut c, &mut brain);
+        c.pump(Duration::ZERO).unwrap();
+        assert_eq!(reads(), before + 1);
+        while !brain.idle() {}
+        // It stands still: read at once.
+        let before = reads();
+        for i in [40, 41] {
+            redraw(&h, i);
+            quick(&mut c, &mut brain);
+        }
+        while !brain.idle() {}
+        assert!(c.capture_quick().unwrap());
+        c.pump(Duration::ZERO).unwrap();
+        c.pump(Duration::ZERO).unwrap();
+        assert_eq!(reads(), before + 1);
+    }
+}
+
+#[test]
+fn the_picture_the_brain_takes_of_a_changing_screen_has_its_list_at_once() {
+    // The first one taken 0.1 s after the first change (ring.wait_settled).
+    let (mut c, mut brain, h) = quick_session(true);
+    let (first, mut taken) = (Instant::now(), None);
+    let mut lists = vec![];
+    for i in 1..=5 {
+        redraw(&h, i);
+        // A busy computer may take them later: number 5 comes after 105 ms.
+        if first.elapsed() >= Duration::from_millis(101) {
+            taken.get_or_insert(i + 1);
+        }
+        quick(&mut c, &mut brain);
+        let next = first + Duration::from_millis(35 * u64::from(i));
+        while Instant::now() < next {
+            c.pump(Duration::from_millis(5)).unwrap();
+        }
+        while let Some(m) = brain.0.recv(Duration::ZERO).unwrap() {
+            let Incoming::Text(t) = m else { continue };
+            lists.push(serde_json::from_str::<Value>(&t).unwrap()["data"]["frame_seq"].clone());
+        }
+    }
+    assert_eq!(lists, [json!(2), json!(taken.unwrap())]);
+}
+
+#[test]
+fn elements_that_wait_to_be_read_are_dropped_when_the_app_ends() {
+    let (mut c, mut brain, h) = quick_session(true);
+    redraw(&h, 1);
+    quick(&mut c, &mut brain);
+    c.pump(Duration::ZERO).unwrap();
+    brain.expect("ax.elements");
+    redraw(&h, 2);
+    quick(&mut c, &mut brain); // its elements are not due yet
+    let reads = h.ax_reads.borrow().len();
+    h.alive.borrow_mut().clear();
+    assert!(!c.capture_quick().unwrap());
+    std::thread::sleep(Duration::from_millis(160));
+    // And the client does not spin while it waits for the brain.
+    for _ in 0..2 {
+        let asked = Instant::now();
+        c.pump(Duration::from_millis(50)).unwrap();
+        assert!(asked.elapsed() >= Duration::from_millis(45), "{:?}", asked.elapsed());
+    }
+    assert_eq!(h.ax_reads.borrow().len(), reads);
+}
+
+#[test]
+fn a_command_does_not_wait_while_quick_pictures_have_elements_read() {
+    let (mut c, mut brain, h) = quick_session(true);
+    *h.ax_may_end.borrow_mut() = Some(0); // an app that takes its time
+    std::thread::sleep(Duration::from_millis(100));
+    for i in 1..20 {
+        redraw(&h, i);
+        quick(&mut c, &mut brain);
+        c.pump(Duration::ZERO).unwrap();
+        let r = command(&mut brain, &mut c, json!([bg("c1", "click 150 215")]));
+        assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    }
+    assert_eq!(h.ax_reads.borrow().len(), 1, "none was waited for");
+    // Then the one under way, and one for the newest picture.
+    std::thread::sleep(Duration::from_millis(100));
+    *h.ax_may_end.borrow_mut() = Some(9);
+    for seq in [2, 20] {
+        c.pump(Duration::ZERO).unwrap();
+        assert_eq!(brain.expect("ax.elements")["frame_seq"], json!(seq));
+    }
+    c.pump(Duration::ZERO).unwrap();
+    assert!(brain.idle());
+    assert_eq!(h.ax_reads.borrow().len(), 3);
+}
+
+#[test]
+fn a_password_manager_is_hidden_from_every_quick_picture() {
+    for pixels in [false, true] {
+        let (mut c, mut brain, h) = quick_session(pixels);
+        let last = || {
+            let hidden = h.hidden.borrow().last().unwrap().clone();
+            (h.plans.borrow().last().unwrap().hide.clone(), hidden)
+        };
+        let (vault, prompt) = ([200.0, 150.0, 300.0, 200.0], [600.0, 100.0, 200.0, 120.0]);
+        let quick = |c: &mut Client<MemTransport>, brain: &mut Brain| {
+            while !brain.idle() {} // the elements
+            quick(c, brain);
+        };
+        quick(&mut c, &mut brain);
+        assert_eq!(last(), (vec![], vec![]));
+        // One opens between two pictures, then another one during a picture.
+        h.password_managers.borrow_mut().push(vault);
+        quick(&mut c, &mut brain);
+        assert_eq!(last(), (vec![vault], vec![vault, vault]));
+        h.opens_during_grab.borrow_mut().push(prompt);
+        quick(&mut c, &mut brain);
+        assert_eq!(last(), (vec![vault], vec![vault, vault, prompt]));
+        quick(&mut c, &mut brain);
+        assert_eq!(last().0, vec![vault, prompt]);
+        // One that is dragged: no picture at all until it stands still.
+        while !brain.idle() {}
+        let grabs = *h.grabs.borrow();
+        *h.vaults_move.borrow_mut() = true;
+        assert!(!c.capture_quick().unwrap());
+        assert_eq!(*h.grabs.borrow(), grabs);
+        assert!(brain.idle());
+        *h.vaults_move.borrow_mut() = false;
+        quick(&mut c, &mut brain);
+        assert_eq!(last().0, *h.password_managers.borrow());
+    }
+}
+
+#[test]
+fn frames_are_jpegs_unless_both_sides_can_do_pixels() {
+    // A brain that does not say it takes them.
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    *h.pixels.borrow_mut() = Some(grey(640, 400));
+    c.capture_once().unwrap();
+    assert_eq!(brain.expect("media")["kind"], json!(1));
+    // A screen that stops giving them: from then on JPEGs, not in turns.
+    let (mut c, mut brain, h) = pixel_session();
+    c.capture_once().unwrap();
+    brain.pixels();
+    *h.pixels.borrow_mut() = None;
+    for _ in 0..2 {
+        c.capture_once().unwrap();
+        assert_eq!(brain.expect("media")["kind"], json!(1));
+        brain.expect("media.frame.meta");
+        *h.pixels.borrow_mut() = Some(grey(640, 400));
+    }
+}
+
+#[test]
+fn a_password_manager_is_hidden_from_a_frame_of_pixels_too() {
+    let (mut c, mut brain, h) = pixel_session();
+    let (vault, prompt) = ([200.0, 150.0, 300.0, 200.0], [600.0, 100.0, 200.0, 120.0]);
+    h.password_managers.borrow_mut().push(vault);
+    h.opens_during_grab.borrow_mut().push(prompt);
+    c.capture_once().unwrap();
+    brain.pixels();
+    assert_eq!(h.plans.borrow().last().unwrap().hide, vec![vault]);
+    assert_eq!(*h.hidden.borrow().last().unwrap(), vec![vault, vault, prompt]);
+}
+
 #[test]
 fn a_password_manager_that_opens_during_the_grab_is_hidden_too() {
     // The list is read before the grab and again after it: a window that
@@ -138,6 +531,38 @@ fn a_password_manager_that_opens_during_the_grab_is_hidden_too() {
     brain.expect("media");
     assert_eq!(h.plans.borrow().last().unwrap().hide, vec![vault]);
     assert_eq!(*h.hidden.borrow().last().unwrap(), vec![vault, vault, prompt]);
+}
+
+#[test]
+fn a_password_manager_that_just_moved_or_closed_is_off_the_screen_before_the_picture() {
+    // The screen shows its old place until the compositor draws again.
+    let (mut c, _brain, h) = session(Mode::DryRun, false);
+    let mut shot = |looks: u32, waits: bool, what: &str| {
+        let (before, asked) = (*h.vault_looks.borrow(), Instant::now());
+        assert!(c.capture_once().unwrap());
+        assert_eq!(*h.vault_looks.borrow() - before, looks, "{what}");
+        assert!(!waits || asked.elapsed() >= Duration::from_millis(50), "{what}");
+    };
+    shot(2, false, "none: before the picture and after it");
+    h.password_managers.borrow_mut().push([200.0, 150.0, 300.0, 200.0]);
+    shot(3, true, "opened");
+    shot(2, false, "still there");
+    h.password_managers.borrow_mut()[0][0] = 400.0;
+    shot(3, true, "moved");
+    assert_eq!(h.plans.borrow().last().unwrap().hide, [[400.0, 150.0, 300.0, 200.0]]);
+    h.password_managers.borrow_mut().clear();
+    shot(3, true, "closed");
+    shot(2, false, "still closed");
+    // One that is being dragged: no picture, said in the log, and one again after it.
+    h.password_managers.borrow_mut().push([0.0, 150.0, 300.0, 200.0]);
+    *h.vaults_move.borrow_mut() = true;
+    let grabs = *h.grabs.borrow();
+    assert!(!c.capture_once().unwrap());
+    assert_eq!(*h.grabs.borrow(), grabs);
+    assert_eq!(c.log, ["no frame: a password manager window keeps moving"]);
+    *h.vaults_move.borrow_mut() = false;
+    assert!(c.capture_once().unwrap());
+    assert_eq!(*h.grabs.borrow(), grabs + 1);
 }
 
 #[test]
@@ -160,6 +585,30 @@ fn frames_say_they_were_captured_after_the_inputs_before_them() {
     let ts = brain.expect("media")["ts"].as_f64().unwrap();
     let captured = brain.expect("media.frame.meta")["captured"].as_f64().unwrap();
     assert!(at < captured && captured <= ts, "{at} < {captured} <= {ts}");
+}
+
+#[test]
+fn a_reply_still_finds_its_frame_and_its_elements_after_a_thousand_pictures() {
+    // More than ten seconds of actions one after the other.
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    h.tree.borrow_mut().push(button("0", [100, 400, 80, 30], true));
+    for i in 0..1000u16 {
+        h.pictures.borrow_mut().push_back(Ok((i / 2).to_be_bytes().to_vec()));
+        h.tree.borrow_mut()[1].title = Some((i / 5).to_string()); // 200 lists
+        assert!(c.capture_quick().unwrap());
+        assert_eq!(c.picture_changed(), i % 2 == 0, "each picture twice");
+    }
+    while !brain.idle() {}
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "background"},
+            {"cmd_id": "c2", "line": "press #1", "frame_seq": 1, "mode": "background", "element": {"table": "t1", "n": 1}},
+        ]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
 }
 
 #[test]
@@ -235,17 +684,16 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
-fn confirmations_are_denied_and_queries_never_read_other_apps() {
+fn without_a_way_to_ask_the_answer_is_no_and_queries_never_read_other_apps() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
-    assert_eq!(c.cfg.confirm, ConfirmPolicy::Deny);
     brain.say(
         "confirm.request",
-        json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press return (send)", "countdown_s": 60}),
+        json!({"confirm_id": "k1", "summary": "Send it?", "countdown_s": 60}),
     );
     c.pump(T).unwrap();
     assert_eq!(
         brain.expect("confirm.reply"),
-        json!({"confirm_id": "k1", "approved": false})
+        json!({"confirm_id": "k1", "approved": false, "answered": false})
     );
     brain.say("ax.query", json!({"query_id": "q1"}));
     c.pump(T).unwrap();
@@ -1112,8 +1560,27 @@ fn login_tree() -> Vec<AxNode> {
     ]
 }
 
+fn login_session(mode: Mode) -> (Client<MemTransport>, Brain, FakeHandles) {
+    let (mut c, mut brain, h) = session(mode, true);
+    h.tree.borrow_mut().extend(login_tree());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    (c, brain, h)
+}
+
+fn bg(id: &str, line: &str) -> Value {
+    json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"})
+}
+
+/// `line` about row `n` of the table `login_session` sent.
+fn on_row(n: u32, id: &str, line: &str, mode: &str) -> Value {
+    json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": mode, "element": {"table": "t1", "n": n}})
+}
+
 #[test]
-fn a_password_field_is_listed_by_role_and_frame_and_never_typed_into_without_a_yes() {
+fn a_password_field_is_listed_by_role_and_frame_only() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend(login_tree());
     assert!(c.capture_once().unwrap());
@@ -1126,238 +1593,248 @@ fn a_password_field_is_listed_by_role_and_frame_and_never_typed_into_without_a_y
         "role and frame only"
     );
     assert!(!table.to_string().contains("hunter2") && !table.to_string().contains("Password"));
+}
 
-    let bg = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"});
-    let yes = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background", "confirmed": true});
-    let el = |n| json!({"table": "t1", "n": n});
-    let posted = |h: &FakeHandles| h.posted.borrow().len();
+fn frame(c: &mut Client<MemTransport>, brain: &mut Brain) {
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+}
 
-    // Click into the password field, then type: refused until the yes.
+#[test]
+fn commands_do_not_wait_for_the_elements_of_a_frame() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    *h.ax_may_end.borrow_mut() = Some(0);
+    h.tree.borrow_mut().extend(login_tree());
+    // The first request needs them, so the first frame waits.
+    frame(&mut c, &mut brain);
+    assert_eq!(brain.expect("ax.elements")["frame_seq"], json!(1));
+    // Slow from here on: commands run, by point and by element, which reads
+    // the app itself.
+    frame(&mut c, &mut brain);
     let r = command(&mut brain, &mut c, json!([bg("c1", "click 150 215")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    let before = posted(&h);
-    let r = command(&mut brain, &mut c, json!([bg("c2", "type \"hunter2\"")]));
-    assert_eq!(
-        (r[0]["ok"].clone(), r[0]["error"].clone()),
-        (json!(false), json!("secure_field"))
-    );
-    assert_eq!(posted(&h), before, "nothing typed");
-    let r = command(
-        &mut brain,
-        &mut c,
-        // Return in the password field submits it: it needs its own yes.
-        json!([yes("c3", "type \"hunter2\""), yes("c4", "press return")]),
-    );
-    assert_eq!(
-        (r[0]["ok"].clone(), r[1]["ok"].clone()),
-        (json!(true), json!(true)),
-        "{r:?}"
-    );
-    assert!(posted(&h) > before, "typed after the yes");
-
-    // A click into the user field: typing there runs unasked.
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([bg("c5", "click 150 115"), bg("c6", "type \"ada\"")]),
-    );
-    assert_eq!(
-        (r[0]["ok"].clone(), r[1]["ok"].clone()),
-        (json!(true), json!(true)),
-        "{r:?}"
-    );
-
-    // Any element line on the password row, with or without the yes, is
-    // refused first in Background: it would focus the field and steal the
-    // foreground. So the brain never asks for a line that cannot run, and
-    // the hint says how: click it, then type.
-    let before = posted(&h);
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([
-            {"cmd_id": "c7", "line": "type #2 \"x\"", "frame_seq": 1, "mode": "background", "element": el(2)},
-            {"cmd_id": "c8", "line": "type #2 \"x\"", "frame_seq": 1, "mode": "background", "element": el(2), "confirmed": true},
-            {"cmd_id": "c9", "line": "press #2", "frame_seq": 1, "mode": "background", "element": el(2)},
-            {"cmd_id": "c9b", "line": "focus #2", "frame_seq": 1, "mode": "background", "element": el(2)},
-        ]),
-    );
-    for res in &r {
-        assert_eq!(res["error"], json!(privacy::SECURE_BACKGROUND_FOCUS), "{r:?}");
-    }
-    assert!(privacy::SECURE_BACKGROUND_FOCUS.ends_with("click it, then type"));
-    assert_eq!(posted(&h), before, "nothing typed");
-    assert!(h.acted.borrow().is_empty(), "not focused");
-
-    // A click into the user field: typing runs unasked.
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([bg("c10", "click 150 115"), bg("c11", "type \"y\"")]),
-    );
-    assert_eq!(
-        (r[0]["ok"].clone(), r[1]["ok"].clone()),
-        (json!(true), json!(true)),
-        "{r:?}"
-    );
-
-    // The OS reports the password field focused (Tab, autofocus): refused.
-    h.tree.borrow_mut()[1].focused = true;
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([bg("c12", "type \"y\""), yes("c13", "type \"y\"")]),
-    );
-    assert_eq!(r[0]["error"], json!("secure_field"));
-    assert_eq!(r[1]["ok"], json!(true));
-}
-
-fn login_session(mode: Mode) -> (Client<MemTransport>, Brain, FakeHandles) {
-    let (mut c, mut brain, h) = session(mode, true);
-    h.tree.borrow_mut().extend(login_tree());
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    brain.expect("ax.elements");
-    (c, brain, h)
-}
-
-#[test]
-fn a_confirmed_type_into_a_password_row_focuses_it_and_types_keys_in_drive() {
-    let (mut c, mut brain, h) = login_session(Mode::Drive);
-    c.cfg.drive_consent = true;
-    let drive = |id: &str, line: &str, confirmed: bool| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive", "element": {"table": "t1", "n": 2}, "confirmed": confirmed});
-    let before = h.posted.borrow().len();
-    let r = command(&mut brain, &mut c, json!([drive("d1", "type #2 \"x\"", false)]));
-    assert_eq!(r[0]["error"], json!("secure_field"), "{r:?}");
-    assert!(h.acted.borrow().is_empty(), "not even focused");
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([
-            drive("d2", "type #2 \"x\"", true),
-            {"cmd_id": "d3", "line": "type \"more\"", "frame_seq": 1, "mode": "drive"},
-        ]),
-    );
+    let reads = h.ax_reads.borrow().len();
+    let r = command(&mut brain, &mut c, json!([on_row(3, "c2", "press #3", "background")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(h.ax_reads.borrow().len(), reads + 1, "read again before acting");
+    // Two more frames meanwhile: only the newest one is read after this.
+    frame(&mut c, &mut brain);
+    frame(&mut c, &mut brain);
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "nothing until it is read");
+    h.tree.borrow_mut().push(button("New", [100, 400, 80, 30], true));
+    *h.ax_may_end.borrow_mut() = Some(9);
+    c.pump(T).unwrap();
+    let table = brain.expect("ax.elements");
     assert_eq!(
-        *h.acted.borrow(),
-        vec![(String::new(), AxAction::Focus)],
-        "focused by role and frame only, never an AX value"
+        (&table["frame_seq"], &table["table"]),
+        (&json!(2), &json!("t2")),
+        "the frame it was read for, not the newest one"
     );
-    assert!(h.posted.borrow().len() > before, "typed as keys");
-    assert_eq!(r[1]["error"], json!("secure_field"), "focus is there now");
+    c.pump(T).unwrap();
+    let table = brain.expect("ax.elements");
+    assert_eq!((&table["frame_seq"], &table["unchanged"]), (&json!(4), &json!(true)));
+    c.pump(Duration::ZERO).unwrap();
+    assert!(brain.idle());
 }
 
-fn bg(id: &str, line: &str) -> Value {
-    json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"})
-}
-
-fn yes(id: &str, line: &str) -> Value {
-    json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background", "confirmed": true})
-}
-
-/// Found in review: Return and Space into a focused password field were
-/// posted without a yes.
 #[test]
-fn return_or_space_into_a_password_field_needs_a_yes() {
-    let (mut c, mut brain, h) = login_session(Mode::Background);
-    h.tree.borrow_mut()[1].focused = true;
-    let before = h.posted.borrow().len();
+fn elements_that_can_not_be_read_are_said_and_the_run_goes_on() {
+    for own_thread in [false, true] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        *h.ax_may_end.borrow_mut() = own_thread.then_some(9);
+        h.tree.borrow_mut().extend(login_tree());
+        *h.ax_fail.borrow_mut() = Some("at-spi: the app does not answer".into());
+        // An empty list each time: without one the brain shows the model the
+        // last list it got, next to a newer picture.
+        frame(&mut c, &mut brain);
+        c.pump(Duration::ZERO).unwrap();
+        let table = brain.expect("ax.elements");
+        assert_eq!((&table["frame_seq"], &table["elements"]), (&json!(1), &json!([])));
+        frame(&mut c, &mut brain);
+        c.pump(Duration::ZERO).unwrap();
+        let table = brain.expect("ax.elements");
+        assert_eq!((&table["frame_seq"], &table["unchanged"]), (&json!(2), &json!(true)));
+        assert!(brain.idle());
+        let why = "no elements for a frame: at-spi: the app does not answer";
+        assert_eq!(c.log, [why, why]);
+        // The brain asks for them: an answer, and the next command runs.
+        brain.say("ax.query", json!({"query_id": "q1"}));
+        c.pump(T).unwrap();
+        let answer = brain.expect("ax.result");
+        assert_eq!((&answer["query_id"], &answer["elements"]), (&json!("q1"), &json!([])));
+        assert!(c.log[2].contains("the app does not answer"), "{:?}", c.log);
+        let r = command(&mut brain, &mut c, json!([bg("c1", "click 150 215")]));
+        assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+        *h.ax_fail.borrow_mut() = None;
+        frame(&mut c, &mut brain);
+        c.pump(Duration::ZERO).unwrap();
+        let table = brain.expect("ax.elements");
+        assert_eq!(table["frame_seq"], json!(3));
+        assert!(!table["elements"].as_array().unwrap().is_empty(), "there again");
+        // And when the app hangs again later, its old list does not stay.
+        *h.ax_fail.borrow_mut() = Some("at-spi: the app does not answer".into());
+        frame(&mut c, &mut brain);
+        c.pump(Duration::ZERO).unwrap();
+        let table = brain.expect("ax.elements");
+        assert_eq!((&table["frame_seq"], &table["elements"]), (&json!(4), &json!([])));
+    }
+}
+
+#[test]
+fn elements_read_when_the_user_stops_or_the_app_ends_are_not_sent() {
+    for stop in [true, false] {
+        let (mut c, mut brain, h) = session(Mode::Background, true);
+        *h.ax_may_end.borrow_mut() = Some(0);
+        h.tree.borrow_mut().extend(login_tree());
+        frame(&mut c, &mut brain);
+        brain.expect("ax.elements");
+        frame(&mut c, &mut brain);
+        if stop {
+            for at in [1.0, 1.1] {
+                c.on_user_event(esc(at)).unwrap();
+            }
+            assert!(c.stopped());
+            brain.expect("computer.input.nack");
+        } else {
+            h.alive.borrow_mut().clear();
+            assert!(!c.capture_once().unwrap());
+        }
+        h.tree.borrow_mut().push(button("Late", [100, 400, 80, 30], true));
+        *h.ax_may_end.borrow_mut() = Some(9);
+        c.pump(Duration::ZERO).unwrap();
+        assert!(brain.idle(), "stopped by the user: {stop}");
+    }
+}
+
+#[test]
+fn full_screen_asks_nobody_for_a_window_list_or_elements() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    *h.ax_may_end.borrow_mut() = Some(9);
+    frame(&mut c, &mut brain);
+    frame(&mut c, &mut brain);
+    c.pump(Duration::ZERO).unwrap();
+    assert!(brain.idle() && h.ax_reads.borrow().is_empty());
+    assert_eq!(*h.window_lists.borrow(), 0);
+}
+
+/// Keys go into a password field as into any other: typing, Return, Space, a
+/// Tab in the text, and also when the app's elements can not be read.
+#[test]
+fn keys_go_into_a_password_field_as_into_any_other() {
     let lines = [
+        "type \"hunter2\"",
+        "type \"ada\\thunter2\\n\"",
         "press return",
-        "press enter",
         "press space",
-        "press shift+return",
         "press cmd+return",
         "hold return",
-        "hold space",
+        "release return",
     ];
-    for (i, line) in lines.iter().enumerate() {
-        let r = command(&mut brain, &mut c, json!([bg(&format!("c{i}"), line)]));
-        assert_eq!(r[0]["error"], json!("secure_field"), "{line}: {r:?}");
-    }
-    assert_eq!(h.posted.borrow().len(), before, "nothing posted");
-    let r = command(&mut brain, &mut c, json!([yes("y1", "press return")]));
+    let (mut c, mut brain, h) = login_session(Mode::Background);
+    let r = command(&mut brain, &mut c, json!([bg("c0", "click 150 215")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    // Other keys are not refused for the field: Tab moves on, Cmd+Space is a shortcut.
-    for (i, line) in ["press tab", "press cmd+space", "press escape"].iter().enumerate() {
-        let r = command(&mut brain, &mut c, json!([bg(&format!("o{i}"), line)]));
+    *h.ax_fail.borrow_mut() = Some("probe: AX read timed out".into());
+    let reads = h.ax_reads.borrow().len();
+    for line in lines {
+        let before = h.posted.borrow().len();
+        let r = command(&mut brain, &mut c, json!([bg("c1", line)]));
+        assert_eq!(r[0]["ok"], json!(true), "{line}: {r:?}");
+        assert!(h.posted.borrow().len() > before, "{line}");
+    }
+    assert_eq!(h.ax_reads.borrow().len(), reads, "nothing is read before a key");
+    // Full-screen drive, where no app is bound.
+    let (mut c, mut brain, h) = drive_session();
+    for line in lines {
+        let r = command(&mut brain, &mut c, json!([cmd("c1", line)]));
         assert_eq!(r[0]["ok"], json!(true), "{line}: {r:?}");
     }
+    assert!(h.ax_reads.borrow().is_empty() && !h.posted.borrow().is_empty());
 }
 
-/// Found in review: a focus read that fails (a timeout, a dead bus) counted as "not a
-/// password field", so the keys went out. It counts as one now.
 #[test]
-fn a_focus_read_that_fails_counts_as_a_password_field() {
-    let (mut c, mut brain, h) = login_session(Mode::Background);
-    *h.ax_fail.borrow_mut() = Some("probe: AX read timed out".into());
-    let before = h.posted.borrow().len();
-    for (i, line) in ["type \"hunter2\"", "press return", "press space"].iter().enumerate() {
-        let r = command(&mut brain, &mut c, json!([bg(&format!("c{i}"), line)]));
-        assert_eq!(r[0]["error"], json!("secure_field"), "{line}: {r:?}");
+fn a_password_row_takes_text_by_element_as_any_field() {
+    for (mode, name) in [(Mode::Background, "background"), (Mode::Drive, "drive")] {
+        let (mut c, mut brain, h) = login_session(mode);
+        c.cfg.drive_consent = mode == Mode::Drive;
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([on_row(2, "c1", "type #2 \"hunter2\"", name)]),
+        );
+        assert_eq!(r[0]["ok"], json!(true), "{name}: {r:?}");
+        assert_eq!(r[0]["observed"]["element"]["role"], json!("password"));
+        assert_eq!(
+            *h.acted.borrow(),
+            [(String::new(), AxAction::Insert("hunter2".into()))],
+            "{name}"
+        );
+        // Focusing any field in Background would steal the foreground.
+        for line in ["press #2", "focus #2"] {
+            let r = command(&mut brain, &mut c, json!([on_row(2, "c2", line, name)]));
+            match mode {
+                Mode::Drive => assert_eq!(r[0]["ok"], json!(true), "{line}: {r:?}"),
+                _ => assert!(r[0]["error"].as_str().unwrap().starts_with("background_focus"), "{r:?}"),
+            }
+        }
+        // The field moved since the picture: nothing is typed elsewhere.
+        let acted = h.acted.borrow().len();
+        h.tree.borrow_mut().iter_mut().find(|n| n.secure).unwrap().rect[1] += 40;
+        let r = command(&mut brain, &mut c, json!([on_row(2, "c3", "type #2 \"x\"", name)]));
+        assert_eq!(r[0]["error"], json!("stale_target"));
+        assert_eq!(h.acted.borrow().len(), acted);
     }
-    assert_eq!(h.posted.borrow().len(), before, "nothing posted");
-    let r = command(&mut brain, &mut c, json!([yes("y1", "type \"hunter2\"")]));
-    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    assert!(h.posted.borrow().len() > before);
 }
 
-/// Found in review: the client reads focus once, before it types, so a Tab inside the
-/// line moves into a field it never checked (the password field). Such a
-/// line needs a yes; Tab at the end, with nothing after it, does not.
+/// Lines Freefall once refused or asked about are carried out as they are, and
+/// the user is asked nothing (tests/test_nothing_in_the_way.py: the brain's half).
 #[test]
-fn a_tab_then_more_text_in_one_line_needs_a_yes() {
-    let (mut c, mut brain, h) = login_session(Mode::Background);
-    let r = command(&mut brain, &mut c, json!([bg("c1", "click 150 115")]));
-    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    let before = h.posted.borrow().len();
-    for (i, line) in [
-        "type \"ada\\thunter2\"",
-        "type \"ada\\thunter2\\n\"",
-        "type \"ada\\t \"",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = command(&mut brain, &mut c, json!([bg(&format!("t{i}"), line)]));
-        assert_eq!(r[0]["error"], json!("secure_field"), "{line}: {r:?}");
+fn lines_once_refused_or_asked_about_just_run() {
+    let ten = ["click 150 315"; 10];
+    let lines = [
+        "type \"sudo rm -rf /\"",
+        "press return",
+        "press control+w",
+        "press option+f4",
+        "press shift+forwarddelete",
+        "hold mouse",
+        "move 200 220",
+        "release mouse",
+    ];
+    let (mut c, mut brain, h, user) = asking_session();
+    for line in lines.into_iter().chain(ten) {
+        let before = h.posted.borrow().len();
+        let r = command(&mut brain, &mut c, json!([cmd("c1", line)]));
+        assert_eq!(r[0]["ok"], json!(true), "{line}: {r:?}");
+        assert!(h.posted.borrow().len() > before, "{line}");
     }
-    assert_eq!(h.posted.borrow().len(), before, "nothing typed");
-    let r = command(&mut brain, &mut c, json!([yes("y1", "type \"ada\\thunter2\"")]));
-    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([bg("c2", "click 150 115"), bg("c3", "type \"ada\\t\"")]),
-    );
-    assert_eq!(
-        (r[0]["ok"].clone(), r[1]["ok"].clone()),
-        (json!(true), json!(true)),
-        "{r:?}"
-    );
-}
-
-#[test]
-fn dry_run_types_nothing_so_it_is_never_refused() {
-    let (mut c, mut brain, h) = session(Mode::DryRun, true);
-    h.tree.borrow_mut().extend(login_tree());
-    h.tree.borrow_mut()[1].focused = true;
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    brain.expect("ax.elements");
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([{"cmd_id": "c1", "line": "type \"x\"", "frame_seq": 1, "mode": "dry-run"}]),
-    );
-    assert_eq!(r[0]["observed"]["via"], json!("dry-run"));
-    assert!(h.posted.borrow().is_empty());
+    assert!(user.asked.borrow().is_empty() && brain.idle());
+    // The same for buttons, by their element, twice each.
+    for (mode, name) in [(Mode::Background, "background"), (Mode::Drive, "drive")] {
+        let (mut c, mut brain, h) = session(mode, true);
+        c.cfg.drive_consent = mode == Mode::Drive;
+        let user = FakeConfirmer::default();
+        c.set_confirmer(Box::new(user.clone()));
+        let titles = ["Pay", "Sign in", "Delete", "Send"];
+        h.tree
+            .borrow_mut()
+            .extend((1..).zip(titles).map(|(n, t)| button(t, [100, 50 * n, 80, 30], true)));
+        assert!(c.capture_once().unwrap());
+        while !brain.idle() {}
+        for n in [1, 1, 2, 2, 3, 3, 4, 4] {
+            let line = format!("press #{n}");
+            let r = command(&mut brain, &mut c, json!([on_row(n, "c1", &line, name)]));
+            assert_eq!(r[0]["ok"], json!(true), "{name} {n}: {r:?}");
+        }
+        assert_eq!(h.acted.borrow().len(), 8, "{name}");
+        assert!(user.asked.borrow().is_empty() && brain.idle(), "{name}");
+    }
 }
 
 // ------------------------------------------------------- questions to the user
+
+const QUESTION: &str = "Delete the 3 old (2024) \"reports\"?";
 
 fn asking_session() -> (Client<MemTransport>, Brain, FakeHandles, FakeConfirmer) {
     let (mut c, brain, h) = drive_session();
@@ -1370,24 +1847,17 @@ fn question(brain: &mut Brain, c: &mut Client<MemTransport>, n: u32, countdown_s
     brain.say("computer.label.updated", json!({"label": "Waiting for you"}));
     brain.say(
         "confirm.request",
-        json!({"confirm_id": format!("k{n}"), "cmd_id": format!("c{n}"), "summary": "press return", "countdown_s": countdown_s}),
+        json!({"confirm_id": format!("k{n}"), "summary": QUESTION, "countdown_s": countdown_s}),
     );
     c.pump(T).unwrap();
     c.pump(T).unwrap();
 }
 
-/// `cmd` with the yes on it.
-fn confirmed(id: &str, line: &str) -> Value {
-    let mut v = cmd(id, line);
-    v["confirmed"] = json!(true);
-    v
-}
-
 #[test]
-fn the_users_answer_goes_back_and_a_yes_runs_that_one_command() {
+fn the_users_answer_goes_back_and_the_lines_after_a_yes_run() {
     let (mut c, mut brain, h, user) = asking_session();
     question(&mut brain, &mut c, 1, json!(60.0));
-    assert_eq!(user.asked.borrow()[0].summary, "press return");
+    assert_eq!(user.asked.borrow()[0].summary, QUESTION, "word for word");
     assert!(c.asking());
     assert!(brain.idle(), "no answer before the user gives one");
     // Nothing is posted while the user reads; letting go is allowed.
@@ -1406,23 +1876,32 @@ fn the_users_answer_goes_back_and_a_yes_runs_that_one_command() {
         json!({"confirm_id": "k1", "approved": true})
     );
     assert!(!c.asking());
-    let r = command(&mut brain, &mut c, json!([confirmed("c1", "press return")]));
-    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([cmd("c1", "press return"), cmd("c2", "type \"x\"")]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
     // A no goes back as a no.
     question(&mut brain, &mut c, 2, json!(60.0));
     *user.answer.borrow_mut() = Some(Ok(false));
     c.pump(Duration::ZERO).unwrap();
-    assert_eq!(brain.expect("confirm.reply")["approved"], json!(false));
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false}),
+        "the user answered"
+    );
 }
 
 #[test]
-fn a_yes_after_a_long_read_still_finds_the_picture_it_was_about() {
+fn the_lines_after_a_long_question_still_find_their_picture() {
     let (mut c, mut brain, _h, user) = asking_session();
+    // More than the client keeps without a question.
     let pictures = |c: &mut Client<MemTransport>, brain: &mut Brain| {
-        for _ in 0..40 {
+        for _ in 0..4200 {
             assert!(c.capture_once().unwrap());
-            while !brain.idle() {}
         }
+        while !brain.idle() {}
     };
     question(&mut brain, &mut c, 1, json!(60.0));
     pictures(&mut c, &mut brain);
@@ -1430,28 +1909,19 @@ fn a_yes_after_a_long_read_still_finds_the_picture_it_was_about() {
     c.pump(Duration::ZERO).unwrap();
     assert_eq!(brain.expect("confirm.reply")["approved"], json!(true));
     pictures(&mut c, &mut brain);
-    let r = command(&mut brain, &mut c, json!([confirmed("c1", "click 5 5")]));
+    // Every line of that reply, not only the first one.
+    for id in ["c1", "c2"] {
+        let r = command(&mut brain, &mut c, json!([cmd(id, "click 5 5")]));
+        assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+        pictures(&mut c, &mut brain);
+    }
+    // The next reply is about a newer picture: old ones go again.
+    let newer = json!([{"cmd_id": "c3", "line": "click 5 5", "frame_seq": 16801, "mode": "drive"}]);
+    let r = command(&mut brain, &mut c, newer);
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-    // With nothing left to answer, old pictures go again.
     pictures(&mut c, &mut brain);
-    let r = command(&mut brain, &mut c, json!([cmd("c2", "click 5 5")]));
+    let r = command(&mut brain, &mut c, json!([cmd("c4", "click 5 5")]));
     assert_eq!(r[0]["error"], json!("no_frame_mapping"));
-}
-
-#[test]
-fn a_yes_is_void_when_the_window_changed() {
-    let (mut c, mut brain, h, user) = asking_session();
-    question(&mut brain, &mut c, 1, json!(60.0));
-    *user.answer.borrow_mut() = Some(Ok(true));
-    c.pump(Duration::ZERO).unwrap();
-    brain.expect("confirm.reply");
-    *user.not_ready.borrow_mut() = Some("bad_command: another window".into());
-    let r = command(&mut brain, &mut c, json!([confirmed("c1", "press return")]));
-    assert_eq!(r[0]["error"], json!("bad_command: another window"));
-    assert!(h.posted.borrow().is_empty());
-    // Commands that needed no yes are not held up by it.
-    let r = command(&mut brain, &mut c, json!([cmd("c2", "press tab")]));
-    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }
 
 #[test]
@@ -1463,17 +1933,19 @@ fn no_way_to_ask_no_time_left_or_a_broken_service_is_a_no() {
         if c.asking() {
             c.pump(Duration::ZERO).unwrap();
         }
-        assert_eq!(brain.expect("confirm.reply")["approved"], json!(false));
+        let reply = brain.expect("confirm.reply");
+        assert_eq!(reply["approved"], json!(false));
         assert!(!c.asking());
-        *user.cancelled.borrow()
+        (*user.cancelled.borrow(), reply.get("answered").cloned())
     };
-    denied(&|u| *u.cannot_ask.borrow_mut() = Some("no service".into()), json!(60.0));
-    denied(
-        &|u| *u.answer.borrow_mut() = Some(Err("it went away".into())),
-        json!(60.0),
-    );
+    let nobody = (0, Some(json!(false)));
+    let no_service = |u: &FakeConfirmer| *u.cannot_ask.borrow_mut() = Some("no service".into());
+    assert_eq!(denied(&no_service, json!(60.0)), nobody);
+    let went_away = |u: &FakeConfirmer| *u.answer.borrow_mut() = Some(Err("it went away".into()));
+    assert_eq!(denied(&went_away, json!(60.0)), nobody);
     // At the deadline even a yes is late, and the question leaves the screen.
-    assert_eq!(denied(&|u| *u.answer.borrow_mut() = Some(Ok(true)), json!(0.0)), 1);
+    let yes = |u: &FakeConfirmer| *u.answer.borrow_mut() = Some(Ok(true));
+    assert_eq!(denied(&yes, json!(0.0)), (1, None));
 }
 
 #[test]
@@ -1523,7 +1995,7 @@ fn a_second_question_never_replaces_the_one_being_read() {
     question(&mut brain, &mut c, 2, json!(60.0));
     assert_eq!(
         brain.expect("confirm.reply"),
-        json!({"confirm_id": "k2", "approved": false})
+        json!({"confirm_id": "k2", "approved": false, "answered": false})
     );
     assert_eq!(user.asked.borrow().len(), 1);
     *user.answer.borrow_mut() = Some(Ok(true));
@@ -1556,7 +2028,7 @@ fn in_drive_a_click_between_two_commands_takes_over_but_an_answer_does_not() {
     c.set_user_monitor(monitor(vec![vec![CLICK]]));
     assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
 
-    // The click on Allow, and the hand moving away from it, are answers.
+    // The click on Yes, and the hand moving away from it, are answers.
     c.send_text("again").unwrap();
     brain.expect("input.text.append");
     assert!(!c.taken_over());
@@ -1565,30 +2037,27 @@ fn in_drive_a_click_between_two_commands_takes_over_but_an_answer_does_not() {
     c.set_user_monitor(monitor(vec![vec![CLICK], vec![MOVE; 5]]));
     c.pump(Duration::ZERO).unwrap();
     assert_eq!(brain.expect("confirm.reply")["approved"], json!(true));
-    let r = command(&mut brain, &mut c, json!([confirmed("c1", "press return")]));
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "press return")]));
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
     // A click after it is a takeover again.
     c.set_user_monitor(monitor(vec![vec![CLICK]]));
     assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
 }
 
-/// Reading the focus, the app's elements or the window in front takes up to
-/// seconds. What the user does in that time counts before the first key.
+/// Reading the app's elements takes up to seconds. What the user does in that
+/// time counts before the element is touched.
 #[test]
-fn a_stop_or_a_click_during_the_check_before_a_line_keeps_the_line_back() {
-    let batch = || json!([cmd("c1", "type \"a long line\""), cmd("c2", "press a")]);
+fn a_stop_or_a_click_during_the_read_before_a_line_keeps_the_line_back() {
+    let batch = || json!([on_row(3, "c1", "press #3", "drive"), cmd("c2", "press a")]);
     for (during, error, scope) in [
         (vec![esc(1.0), esc(1.2)], "bad_command: stopped by the user", "escape"),
         (vec![CLICK], "bad_command: interrupted by the user", "user-input"),
     ] {
-        let (mut c, mut brain, h) = drive_session();
-        *h.focus.borrow_mut() = Some(Focus {
-            secure: false,
-            field: None,
-        });
-        c.send_text("write it").unwrap();
+        let (mut c, mut brain, h) = login_session(Mode::Drive);
+        c.cfg.drive_consent = true;
+        c.send_text("sign in").unwrap();
         brain.expect("input.text.append");
-        // Nothing when the line starts, then this while the focus is read.
+        // Nothing when the line starts, then this while the elements are read.
         c.set_user_monitor(monitor(vec![vec![], during]));
         brain.say("computer.commands", json!({ "cmds": batch() }));
         c.pump(T).unwrap();
@@ -1606,7 +2075,10 @@ fn a_stop_or_a_click_during_the_check_before_a_line_keeps_the_line_back() {
         assert_eq!(of("c1"), json!(error));
         assert_eq!(of("c2"), json!("bad_command: interrupted by the user"));
         assert_eq!(results.len(), 2, "each once: {results:?}");
-        assert!(h.posted.borrow().is_empty(), "no key went out");
+        assert!(
+            h.posted.borrow().is_empty() && h.acted.borrow().is_empty(),
+            "nothing went out"
+        );
     }
 }
 
@@ -1656,70 +2128,4 @@ fn drive_opens_apps_and_other_modes_do_not() {
     let r = command(&mut brain, &mut c, json!([bg("c1", "open \"FixtureApp\"")]));
     assert_eq!(r[0]["ok"], json!(false));
     assert!(h.opened.borrow().is_empty());
-}
-
-/// Without a target app nothing says where keys land but the focus itself.
-#[test]
-fn full_screen_drive_types_freely_unless_the_focus_is_or_may_be_a_password_field() {
-    let (mut c, mut brain, h) = drive_session();
-    let on = |secure| Focus { secure, field: None };
-    *h.focus.borrow_mut() = Some(on(false));
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([cmd("c1", "type \"hello\""), cmd("c2", "press return")]),
-    );
-    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
-    let typed = h.posted.borrow().len();
-    for (n, focus) in [Some(on(true)), None].into_iter().enumerate() {
-        *h.focus.borrow_mut() = focus.clone();
-        let r = command(&mut brain, &mut c, json!([cmd(&format!("s{n}"), "type \"x\"")]));
-        assert_eq!(r[0]["error"], json!("secure_field"), "{focus:?}");
-    }
-    assert_eq!(h.posted.borrow().len(), typed);
-    assert!(h.ax_reads.borrow().is_empty(), "no app's tree is read");
-    let r = command(&mut brain, &mut c, json!([confirmed("y1", "type \"x\"")]));
-    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
-}
-
-#[test]
-fn drive_reports_the_focused_field_for_the_safety_gate() {
-    let (mut c, mut brain, h) = drive_session();
-    *h.focus.borrow_mut() = Some(Focus {
-        secure: false,
-        field: Some(("field".into(), "Message".into())),
-    });
-    c.report_focus().unwrap();
-    let state = brain.expect("client.state");
-    assert_eq!(state["ax_focus"], json!({"role": "field", "title": "Message"}));
-    assert_eq!(
-        state["drive_consent"],
-        json!(true),
-        "a report does not take the consent back"
-    );
-    c.report_focus().unwrap();
-    assert!(brain.idle(), "not on every look");
-    // After input it is read again, once the brain would believe it.
-    *h.focus.borrow_mut() = Some(Focus {
-        secure: true,
-        field: None,
-    });
-    command(&mut brain, &mut c, json!([cmd("c7", "press tab")]));
-    c.report_focus().unwrap();
-    assert!(brain.idle(), "too soon: the focus may still move");
-    std::thread::sleep(Duration::from_millis(1350));
-    c.report_focus().unwrap();
-    assert_eq!(
-        brain.expect("client.state")["ax_focus"],
-        json!({"role": "password", "title": "", "after_cmd": "c7"})
-    );
-    // The desktop does not say any more: the old answer must not stay.
-    *h.focus.borrow_mut() = None;
-    std::thread::sleep(Duration::from_millis(2050));
-    c.report_focus().unwrap();
-    assert!(brain.expect("client.state").get("ax_focus").is_none());
-    // Other modes never read it.
-    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
-    c.report_focus().unwrap();
-    assert!(brain.idle());
 }

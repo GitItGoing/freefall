@@ -4,8 +4,7 @@
 the session's target app or the frontmost app the client reports, and never
 in any other app. Notes are the user's own words, kept in one owner-only JSON
 file in the data folder (~/.freefall/app-notes.json). They are capped so they
-cannot crowd the prompt, and they never change the safety rules: the prompt
-says so, and the gate, confirmations and modes do not read them at all.
+cannot crowd the prompt, and the modes do not read them at all.
 """
 
 from __future__ import annotations

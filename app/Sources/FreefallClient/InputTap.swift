@@ -12,6 +12,8 @@ public final class UserInputTap {
     public var onEscape: (() -> Void)?
     /// Whether the session is planning or running a command the user can interrupt.
     public var agentBusy: () -> Bool = { false }
+    /// The pointer still moves away from the answer the user just clicked.
+    public var ignoresMotion: () -> Bool = { false }
     public private(set) var arbiter = InputArbiter()
     public private(set) var error: String?
     let clock: SessionClock
@@ -71,6 +73,7 @@ public final class UserInputTap {
     @discardableResult
     public func handle(_ input: ObservedInput) -> InputArbiter.Decision {
         if input.kind == .keyDown, input.keyCode == 53, !input.isOurs { onEscape?() }
+        if input.kind == .mouseMove, ignoresMotion() { return .ignore }
         let d = arbiter.observe(input, agentBusy: agentBusy())
         if d != .ignore { onDecision?(d, input) }
         return d

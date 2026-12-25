@@ -53,21 +53,13 @@ def test_model_error_reaches_the_user_history_and_log(monkeypatch, capsys):
         (RunResult("max_turns", turns=6), "Stopped after 6 turns without finishing"),
         (RunResult("timeout"), "Task exceeded its time limit"),
         (RunResult("max_turns", turns=1), "Stopped after 1 turn without finishing"),
-        (
-            RunResult("stuck", error="the same actions ran 3 turns in a row without finishing: click 746 519"),
-            "Stopped: the same actions kept repeating without progress",
-        ),
-        (
-            RunResult("unverified", summary="opened Mail", error="model said done but step_done p=0.20 < 0.5"),
-            "Task ended without verification: model said done but step_done p=0.20 < 0.5",
-        ),
+        (RunResult("stopped", summary="Esc pressed twice"), "Task stopped: Esc pressed twice"),
     ],
 )
 def test_each_status_has_its_own_message(result, message):
     errors, notes, _ = finish(result)
     assert errors == [{"code": result.status, "message": message}]
-    # An unverified run keeps the model's claim in History, marked as unverified.
-    assert notes == (["Not verified: opened Mail"] if result.status == "unverified" else [message])
+    assert notes == [message]
 
 
 def test_unexpected_exception_is_named_not_hidden(capsys):
@@ -107,9 +99,9 @@ def test_message_is_bounded():
     assert len(failure_message(RunResult("error", error="x" * 2000))) == 300
 
 
-def test_model_failure_names_the_model_not_verification(capsys):
+def test_model_failure_names_the_model(capsys):
     # A provider error (bad key, rate limit, network, unreadable reply) says
-    # the model call failed and why; never "without verification".
+    # the model call failed and why.
     result = RunResult("error", error="HTTP 429 from api.openai.com: Rate limit reached (rate_limit_exceeded)")
     result.failed_model = "openai:gpt-6-luna"
     errors, notes, state = finish(result)
@@ -124,16 +116,6 @@ def test_model_failure_names_the_model_not_verification(capsys):
 def test_multiline_error_is_one_line():
     message = failure_message(RunResult("error", error="HTTP 500\n<html>\n  oops"))
     assert message == "Task failed: HTTP 500 <html> oops"
-
-
-@pytest.mark.parametrize("line", ['type "private note"', 'type #3 "private note"', 'type "truncated'])
-def test_stuck_never_repeats_typed_text(line, capsys):
-    # The repeat guard quotes the repeated lines; typed text stays out of the
-    # overlay, History and brain.log (from public #276 by 5aranx).
-    result = RunResult("stuck", summary=line, error=f"skipped a third attempt at the same actions: click 10 10; {line}")
-    errors, notes, _ = finish(result)
-    for text in (errors[0]["message"], notes[0], capsys.readouterr().err):
-        assert "private note" not in text and "truncated" not in text
 
 
 def test_timeout_is_logged(capsys):

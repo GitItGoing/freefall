@@ -488,18 +488,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "freefall-gate"
-version = "0.3.1"
-dependencies = [
- "fancy-regex",
- "freefall-lines",
- "freefall-pycompat",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "freefall-lines"
 version = "0.3.1"
 dependencies = [

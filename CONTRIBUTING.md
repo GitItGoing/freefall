@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. A few rules keep this project safe to run on people's machines.
+Thanks for helping. A few rules for working on this project.
 
 ## Setup
 
@@ -64,11 +64,50 @@ off for a debugger. Coverage (`make ci-python`) makes tests slower and CI
 runners are slower still, so mark any test that takes over 40 s under
 `make ci-python` (`--durations=40` lists them). On Windows each asyncio event loop opens
 two loopback TCP ports, which stay taken for minutes after the loop closes:
-in a test that makes many calls, share one loop (`asyncio.Runner`, as in
-`tests/test_gate_always_ask.py`) rather than an `asyncio.run` per call.
+in a test that makes many calls, share one loop (`asyncio.Runner`) rather
+than an `asyncio.run` per call.
 `tests/conftest.py` also makes those ports close at once on Windows
 (`tests/loopback_pairs.py`).
 
+## Speed and correctness without the model
+
+`scripts/replay_model.py` records the model's answers in one real run and plays
+them back as often as you like, without the model and without cost:
+
+```bash
+.venv/bin/python scripts/replay_model.py record anthropic .scratch/run.jsonl   # one real run
+.venv/bin/python scripts/replay_model.py replay .scratch/run.jsonl --save .scratch/before.json
+.venv/bin/python scripts/replay_model.py replay .scratch/run.jsonl --compare .scratch/before.json
+```
+
+Each prints the `FREEFALL_..._BASE_URL` to start Freefall with; Ctrl+C after the
+run shows the report: total time, the model's share, and Freefall's own time per
+step. Replay from the same screen, with the same task and model name. The
+picture in each request is compared, and the replay stops at the first step
+where the screen clearly differs (`--go-on` goes on). A small difference, such
+as one line of text, is not noticed, so look at the result in the app too.
+`--fast` leaves out the model's thinking time. Freefall itself can wait longer
+per step then, so compare `--fast` only with `--fast`; its screen check is also
+looser and can miss another page of much the same look. Problems are also kept
+in `.scratch/replay_model.log`.
+
+- **A recording is private.** It holds what the model typed and small grey
+  pictures of the screen. Keep it in `.scratch/`, which git ignores.
+- While recording, the screen still goes to the model's real address, also when
+  Freefall says that all stays on this computer because it only sees 127.0.0.1.
+- A replay needs no real key, but some providers want one set:
+  `ANTHROPIC_API_KEY=replay` will do.
+- `bedrock` and `vertex` need `--to`, for example
+  `https://bedrock-runtime.us-east-1.amazonaws.com` or
+  `https://aiplatform.googleapis.com/v1`. Record Bedrock with
+  `AWS_BEARER_TOKEN_BEDROCK`: a request signed with AWS keys is refused, because
+  the signature covers the address.
+- After the first full screenshot, Freefall sends only what changed, and only
+  full screenshots are compared. For a check on every step, record and replay
+  with `FREEFALL_PICTURES=full`.
+- Only requests to that one address are recorded. Set `FREEFALL_DECIDER=local` if
+  your decision model is another company's. Live mode, OpenAI Realtime and the
+  ChatGPT plan do not use plain HTTP requests and cannot be recorded.
 
 ## How we review contributions
 
@@ -86,17 +125,17 @@ changes, so every change goes through the same steps:
   real screen or input), and the security checks above (secret scan on the
   full history, known-vulnerability audit of every pinned dependency,
   license and source checks, workflow policy).
-- **The safety gate holds.** It asks before sending a
-  message or email, deleting, purchases and payments, and entering
-  credentials. No answer within 60 s means no, a client with no screen
-  answers no unless told otherwise, and Space or Return asks when Freefall
-  cannot tell what it would press. Quitting an app or closing a window or
-  tab asks even with confirmations off. Details: [SECURITY.md](SECURITY.md).
+- **No filters, no questions of our own.** Freefall runs what the model
+  writes. A change must not add a rule, word list, second model or question
+  that comes between a line and its action. The only question is the one the
+  model asks with `pu(question)`. Checks that an action can land (a stale
+  element, an app that is gone, a key the user holds) are fine. Details:
+  [SECURITY.md](SECURITY.md).
 
 ## Rules
 
 1. **Tests stay offline.** No network, no real screen injection. Use `providers/fake.py`, `decide/fake.py`, `httpx.MockTransport` and synthetic frames.
-2. **Dry-run stays the default.** Anything that injects input must go through `act/executor.py`, the safety gate and the kill switch.
+2. **Dry-run stays the default.** Anything that injects input must go through `act/executor.py` and the kill switch.
 3. **No vendor SDKs.** Provider adapters use httpx directly and follow `providers/base.py` (`create(model, config)`, set `self.timing`, never put keys in errors).
 4. **No remote telemetry or analytics,** ever. Local JSONL only.
 5. **Pin exact versions** for any new dependency and explain why it is needed.

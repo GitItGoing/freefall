@@ -63,7 +63,7 @@ import Testing
 
     /// A popover, menu or sheet is walked from its own entry, not from its
     /// window. It still carries the text of the dialog it sits in, so the
-    /// gate keeps asking before "OK" in "Delete account? This cannot be undone."
+    /// model reads "OK" as part of "Delete account? This cannot be undone."
     @Test func aPopoverInADialogWindowKeepsTheDialogText() {
         let app = FakeNode("AXApplication")
         let dialog = app.add(FakeNode("AXWindow", subrole: "AXDialog", title: "Delete account?"))

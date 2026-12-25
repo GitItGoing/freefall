@@ -151,23 +151,13 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
-    /// Keys refused before they are posted; `message` is the outcome's error.
-    struct RefusedKeys: Error { let message: String }
-    static let sessionChordRefused = "bad_command: system chord (lock, log out or Force Quit) is never sent"
+    /// A chord that leaves the locked app, stopped before it is posted.
+    struct RefusedKeys: Error {}
     static let appOnlyChordRefused = "bad_command: system shortcut (app search, app switcher, screenshot, Dock, "
         + "VoiceOver or a focus key) is not sent while keys go only to the shared app"
-    static let modifiedTypeRefused = "bad_command: text is not typed while cmd or control is held (it would run "
-        + "shortcuts); release them first"
-    /// Chords loginwindow handles even when posted to one process (control+cmd+q
-    /// posted to one pid locked a Mac): refused in every acting mode.
-    static let sessionChords: [Set<String>] = [
-        ["control", "cmd", "q"], ["cmd", "shift", "q"], ["cmd", "option", "shift", "q"],
-        ["cmd", "option", "escape"], ["cmd", "option", "shift", "escape"],
-    ]
-    /// System shortcuts refused where keys go only to the shared app (Private
-    /// Drive, Background), whether or not posting to a process reaches the
-    /// system: app search, the app switcher, screenshots, the Dock, VoiceOver
-    /// and the keyboard focus keys (menu bar, Dock, status menus).
+    /// System shortcuts that leave the one app the user chose (Private mode):
+    /// app search, the app switcher, screenshots, the Dock, VoiceOver and the
+    /// keyboard focus keys (menu bar, Dock, status menus).
     static let appOnlyChords: [Set<String>] = [
         ["cmd", "space"], ["cmd", "option", "space"], ["cmd", "tab"], ["cmd", "shift", "tab"],
         ["cmd", "option", "d"], ["cmd", "f5"], ["cmd", "option", "f5"],
@@ -182,18 +172,10 @@ public final class Executor {
             return base == "fn" || base == "globe" ? nil : base
         })
     }
-    /// Why these keys down together are never sent, or nil.
-    static func refusedChord(_ keys: [String], appOnly: Bool) -> String? {
-        let set = chordKeys(keys)
-        if sessionChords.contains(set) { return sessionChordRefused }
-        return appOnly && appOnlyChords.contains(set) ? appOnlyChordRefused : nil
-    }
-    static func isSessionChord(_ keys: [String]) -> Bool { sessionChords.contains(chordKeys(keys)) }
-    /// Keys go only to the shared app: Private Drive and Background.
-    var keysStayInApp: Bool { mode == .background || (mode == .drive && targetApp != nil && restrictClicksToTarget) }
-    /// cmd or control is down, so typed text would run shortcuts.
-    var shortcutModifierHeld: Bool { !Self.chordKeys(held.keys).isDisjoint(with: ["cmd", "control"]) }
-    static let shortcutFlags = (Keys.modifierFlags["cmd"] ?? 0) | (Keys.modifierFlags["control"] ?? 0)
+    /// Private mode: the session acts only in the app the user chose.
+    var lockedToApp: Bool { targetApp != nil && restrictClicksToTarget }
+    /// These keys down together would leave the app the session is locked to.
+    func leavesLockedApp(_ keys: [String]) -> Bool { lockedToApp && Self.appOnlyChords.contains(Self.chordKeys(keys)) }
     /// Private Drive: the shared app's pid once keys went to it.
     private(set) var keyPID: pid_t?
     static func isKey(_ e: OSEvent) -> Bool { e.kind == .keyDown || e.kind == .keyUp || e.kind == .unicode }
@@ -252,9 +234,7 @@ public final class Executor {
     /// the confirmation pill.
     var injected = InjectedInput.shared
 
-    /// `confirmed`: the user said yes to this line (`WireCommand.confirmed`).
-    /// Without it, typing into a password field is refused (`secure_field`).
-    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false) -> ExecOutcome {
+    public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -263,23 +243,13 @@ public final class Executor {
         if mode == .guide && !cmd.isGuideSafe {
             return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")
         }
-        // Lock, log out and Force Quit chords: never, whatever the mode or the
-        // path (AX, pid or HID), including keys held earlier. Where keys go only
-        // to the shared app, no system shortcut either. Text typed while cmd or
-        // control is held would be shortcuts too.
-        if mode != .dryRun && mode != .guide {
-            if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
-                return ExecOutcome(ok: false, error: why, via: "none")
-            }
-            if case .type = cmd, shortcutModifierHeld {
-                return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
-            }
+        // Private mode: no system shortcut that leaves the shared app,
+        // whatever the path (AX, pid or HID), including keys held earlier.
+        if mode == .background || mode == .drive, case .press(let keys) = cmd, leavesLockedApp(held.keys + keys) {
+            return ExecOutcome(ok: false, error: Self.appOnlyChordRefused, via: "none")
         }
         if cmd.element != nil {  // only executeElement acts on table ids
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
-        }
-        if !confirmed, mode == .background || mode == .drive, Self.goesToFocusedField(cmd), typesIntoSecureField() {
-            return Self.secureFieldRefusal
         }
         if case .open(let name) = cmd { return open(name) }
         // The picture travels with the wire command; the session calls copyPicture.
@@ -358,8 +328,8 @@ public final class Executor {
                 // Keys stop only on the pid path, so what went out went to the pid.
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
                                    postedAt: t, planned: planned, cursor: cursor)
-            } catch let refused as RefusedKeys {
-                return ExecOutcome(ok: false, error: refused.message, via: "none", planned: planned, cursor: cursor)
+            } catch is RefusedKeys {
+                return ExecOutcome(ok: false, error: Self.appOnlyChordRefused, via: "none", planned: planned, cursor: cursor)
             } catch {
                 return ExecOutcome(ok: false, error: "\(error)", via: "hid-events", planned: planned, cursor: cursor)
             }
@@ -380,15 +350,9 @@ public final class Executor {
         do {
             for e in evs {
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
-                // Lock, log out and Force Quit chords reach loginwindow even when
-                // posted to one process: never, in any acting mode, however the
-                // keys were held. Nor system shortcuts where keys stay in the
-                // app, nor text while cmd or control is down.
-                if e.kind == .keyDown, let key = e.key, let why = Self.refusedChord(held.keys + [key], appOnly: keysStayInApp) {
-                    throw RefusedKeys(message: why)
-                }
-                if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
-                    throw RefusedKeys(message: Self.modifiedTypeRefused)
+                // The same for a chord built from `hold` lines.
+                if e.kind == .keyDown, let key = e.key, leavesLockedApp(held.keys + [key]) {
+                    throw RefusedKeys()
                 }
                 try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
                 if e.kind != .sleep { postedCount += 1 }
@@ -471,8 +435,8 @@ public final class Executor {
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
-        } catch let refused as RefusedKeys {
-            return fail(refused.message)
+        } catch is RefusedKeys {
+            return fail(Self.appOnlyChordRefused)
         } catch {
             return fail("\(error)")
         }
@@ -694,8 +658,8 @@ public final class Executor {
 
     // MARK: - open "name"
 
-    /// Name -> app or folder on this Mac (OpenTarget), else a running app by
-    /// name or bundle id. Replaceable in tests.
+    /// Name -> app, folder or file on this Mac (OpenTarget), else a running app
+    /// by name or bundle id. Replaceable in tests.
     public var resolveOpen: (String) -> OpenTarget? = { name in
         let fm = FileManager.default
         let isFolder: (String) -> Bool = { p in
@@ -703,14 +667,15 @@ public final class Executor {
             return fm.fileExists(atPath: p, isDirectory: &dir) && dir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: p)
         }
         if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
-                                      list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
+                                      exists: { fm.fileExists(atPath: $0) }, list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
             return t
         }
         if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
         return ApplicationNames.installed(name)
     }
 
-    /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
+    /// Opens the app, the link or file (NSWorkspace, as one URL, never through
+    /// a shell) or the folder (in Finder). `activate`:
     /// bring it forward (drive); background opens without taking focus.
     /// Returns an error string or nil. Replaceable in tests.
     public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
@@ -753,7 +718,7 @@ public final class Executor {
     public var targetBrowser: () -> URL? = { nil }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-    /// With a target app, `open` may only bring that app forward.
+    /// Private mode: `open` may only bring the shared app forward.
     func isTargetApp(_ path: String) -> Bool {
         guard let t = targetApp?.lowercased() else { return true }
         let url = URL(fileURLWithPath: path).standardizedFileURL
@@ -764,42 +729,30 @@ public final class Executor {
 
     /// `open "name"`: no input events. Dry-run resolves and reports only.
     /// Background opens without bringing anything forward; drive brings it
-    /// forward. A session with a target app opens only that app. Drive
+    /// forward. Private mode opens only the shared app, or a web link in it. Drive
     /// reports only the opened app's display name for verification.
     func open(_ name: String) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
-        let target: OpenTarget
-        do {
-            if let url = try OpenTarget.linkURL(name) {
-                var browser: URL?
-                if targetApp != nil {
-                    guard url.scheme?.lowercased() != "mailto", let app = targetBrowser() else {
-                        return fail("off_target_app")
-                    }
-                    browser = app
-                }
-                target = .link(url: url, browser: browser)
-            } else {
-                guard let resolved = resolveOpen(name) else { return fail("open_not_found") }
-                target = resolved
-            }
-        } catch let error as OpenTarget.LinkError {
-            return fail(error.rawValue)
-        } catch {
-            return fail("open_invalid_url")
+        guard var target = OpenTarget.linkURL(name).map({ .link(url: $0, browser: nil) }) ?? resolveOpen(name) else {
+            return fail("open_not_found")
         }
         let kind: String
         switch target {
         case .link(let url, _):
-            kind = url.scheme?.lowercased() == "mailto" ? "draft" : "url"
+            let scheme = url.scheme?.lowercased()
+            kind = scheme == "mailto" ? "draft" : "url"
+            if lockedToApp {
+                guard scheme == "http" || scheme == "https", let app = targetBrowser() else { return fail("off_target_app") }
+                target = .link(url: url, browser: app)
+            }
         case .app(let path):
             kind = "app"
-            if !isTargetApp(path) { return fail("off_target_app") }
+            if lockedToApp, !isTargetApp(path) { return fail("off_target_app") }
         case .folder:
             kind = "folder"
-            if targetApp != nil { return fail("off_target_app") }
+            if lockedToApp { return fail("off_target_app") }
         }
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
@@ -898,12 +851,7 @@ public final class Executor {
     /// Dry-run only re-reads it. Otherwise the AX action comes first; when the
     /// element has none, the command falls back to a click or typed keys at
     /// the element (the same path, and checks, as pixel commands).
-    /// `axOnly` (the brain's fast safety path): never fall back to a click or
-    /// typed keys at the element's centre when AX focus or press fails;
-    /// refuse with `ax_focus_failed` instead, so the brain checks the line
-    /// the normal way before it is sent again.
-    public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
-                               axOnly: Bool = false, confirmed: Bool = false) -> ExecOutcome {
+    public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -943,7 +891,6 @@ public final class Executor {
         }
         // The pixel path at the element's centre, for elements without the AX action.
         func atCenter(_ c: Command) -> ExecOutcome {
-            if axOnly { return Self.axFocusFailed }
             guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
                 return fail("no_frame_mapping")
             }
@@ -965,13 +912,12 @@ public final class Executor {
             if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
         case .typeElement(_, let text):
-            if !confirmed, Self.mayBeSecure(node) { return Self.secureFieldRefusal }
             if let selection {
                 var out = replaceSelection(selection, text: text, pid: pid, requested: node, planned: [])
                 if out.ok { out.cursor = center }
                 return out
             }
-            var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
+            var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus,
                                       axInsert: { self.axType(text, app: app, planned: []) },
                                       clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
             if out.ok { out.cursor = center }
@@ -979,85 +925,6 @@ public final class Executor {
         default:
             return fail("bad_command: not an element command")
         }
-    }
-
-    /// Typing, or Return or Space, into a password field without the user's
-    /// yes on that line. Nothing is posted; the brain asks and sends the line
-    /// again with `confirmed`.
-    public static let secureFieldRefusal = ExecOutcome(ok: false, error: "secure_field", via: "none",
-                                                       observed: ["detail": "the focused field is a password field or could not be read; nothing was posted"])
-
-    /// Lines that put keys into the focused field: typing, Return with any
-    /// modifiers (Cmd+Return can submit a form too), and Space with Shift at
-    /// most, pressed or held (Space presses what has focus; Cmd+Space and
-    /// Control+Space are system shortcuts, checked by the brain's gate).
-    static func goesToFocusedField(_ cmd: Command) -> Bool {
-        func name(_ key: String) -> String { Keys.normalize(key) ?? key }
-        switch cmd {
-        case .type: return true
-        case .press(let keys):
-            let names = keys.map(name)
-            return names.contains("return") || (names.contains("space") && names.allSatisfy { $0 == "space" || $0 == "shift" })
-        case .hold(let key): return ["return", "space"].contains(name(key))
-        default: return false
-        }
-    }
-
-    /// Whether those keys may land in a password field: the focused element
-    /// of the app keys go to (the target app in Background, the frontmost
-    /// app in Drive) is one or cannot be read, or the last background click
-    /// focused one. Only the role is read, never a value.
-    /// Replaceable in tests.
-    public lazy var typesIntoSecureField: () -> Bool = { [unowned self] in self.focusIsSecure() }
-
-    func focusIsSecure() -> Bool {
-        let pid: pid_t? = mode == .drive ? (targetApp.flatMap { Apps.find($0)?.processIdentifier } ?? frontmostPID())
-                                         : targetPID(at: nil)
-        let lastSecure = pid.map { p in lastFocused.map { $0.pid == p && $0.isSecure } ?? false } ?? false
-        return Self.secureOrUnread(pid: pid, lastSecure: lastSecure, read: { p in
-            SecureFieldMask.enableManualAccessibility(pid: p)  // Electron apps list their fields only then
-            return SecureFieldMask.focusedField(.app(p), Self.focusAX)
-        }, pageClean: { SecureFieldMask.checkRememberedPage($0) == .clean })
-    }
-
-    /// The capture's AX reads with the executor's longer timeout (0.2 s):
-    /// a read that times out refuses, so a slow app should get the time.
-    static let focusAX: SecureFieldMask.AXOps<AXUIElement> = {
-        var ax = SecureFieldMask.liveAX
-        ax.setTimeout = { AXUIElementSetMessagingTimeout($0, 0.2) }
-        return ax
-    }()
-
-    /// Fails closed (found in review): only a read that
-    /// finds the focus on a field that is not a password field, or nothing
-    /// focused, lets keys go without a yes. No app to read, an AX error or
-    /// timeout, a page that does not say where its focus is, or a password
-    /// field without bounds all count as a password field.
-    ///
-    /// A web page that does not say where its focus is counts as clean only
-    /// when a check of that whole page finds no password field in it (the
-    /// frame mask's own check, `SecureFieldMask.checkPage`). A review
-    /// of this rule found Space and Return on a page body asking twice per
-    /// message. A page whose content is hidden still refuses.
-    static func secureOrUnread(pid: pid_t?, lastSecure: Bool,
-                               read: (pid_t) -> SecureFieldMask.FocusedField,
-                               pageClean: (Int) -> Bool = { _ in false }) -> Bool {
-        guard let pid else { return true }
-        if lastSecure { return true }
-        switch read(pid) {
-        case .none: return false
-        case .webArea(let page): return !pageClean(page)
-        default: return true
-        }
-    }
-
-    /// The same for an element of the table (`type #N`): a password field,
-    /// or one whose role cannot be read.
-    static func mayBeSecure(_ node: AXNode) -> Bool {
-        let ax = focusAX
-        ax.setTimeout(node.element)
-        return SecureFieldMask.classify(focus: .value(node.element), role: ax.role, subrole: ax.subrole,
-                                        frame: ax.frame) != .none
     }
 
     /// `type #N`: focus the field (or click it), insert the text through AX,
@@ -1068,16 +935,10 @@ public final class Executor {
     /// path, with its window checks) and the target must then be frontmost,
     /// otherwise nothing is typed (`off_target_element`). Background mode
     /// posts keys to the target's pid, so it needs no such check.
-    /// `axOnly`: no click at the centre; a field that refuses AX focus, or a
-    /// drive-mode target that is not frontmost, refuses with `ax_focus_failed`.
-    static let axFocusFailed = ExecOutcome(ok: false, error: "ax_focus_failed", via: "none",
-                                           observed: ["detail": "the field refused AX focus; nothing was clicked or typed"])
-
-    func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool, axOnly: Bool = false,
+    func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool,
                          axInsert: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
         var clicked = false
         if !focus() {
-            if axOnly { return Self.axFocusFailed }
             let c = clickCenter()
             guard c.ok else { return c }
             clicked = true
@@ -1085,7 +946,6 @@ public final class Executor {
         if let out = axInsert() { return out }
         if mode == .drive && frontmostPID() != pid {
             if !clicked {
-                if axOnly { return Self.axFocusFailed }
                 let c = clickCenter()
                 guard c.ok else { return c }
             }

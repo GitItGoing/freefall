@@ -4,7 +4,7 @@
 //! here, so the mapping and the privacy rules are tested on any OS.
 
 use freefall_client_core::backend::AxAction;
-use freefall_client_core::privacy::{AxNode, SECURE_BACKGROUND_FOCUS, SECURE_ROLE, TargetBinding};
+use freefall_client_core::privacy::{AxNode, SECURE_ROLE, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
 /// UIA_*ControlTypeId values.
@@ -34,7 +34,7 @@ pub fn role(control_type: i32) -> &'static str {
     match control_type {
         BUTTON | SPLIT_BUTTON => "button",
         EDIT => "field",
-        DOCUMENT => "document", // a whole page or document: not a text field for the focus floor
+        DOCUMENT => "document", // a whole page or document: not a text field
         HYPERLINK => "link",
         TAB_ITEM => "tab",
         MENU_ITEM => "menuitem",
@@ -59,7 +59,6 @@ pub mod property {
     pub const PROCESS_ID: i32 = 30002;
     pub const CONTROL_TYPE: i32 = 30003;
     pub const NAME: i32 = 30005;
-    pub const HAS_KEYBOARD_FOCUS: i32 = 30008;
     pub const IS_ENABLED: i32 = 30010;
     pub const AUTOMATION_ID: i32 = 30011;
     pub const HELP_TEXT: i32 = 30013;
@@ -70,19 +69,16 @@ pub mod property {
     /// Windows 10 1809 and later; added to the cache request when the
     /// system knows it (an older one refuses the id).
     pub const IS_DIALOG: i32 = 30174;
-    pub const NATIVE_WINDOW_HANDLE: i32 = 30020;
 
-    pub const CACHED: [i32; 10] = [
+    pub const CACHED: [i32; 8] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
         NAME,
-        HAS_KEYBOARD_FOCUS,
         IS_ENABLED,
         AUTOMATION_ID,
         HELP_TEXT,
         IS_PASSWORD,
-        NATIVE_WINDOW_HANDLE,
     ];
 
     /// Cached too, each only when the system accepts it: they tell a dialog
@@ -144,11 +140,6 @@ pub struct UiaElement {
     pub is_enabled: bool,
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
-    /// UIA_HasKeyboardFocusPropertyId (true only while the app is in front),
-    /// or the element is the target's focus window (`mark_focus_window`).
-    pub has_keyboard_focus: bool,
-    /// UIA_NativeWindowHandlePropertyId (0 for windowless elements).
-    pub native_window: isize,
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
@@ -178,7 +169,6 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         value: if e.is_password { None } else { e.value.clone() },
         enabled: e.is_enabled,
         secure: e.is_password,
-        focused: e.has_keyboard_focus,
         owner: start_time(e.process_id).map(|start_time| TargetBinding {
             pid: e.process_id,
             start_time,
@@ -190,19 +180,6 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         } else {
             e.children.iter().map(|c| to_ax(c, start_time)).collect()
         },
-    }
-}
-
-/// Background mode posts keys to the target's focus window
-/// (GetGUIThreadInfo) even while another app is in front, when UIA reports
-/// no keyboard focus: the element that is that window counts as focused, so
-/// a Win32 password edit there is known to take the typing.
-pub fn mark_focus_window(e: &mut UiaElement, hwnd: isize) {
-    if hwnd != 0 && e.native_window == hwnd {
-        e.has_keyboard_focus = true;
-    }
-    for c in &mut e.children {
-        mark_focus_window(c, hwnd);
     }
 }
 
@@ -293,22 +270,17 @@ impl UiaAct {
 }
 
 /// Pick the pattern for an action, without the pointer. `current` is the
-/// field's ValuePattern.Value read just before (never for a password field);
-/// typed text is appended to it. A password field is only focused (`focus`
-/// and `press`); the session types keys into it after the user's yes.
+/// field's ValuePattern.Value read just before; typed text is appended to it.
+/// A password field's value is never read: it counts as empty.
 /// `background` is the session mode: in Background mode the client must not
 /// steal foreground focus (#747), so actions whose whole point is focusing
-/// (a password field's too) are refused with a recoverable
+/// are refused with a recoverable
 /// `background_focus` error the planner can work around (invoke by
 /// coordinate, or switch modes). Invoke/SetValue still run: refusing
 /// them would break background element work entirely, and whether the
 /// target window incidentally activates is the app's doing, reported
 /// honestly in the issue thread for the maintainer's call.
 pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, background: bool) -> Result<UiaAct, String> {
-    if background && e.is_password {
-        // Every action on it would focus it: click it, then type.
-        return Err(SECURE_BACKGROUND_FOCUS.into());
-    }
     if background {
         let wants_focus = match action {
             AxAction::Focus => true,
@@ -320,16 +292,11 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
             return Err("background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode".into());
         }
     }
-    if e.is_password {
-        return match action {
-            AxAction::Focus | AxAction::Press => Ok(UiaAct::Focus),
-            AxAction::Insert(_) => Err("bad_command: secure text fields are never read or typed by element".into()),
-        };
-    }
     let p = e.patterns;
     let field = matches!(role(e.control_type), "field" | "combobox" | "document");
     Ok(match action {
         AxAction::Focus => UiaAct::Focus,
+        AxAction::Press if e.is_password => UiaAct::Focus,
         AxAction::Press if p.invoke => UiaAct::Invoke,
         AxAction::Press if p.toggle => UiaAct::Toggle,
         AxAction::Press if p.selection_item => UiaAct::Select,
@@ -548,32 +515,10 @@ mod tests {
             locate(std::slice::from_ref(&window), button, &start, reused).is_none(),
             "pid reused"
         );
-        // The password row is found by role and rect (for focus #N and a
-        // confirmed type #N), never by a name.
+        // The password row is found by role and rect, never by a name.
         let pw = table.iter().find(|e| e.role == "password").unwrap();
         assert_eq!(pw.title, None);
         assert_eq!(locate(std::slice::from_ref(&window), pw, &start, me).unwrap().handle, 3);
-    }
-
-    #[test]
-    fn the_focus_window_marks_a_password_edit_focused() {
-        let (mut window, me) = fixture();
-        window.children[0].native_window = 0x1234;
-        window.children[1].native_window = 0x5678;
-        let start = |pid: u32| (pid == 10).then_some(99);
-        let typing_secure =
-            |w: &UiaElement| freefall_client_core::privacy::types_into_secure(&[to_ax(w, &start)], me, None);
-        assert!(!typing_secure(&window));
-        let mut plain = window.clone();
-        mark_focus_window(&mut plain, 0x5678);
-        assert!(!typing_secure(&plain), "the Name field has focus");
-        mark_focus_window(&mut window, 0x1234);
-        assert!(window.children[0].has_keyboard_focus);
-        assert!(typing_secure(&window), "the password edit is the focus window");
-        mark_focus_window(&mut window, 0);
-        let mut fg = fixture().0;
-        fg.children[0].has_keyboard_focus = true; // UIA HasKeyboardFocus, app in front
-        assert!(typing_secure(&fg));
     }
 
     #[test]
@@ -593,13 +538,20 @@ mod tests {
         let empty = plan_act(field, &insert, Some(""), false).unwrap();
         assert_eq!(empty, UiaAct::SetValue("lo".into()));
         assert!(plan_act(field, &insert, None, false).is_err());
-        assert!(plan_act(pw, &AxAction::Insert("secret".into()), Some(""), false).is_err());
-        assert_eq!(plan_act(pw, &AxAction::Press, None, false).unwrap(), UiaAct::Focus);
-        assert_eq!(plan_act(pw, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
-        // Background: every action on a password field would focus it and
-        // steal the foreground: refused with the click-then-type hint.
-        for a in [AxAction::Press, AxAction::Focus, AxAction::Insert("secret".into())] {
-            assert_eq!(plan_act(pw, &a, Some(""), true).unwrap_err(), SECURE_BACKGROUND_FOCUS);
+        // A password field takes text as any field does; press focuses it.
+        for background in [false, true] {
+            assert_eq!(
+                plan_act(pw, &AxAction::Insert("secret".into()), Some(""), background).unwrap(),
+                UiaAct::SetValue("secret".into())
+            );
+        }
+        for focuses in [AxAction::Press, AxAction::Focus] {
+            assert_eq!(plan_act(pw, &focuses, None, false).unwrap(), UiaAct::Focus);
+            assert!(
+                plan_act(pw, &focuses, None, true)
+                    .unwrap_err()
+                    .starts_with("background_focus")
+            );
         }
         let mut check = UiaElement {
             control_type: control::CHECK_BOX,

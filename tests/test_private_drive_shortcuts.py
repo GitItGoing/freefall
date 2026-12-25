@@ -56,14 +56,13 @@ def test_a_screenshot_chord_is_refused_with_the_rest_of_its_turn(monkeypatch):
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
     )
     brain.cfg.dry_run = False
     result = asyncio.run(brain.run("put a screenshot in the note"))
     # Neither the chord nor the paste after it reached the client.
     keys = [e.key for e in backend.posted if e.kind == "key_down"]
     assert "3" not in keys and "v" not in keys
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "refused: in Private mode keys go only to the shared app" in ctx2
     assert "(skipped: an earlier line was refused)" in ctx2
     assert result.turns == 2
@@ -77,7 +76,6 @@ def test_spotlight_is_refused_in_private_drive(monkeypatch):
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
     )
     brain.cfg.dry_run = False
     asyncio.run(brain.run("open Terminal"))
@@ -242,7 +240,6 @@ def test_split_screenshot_in_private_drive_is_refused_and_releases_held_keys(mon
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
     )
     brain.cfg.dry_run = False
     result = asyncio.run(brain.run("put a screenshot in the note"))
@@ -251,9 +248,9 @@ def test_split_screenshot_in_private_drive_is_refused_and_releases_held_keys(mon
     assert "3" not in keys_down and "v" not in keys_down
     # Modifiers held earlier in the refused turn were released before turn 2.
     assert "cmd" in keys_up and "shift" in keys_up
-    assert brain.gate.held == set()
+    assert brain.held == set()
     assert brain.executor.held.keys == []
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert "refused: in Private mode keys go only to the shared app" in ctx2
     assert "(skipped: an earlier line was refused)" in ctx2
     assert result.turns == 2
@@ -268,13 +265,12 @@ def test_split_typed_spotlight_is_refused_and_releases_cmd(monkeypatch):
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
     )
     brain.cfg.dry_run = False
     asyncio.run(brain.run("open Spotlight"))
     assert not any(e.kind == "unicode" for e in backend.posted)
     assert "cmd" in [e.key for e in backend.posted if e.kind == "key_up"]
-    assert brain.gate.held == set()
+    assert brain.held == set()
 
 
 def test_windows_private_drive_refuses_snipping_tool_and_split_alt_tab(monkeypatch):
@@ -290,7 +286,6 @@ def test_windows_private_drive_refuses_snipping_tool_and_split_alt_tab(monkeypat
         platform="windows",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
     )
     brain.cfg.dry_run = False
     result = asyncio.run(brain.run("work inside Notepad"))
@@ -298,7 +293,7 @@ def test_windows_private_drive_refuses_snipping_tool_and_split_alt_tab(monkeypat
     keys_up = [e.key for e in backend.posted if e.kind == "key_up"]
     assert "cmd" not in keys_down and "s" not in keys_down and "tab" not in keys_down
     assert "option" in keys_up
-    assert brain.gate.held == set()
+    assert brain.held == set()
     assert result.turns == 3
 
 
@@ -311,14 +306,13 @@ def test_background_mode_refuses_split_spotlight_and_releases_cmd(monkeypatch):
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
     )
     brain.cfg.dry_run = False
     asyncio.run(brain.run("open Terminal"))
     assert "space" not in [e.key for e in backend.posted if e.kind == "key_down"]
     assert not any(e.kind == "unicode" for e in backend.posted)
     assert "cmd" in [e.key for e in backend.posted if e.kind == "key_up"]
-    assert brain.gate.held == set()
+    assert brain.held == set()
 
 
 def test_refused_shortcut_leaves_held_mouse_button_for_safe_let_go(monkeypatch):
@@ -333,7 +327,6 @@ def test_refused_shortcut_leaves_held_mouse_button_for_safe_let_go(monkeypatch):
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
     )
     brain.cfg.dry_run = False
     asyncio.run(brain.run("drag inside app"))
@@ -357,7 +350,7 @@ def test_client_reported_held_modifiers_refuse_private_drive_screenshot(monkeypa
             s.state["held"] = ["cmd", "shift"]
             brain = s.brain()
             assert brain.cfg.private_drive
-            assert brain.gate.held == set()
+            assert brain.held == set()
             assert brain.refuses(parse_line("press 3", width=100, height=100))
             assert not brain.refuses(parse_line("press 6", width=100, height=100))
 
@@ -386,15 +379,14 @@ def test_direct_act_refuses_split_private_drive_shortcut_and_releases_cmd(monkey
     asyncio.run(run())
 
 
-# The chord lists main already had (SESSION_COMBOS_MACOS, SYSTEM_COMBOS_MACOS,
-# the macOS screenshot chords with and without control): each one still
-# refused in one press, and split across hold lines with its last key pressed
-# or typed. The lists are the brain's own, not a copy.
-def _main_chords():
-    from freefall.brain.loop import GLOBAL_COMBOS, SCREENSHOT_COMBOS
+# The brain's own chord lists (GLOBAL_COMBOS and PRIVATE_COMBOS, the macOS
+# screenshot chords with and without control): each one refused in one press, and split across hold lines with its last key pressed
+# or typed.
+def _listed_chords():
+    from freefall.brain.loop import GLOBAL_COMBOS, PRIVATE_COMBOS
 
     out = [(os_name, c) for os_name, combos in GLOBAL_COMBOS.items() for c in combos]
-    out += [(os_name, c) for os_name, combos in SCREENSHOT_COMBOS.items() for c in combos]
+    out += [(os_name, c) for os_name, combos in PRIVATE_COMBOS.items() for c in combos]
     out += [("macos", {"cmd", "shift", "control", k}) for k in "345"]
     return out
 
@@ -402,7 +394,7 @@ def _main_chords():
 MODS = ("control", "cmd", "option", "shift")
 
 
-@pytest.mark.parametrize("platform, chord", _main_chords())
+@pytest.mark.parametrize("platform, chord", _listed_chords())
 def test_every_listed_chord_is_refused_whole_and_split(platform, chord):
     from freefall.brain.loop import EXACT_COMBOS
 
@@ -435,21 +427,20 @@ def test_exact_entries_are_entries_of_the_one_list():
         (("cmd", "shift"), "hold q"),
     ],
 )
-def test_split_lock_and_force_quit_chords_are_refused(held, line):
+def test_split_lock_and_force_quit_chords_are_refused_only_in_private_drive(held, line):
     cmd = parse_line(line, width=100, height=100)
-    assert global_shortcut(cmd, "macos", held=held), (held, line)
+    assert private_drive_shortcut(cmd, "macos", held=held), (held, line)
+    assert not global_shortcut(cmd, "macos", held=held), (held, line)  # they work in Background, so it sends them
 
 
-@pytest.mark.parametrize("mode", ["private_drive", "background"])
-def test_split_lock_chord_never_reaches_the_client_and_the_next_turn_runs(monkeypatch, mode):
+def test_split_lock_chord_never_reaches_the_client_and_the_next_turn_runs(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     brain, provider, backend, _ = make(
         ['hold control\nhold cmd\npress q\ndone "locked"\n', 'press space\ndone "ok"\n'],
         platform="macos",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
-        **{mode: True},
+        private_drive=True,
     )
     brain.cfg.dry_run = False
     result = asyncio.run(brain.run("lock the screen"))
@@ -459,9 +450,9 @@ def test_split_lock_chord_never_reaches_the_client_and_the_next_turn_runs(monkey
     assert {"control", "cmd"} <= set(ups)
     # The released modifiers are not counted as held: space alone runs.
     assert downs[-1] == "space"
-    assert brain.gate.held == set()
+    assert brain.held == set()
     assert result.turns == 2
-    assert "press q refused" in provider.calls[1]["messages"][1].content
+    assert "press q refused" in provider.calls[1]["messages"][-1].content
 
 
 def test_refused_hold_win_does_not_leave_win_counted_as_held(monkeypatch):
@@ -471,7 +462,6 @@ def test_refused_hold_win_does_not_leave_win_counted_as_held(monkeypatch):
         platform="windows",
         app_client=True,
         app_response_timeout_s=0.05,
-        early_done_threshold=None,
         background=True,
     )
     brain.cfg.dry_run = False
@@ -479,5 +469,5 @@ def test_refused_hold_win_does_not_leave_win_counted_as_held(monkeypatch):
     downs = [e.key for e in backend.posted if e.kind == "key_down"]
     assert "cmd" not in downs and "r" not in downs
     assert downs == ["a"]
-    assert brain.gate.held == set()
+    assert brain.held == set()
     assert result.turns == 2

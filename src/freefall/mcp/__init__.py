@@ -147,11 +147,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         text: str,
         mode: Mode | None = None,
         provider: str | None = None,
-        decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
         without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
-        return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
+        return await bridge.call("run_task", text=text, mode=mode, provider=provider)
 
     @m.tool()
     async def freefall_task_status(id: int) -> dict:
@@ -172,13 +171,14 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+        """Run validated command lines in order in the current mode. Coordinates are JPEG pixels.
+        pu(question) asks the user a yes/no question; without a yes the lines after it do not run."""
         return await bridge.call("act", lines=lines)
 
     @m.tool()
     async def freefall_point(instruction: str) -> list[str]:
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
-        Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
+        Its clicks, moves and scrolls run in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
         instruction = instruction.strip()
         if not instruction:

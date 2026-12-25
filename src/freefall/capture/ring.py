@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from collections import deque
 
 from ..types import Frame
 
+# When a line was posted: session time (for a client, when its acknowledgement
+# arrived), and the client's own clock when it says so.
+PostedAt = tuple[float, float | None]
 
 # How long _settle waits for a frame's metadata (and its `captured`) after the JPEG.
 META_GRACE_S = 0.05
+# How long a screen that began to change may go on changing (a spinner, a video,
+# a page that loads) before it is taken as it is: see wait_settled. With frames
+# every 40 ms the first one after that comes within 0.15 s of the change.
+CHANGING_S = 0.1
+# And so much longer per typed character: a busy app draws long text late, and
+# with pauses, so the screen must also stand still for STILL_S per character.
+TYPED_S = 0.005
+STILL_S = 0.0005
 
 
 class FrameRing:
@@ -66,6 +78,11 @@ class FrameRing:
         with self._lock:
             return self._frames[-1] if self._frames else None
 
+    def find(self, seq: int) -> Frame | None:
+        """The kept frame with this number."""
+        with self._lock:
+            return next((f for f in self._frames if f.seq == seq), None)
+
     @property
     def seq(self) -> int:
         return self._seq
@@ -110,6 +127,37 @@ class FrameRing:
 
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
+
+    async def wait_settled(
+        self, last: PostedAt, awaited: PostedAt | None, limit: float, timeout: float, typed: int = 0
+    ) -> Frame | None:
+        """For a client that sends frames quickly after every line, unchanged
+        ones too (`frames.settle`): wait until the screen is worth a look, and
+        return the first frame that says so. A newer one is as good.
+
+        It was captured after `last`, the last line that ran. `awaited` is the
+        line that should change the screen; None: any such frame will do. The
+        screen changed after it: the first frame equal to the one before, or
+        CHANGING_S after the first change; both later when `typed` characters
+        went out. Nothing changed: `limit` s after it.
+
+        All by when frames were captured, so a slow or late one is not taken
+        for what it does not show. None: no such frame came within `timeout`."""
+
+        def settled(f: Frame) -> bool:
+            if age(f, last) <= 0:
+                return False
+            if awaited is None:
+                return True
+            now = age(f, awaited)
+            changes = [c for g in self._frames if g.changed and 0 < (c := age(g, awaited)) <= now]
+            if not changes:
+                return now >= limit
+            return now - changes[0] >= CHANGING_S + TYPED_S * typed or (
+                not f.changed and now - changes[-1] >= STILL_S * typed
+            )
+
+        return await self.wait_for(settled, timeout)
 
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
         """First frame marked changed that shows the screen after an action.
@@ -161,3 +209,10 @@ def shows_after(f: Frame, t: float, client_t: float | None) -> bool:
     if client_t is not None and isinstance(captured, (int, float)) and not isinstance(captured, bool):
         return captured > client_t
     return f.t > t
+
+
+def age(f: Frame, posted: PostedAt) -> float:
+    """How long after a line was posted a frame was captured, in seconds.
+    Minus infinity while the client has not said when that was."""
+    t, client_t = posted
+    return f.t - t if client_t is None else f.meta.get("captured", -math.inf) - client_t

@@ -20,14 +20,12 @@
 //!   D-Bus, only the target's own connections (pid plus start time), checked
 //!   again for every bus name met while walking. Background mode acts through
 //!   Action, EditableText and Component.GrabFocus, never the pointer. Password
-//!   text is never read: the field is listed by role and frame only, and only
-//!   focused by element. Full-screen sessions do not touch AT-SPI, but for
-//!   one question in drive mode: which text field of the app in front has the
-//!   focus, and is it a password field? The answer is its role and name, for
-//!   the safety gate; no text is read.
+//!   text is never read: the field is listed by role and frame only.
+//!   Full-screen sessions do not touch AT-SPI.
 //! - Drive mode ([`drive`]): the real mouse and keyboard in any app, after a
-//!   typed yes on every run. The safety gate's questions are notifications
-//!   with Allow and Deny ([`confirm`]); `open` starts apps ([`launcher`]).
+//!   typed yes on every run. `open` starts apps and opens links ([`launcher`]).
+//! - The model's questions: notifications with Yes and No (`confirm`), or the
+//!   terminal where the desktop has none (core `question`).
 //!
 //! `platform: "linux"` in session.create comes from the client name (core
 //! `platform_of`). User input reaches the session through the core runner's
@@ -40,6 +38,7 @@
 
 pub mod atspi;
 pub mod ax;
+#[cfg(target_os = "linux")]
 pub mod confirm;
 pub mod display;
 pub mod drive;
@@ -61,6 +60,8 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
+pub mod drawn;
+#[cfg(target_os = "linux")]
 pub mod portal_dbus;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
@@ -68,7 +69,7 @@ pub mod pw;
 pub mod x11;
 
 use freefall_client_core::backend::{Backends, Confirmer};
-use freefall_client_core::consent::{DriveGate, Gate};
+use freefall_client_core::consent::{ACTS, DriveGate, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -91,16 +92,14 @@ pub fn disclosure(a: &Args, stops: &StopMethods) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
-    // Asking switches accessibility on for the whole desktop, and nothing
-    // switches it off again: another program may need it by then.
-    let focus = if a.mode == Mode::Drive && a.private.is_none() {
-        " For its safety check it asks the app in front which field the cursor is in: the field's name, never what is in it. \
-         This turns on the desktop's accessibility setting, and it stays on."
+    // Drive said it in its own question.
+    let acts = if a.mode == Mode::Background {
+        format!("{ACTS} ")
     } else {
-        ""
+        String::new()
     };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends.{focus} {}",
+        "Freefall is sharing {what} with the brain at {} until this run ends. {acts}{}",
         a.brain,
         stops.sentence()
     )
@@ -121,7 +120,7 @@ pub fn drive_question(a: &Args, stops: &StopMethods) -> String {
          and password manager windows can not be hidden from what it sees."
     };
     format!(
-        "Drive mode uses your real mouse and keyboard, {what}. It asks you before risky steps. {} {takeover}",
+        "Drive mode uses your real mouse and keyboard, {what}. {ACTS} {} {takeover}",
         stops.sentence()
     )
 }
@@ -137,8 +136,8 @@ pub struct Real {
     pub monitor_error: Option<String>,
     /// What can stop this run, printed at its start.
     pub stops: StopMethods,
-    /// Shows the safety gate's questions. Err: why it can not, and then every
-    /// answer is no.
+    /// Shows the model's questions, as notifications or in the terminal. Err:
+    /// why it can not, and then every answer is no.
     pub confirmer: Result<Box<dyn Confirmer>, String>,
 }
 
@@ -253,7 +252,7 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
         Ok(c) => Some(c),
         Err(why) => {
             output(format!(
-                "questions: Freefall can not ask you anything on this desktop, so the answer to every one is no: {why}"
+                "questions: the model can not ask you anything in this run, so the answer to every one is no: {why}"
             ));
             None
         }
@@ -387,8 +386,9 @@ mod linux {
     use freefall_client_core::backend::{Accessibility, AxAction, Input};
     use freefall_client_core::privacy::{AxNode, ProcessProbe};
     use freefall_client_core::protocol::AxElement;
+    use freefall_client_core::question::{FrontWindow, Notifier, Questions, Terminal};
 
-    use crate::confirm::{AnyWindow, Desktop, FocusWindows, Notifications, Windows, X11Windows};
+    use crate::confirm::{Desktop, X11Windows};
     use crate::display::{self, DisplayServer};
     use crate::proc::ProcProbe;
     use crate::target::{self, Candidate};
@@ -421,8 +421,7 @@ mod linux {
         let mut stops = StopMethods::default();
         let mut monitors = Vec::new();
         // AT-SPI only in Private mode: full screen reads no app's tree, so it
-        // neither connects to the accessibility bus nor turns it on (drive
-        // does, for the password check: `ax_backend`).
+        // neither connects to the accessibility bus nor turns it on.
         let mut atspi = match private {
             Some(_) => Some(
                 atspi_dbus::DbusSource::connect()
@@ -458,17 +457,16 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                let front = x11::X11::connect()?;
-                let windows: Box<dyn Windows> = if mode == Mode::Drive {
-                    Box::new(X11Windows(x11::X11::connect()?))
+                let front: Option<Box<dyn FrontWindow>> = if mode == Mode::Drive {
+                    Some(Box::new(X11Windows(x11::X11::connect()?)))
                 } else {
-                    Box::new(AnyWindow)
+                    None
                 };
                 Ok(Real {
-                    confirmer: confirmer(windows),
+                    confirmer: confirmer(front),
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(mode, atspi, Box::new(move || front.active_app().map(|a| Some(a.pid)))),
+                        ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -517,16 +515,11 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                let windows: Box<dyn Windows> = if mode == Mode::Drive {
-                    Box::new(FocusWindows(atspi_dbus::DbusSource::connect().ok()))
-                } else {
-                    Box::new(AnyWindow)
-                };
                 Ok(Real {
-                    confirmer: confirmer(windows),
+                    confirmer: confirmer(None), // no client may bring a window forward
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(mode, atspi, Box::new(|| Some(None))),
+                        ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -545,14 +538,21 @@ mod linux {
         monitor.as_ref().map(ChannelMonitor::input_count).unwrap_or_default()
     }
 
-    fn confirmer(windows: Box<dyn Windows>) -> Result<Box<dyn Confirmer>, String> {
-        Ok(Box::new(Notifications::new(Box::new(Desktop::connect()?), windows)))
+    fn confirmer(front: Option<Box<dyn FrontWindow>>) -> Result<Box<dyn Confirmer>, String> {
+        let shown_by: Box<dyn Notifier> = match Desktop::connect() {
+            Ok(desktop) => Box::new(desktop),
+            Err(why) => {
+                let terminal = Terminal::new().map_err(|no| format!("{why}; {no}"))?;
+                eprintln!("note: the model's questions come up in this terminal: {why}");
+                Box::new(terminal)
+            }
+        };
+        Ok(Box::new(Questions::new(shown_by, front)))
     }
 
-    fn ax_backend(mode: Mode, atspi: Option<atspi_dbus::DbusSource>, front: ax::FrontPid) -> Box<dyn Accessibility> {
+    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
         match atspi {
             Some(src) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
-            None if mode == Mode::Drive => Box::new(ax::FocusOnly::new(atspi_dbus::DbusSource::connect(), front)),
             None => Box::new(NoAccessibility),
         }
     }
@@ -651,6 +651,10 @@ mod tests {
         assert!(disclosure(&full, &x11).contains("full screen") && disclosure(&full, &x11).contains("Esc twice"));
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private, &x11).contains("only the windows of gedit"));
+        assert!(!disclosure(&private, &x11).contains(ACTS), "dry-run does nothing");
+        let acts = ["--mode", "background", "--private", "gedit"].map(String::from);
+        let d = disclosure(&runner::parse_args(&acts).unwrap(), &x11);
+        assert!(d.contains(ACTS) && d.contains("Esc twice") && !d.contains("  "), "{d}");
         // Wayland without a bound shortcut names only what works.
         let file_only = StopMethods {
             stop_file: Some("/h/.freefall/stop".into()),
@@ -751,6 +755,32 @@ mod tests {
         assert!(out[0].starts_with("asked the running Freefall to stop"), "{out:?}");
         assert!(stops_within(&mut c), "the stop file stops everything");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_drive_question_says_that_nothing_is_asked_and_how_to_stop() {
+        let a = runner::parse_args(&[]).unwrap();
+        let stops = StopMethods {
+            esc_twice: true,
+            ..Default::default()
+        };
+        let q = drive_question(&a, &stops);
+        assert!(q.contains(ACTS), "{q}");
+        assert!(
+            q.contains("Esc twice") && q.contains("clicking or scrolling also stops"),
+            "{q}"
+        );
+        // Wayland: the user's own mouse does not stop it, and it says so.
+        let file_only = StopMethods {
+            stop_file: Some("/h/.freefall/stop".into()),
+            ..Default::default()
+        };
+        let q = drive_question(&a, &file_only);
+        assert!(
+            q.contains("freefall-linux stop") && q.contains("does NOT stop it"),
+            "{q}"
+        );
+        assert!(!q.contains("  "), "{q}");
     }
 
     #[test]

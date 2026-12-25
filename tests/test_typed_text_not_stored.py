@@ -1,6 +1,6 @@
 """Typed text never reaches a file or a log, only its length and a kind.
 
-Each test types a password the user confirmed, a card number and plain text, then
+Each test types a password, a card number and plain text, then
 reads every file the brain wrote in its data folder, and everything it
 printed (the app keeps that as brain.log), and finds none of the three.
 The planner is the fake provider; the session is a FixtureApp element table
@@ -13,8 +13,8 @@ from contextlib import closing
 from pathlib import Path
 
 from freefall import typed_text
-from freefall.brain.loop import typed_kind
 from freefall.clock import SessionClock
+from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server import Hub
@@ -85,16 +85,6 @@ def test_a_remembered_value_is_scrubbed_wherever_it_appears():
     }
 
 
-def test_the_kind_comes_from_the_gate_reason():
-    assert typed_kind("always asks: credentials: the focused field is a password field, or could not be read") == (
-        "password"
-    )
-    assert typed_kind('always asks: credentials: field "Username"') == "credential"
-    assert typed_kind('always asks: payment: field "CVV"') == "payment"
-    assert typed_kind("") == "text" and typed_kind(None) == "text"
-    assert typed_text.kind_of("4111 1111 1111 1112") == "text"  # fails the card checksum
-
-
 def test_telemetry_and_task_store_write_no_value(tmp_path):
     typed_text.remember(PASSWORD, "password")
 
@@ -157,6 +147,34 @@ def test_unquoted_type_lines_are_scrubbed_where_a_command_stands():
     # Prose and an already scrubbed line stay.
     for kept in ("Type the query into the box", "the type of field is unknown", "type [typed 7 chars: text]"):
         assert s(kept) == kept
+
+
+def test_short_type_lines_are_scrubbed_whole():
+    s = typed_text.scrub
+    assert s("t hunter2x") == "t [typed 8 chars: text]"
+    assert s('t "a" b') == "t [typed 5 chars: text]" and s("t #7 x") == "t [typed 4 chars: text]"
+    assert s(f"c 1 2\nt {CARD}\np return") == "c 1 2\nt [typed 19 chars: card number]\np return"
+    assert s('t type "ab"') == "t [typed 9 chars: text]"
+    # In the history, one or two characters too, with the status kept.
+    assert s("Confirmed commands:\nt ab (ok)\np return (ok)") == (
+        "Confirmed commands:\nt [typed 2 chars: text] (ok)\np return (ok)"
+    )
+    # A typed text that looks like it has a status is known, so all of it goes.
+    parse_line("t secret (ok then)")
+    assert "ok then" not in s("t secret (ok then)")
+    # A reply cut in the middle of the line, and feedback after other feedback.
+    assert "hunt" not in s("Your reply was cut off, so its last line 't hunt' did not run.")
+    assert "ab" not in s("Feedback: x | t ab failed: gone")
+    assert s("t [typed 7 chars: text] (ok)") == "t [typed 7 chars: text] (ok)"
+    for kept in ("T cells", "don't stop", "a t shirt", "the t line"):
+        assert s(kept) == kept
+
+
+def test_text_too_long_to_type_is_not_logged_either():
+    text = "secret " * 300
+    p = parse_line("t " + text)
+    assert "secret" not in p.raw and "2100 characters" in p.raw
+    assert "secret" not in typed_text.scrub(f"rejected {text}")
 
 
 def test_scrubbed_console_passes_text_on_without_values():
@@ -227,7 +245,7 @@ def test_app_session_writes_no_typed_value(monkeypatch, tmp_path, capfd):
         runs_dir=str(tmp_path / "runs"),
         log_sessions=True,
     )
-    sent, asked = [], []
+    sent = []
 
     async def run():
         hub = Hub(cfg)
@@ -254,10 +272,8 @@ def test_app_session_writes_no_typed_value(monkeypatch, tmp_path, capfd):
                     while True:
                         event = json.loads(await ws.recv())
                         kind, data = event["type"], event["data"]
-                        if kind == "confirm.request":
-                            asked.append(data["summary"])
-                            await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
-                        elif kind == "computer.commands":
+                        assert kind != "confirm.request"
+                        if kind == "computer.commands":
                             for c in data["cmds"]:
                                 sent.append(c)
                                 await send(
@@ -274,10 +290,8 @@ def test_app_session_writes_no_typed_value(monkeypatch, tmp_path, capfd):
 
     asyncio.run(run())
     lines = [c["line"] for c in sent]
-    # The client got the values (it types them), the password only with the user's yes.
+    # The client got the values (it types them), and nothing asked first.
     assert f'type #1 "{PASSWORD}"' in lines and f'type #2 "{CARD}"' in lines and f'type #3 "{PLAIN}"' in lines
-    assert next(c for c in sent if c["line"].startswith("type #1")).get("confirmed") is True
-    assert len(asked) >= 2  # the password and the card number asked first
     out = capfd.readouterr()
     assert leaks(tmp_path, out.out + out.err) == []
     logged = "".join(p.read_text() for p in (tmp_path / "runs").iterdir())

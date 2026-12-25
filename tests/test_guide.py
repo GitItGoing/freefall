@@ -26,7 +26,6 @@ from freefall.act.executor import ExecResult
 from freefall.act.events import HeldState
 from freefall.capture.ring import FrameRing
 from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.server.dispatch import WireSink
 from freefall.types import Frame
@@ -191,7 +190,6 @@ def guide_brain(script, elements=None):
         decider=None,
         ring=ring,
         executor=rec,
-        gate=SafetyGate(None, platform="macos"),
         clock=SessionClock(),
         printer=lambda _: None,
         elements=Elements() if elements else None,
@@ -204,7 +202,7 @@ def test_every_acting_command_is_refused_in_guide_mode():
     script = "\n".join(ACTING + ['say "Use the search box."', 'point 40 18 "Search"']) + "\n"
     brain, rec = guide_brain(script, elements=table(FIELD, SEARCH))
     result = asyncio.run(brain.run("where do I search"))
-    # Only the showing lines reached the sink; every acting line was refused before the gate.
+    # Only the showing lines reached the sink; every acting line was refused.
     assert rec.seen == ['say "Use the search box."', 'point #1 "Search"']
     refused = [c for c in brain.confirmed if "refused: guide mode never acts" in c]
     assert len(refused) == len(ACTING)
@@ -227,7 +225,7 @@ def test_a_turn_of_only_refused_lines_gets_another_turn():
     result = asyncio.run(brain.run("search for Jev"))
     assert result.status == "done" and result.turns == 2
     assert rec.seen == ['say "Click the field at the top."', "point 40 18"]
-    second = brain.provider.calls[1]["messages"][1].content
+    second = brain.provider.calls[1]["messages"][-1].content
     assert "refused: Guide mode never acts" in second
 
 
@@ -316,7 +314,7 @@ def test_where_do_i_search_points_at_the_search_field(monkeypatch):
                 await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             assert c["line"] == "point #2" and c["element"]["n"] == 2
             await until(ws, "task.updated", state="done")
-            follow = planner.calls[1]["messages"][1].content
+            follow = planner.calls[1]["messages"][-1].content
             assert "User asked: 'where do I search'" in follow and "Type your search" in follow
 
     asyncio.run(run())
@@ -353,15 +351,14 @@ def test_guide_refuses_open_lines_from_act():
     asyncio.run(run())
 
 
-def test_confirmations_off_cannot_let_guide_act():
-    """A Background-default session switched to Guide, with confirmations
-    off and whole-screen capture: acting lines are still refused before the
-    safety gate, and nothing reaches the client."""
+def test_a_session_switched_to_guide_cannot_act():
+    """A Background-default session switched to Guide, with
+    whole-screen capture: acting lines are still refused, and nothing reaches the
+    client."""
 
     async def run():
         async with client(mode="background", target=None, modes=["dry-run", "background", "drive", "guide"]) as (ws, s):
             assert s.mode == "background" and s.capture_mode == "screen"
-            s.confirmations = False
             await s.call("set_mode", mode="guide")
             for line in ("click 10 10", "press cmd+delete", 'type "hi"'):
                 out = await s.call("act", lines=[line])

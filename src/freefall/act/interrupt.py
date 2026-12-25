@@ -50,7 +50,7 @@ class UserInputMonitor:
         self.user_events += 1
         if self.on_user_input:
             # The event's own time, not when its callback runs: the brain
-            # judges a confirmation's answer keys by it (Brain._answers_prompt).
+            # judges the keys that answer a question by it (Brain._answers_prompt).
             self.on_user_input(kind, keycode, now)
 
     def idle_for(self) -> float:

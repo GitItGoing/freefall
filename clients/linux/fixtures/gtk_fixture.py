@@ -39,7 +39,7 @@ def main():
     css.load_from_data(f"window, box {{ background-color: {a.color}; }}".encode())
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-    state = {"pid": os.getpid(), "pressed": 0, "name": "", "focus": ""}
+    state = {"pid": os.getpid(), "pressed": 0, "name": "", "focus": "", "password_chars": len(SECRET)}
 
     def save():
         tmp = a.status + ".tmp"
@@ -98,11 +98,11 @@ def main():
         for signal in ("button-press-event", "button-release-event", "motion-notify-event"):
             area.connect(signal, mouse)
         box.pack_end(area, False, False, 0)
-        password.connect("changed", secret_changed)
         password.connect("focus-in-event", focused, "Password")
 
     button.connect("clicked", pressed)
     name.connect("changed", changed)
+    password.connect("changed", secret_changed)
     name.connect("focus-in-event", focused, "Name")
     button.connect("focus-in-event", focused, "Press me")
     for w in (name, password, button, counter):

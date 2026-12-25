@@ -48,7 +48,7 @@ if not defined FREEFALL_OWNER_TOKEN goto no_token
 set "FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session"
 echo Starting the Freefall brain in its own window...
 rem --only-named-hosted: a key in the environment alone never picks a hosted
-rem safety checker or speech-to-text (as the client's own brain start).
+rem decision model or speech-to-text (as the client's own brain start).
 start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted
 for /l %%i in (1,1,60) do (
   timeout /t 1 /nobreak >nul

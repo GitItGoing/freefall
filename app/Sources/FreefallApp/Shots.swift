@@ -82,13 +82,12 @@ enum Shots {
         s.keyIsSaved = { _ in true }  // the sample has a working model: no Keychain read, no offer
         s.chatgptSignIn = .missing  // and the Codex CLI is never run for a shot
         s.status = .connected
-        s.label = .waiting
+        s.label = .working
         s.mode = .background
         let now = Date()
-        func step(_ id: String, _ line: String, _ text: String, _ st: Step.Status, _ c: [Double], waited: Double? = nil) -> Step {
+        func step(_ id: String, _ line: String, _ text: String, _ st: Step.Status, _ c: [Double]) -> Step {
             var x = Step(id: id, line: line, text: text, status: st)
             if c.count == 6 { (x.see, x.send, x.think, x.act, x.app, x.check) = (c[0], c[1], c[2], c[3], c[4], c[5]) }
-            x.waitedMs = waited
             return x
         }
         var current = TaskRecord(id: "9", title: "Search for Jev", state: "active", started: now.addingTimeInterval(-6), mode: "background")
@@ -96,15 +95,15 @@ enum Shots {
             step("c1", "say \"search for Jev\"", "Heard \"search for Jev\"", .done, [120, 60, 520, 40, 80, 80]),
             step("c2", "click 712 116", "Clicked the search field", .done, [90, 40, 610, 60, 210, 130]),
             step("c3", "type \"Jev\"", "Typed \"Jev\"", .done, [80, 40, 430, 90, 120, 80]),
-            step("c4", "click 852 116", "Press Search", .waiting, []),
+            step("c4", "click 852 116", "Press Search", .active, []),
             step("c5", "done \"Check the results\"", "Check the results", .todo, []),
         ]
         var t1 = TaskRecord(id: "8", title: "Search for Jev", state: "done", started: now.addingTimeInterval(-600), ended: now.addingTimeInterval(-591.6), mode: "background",
-                            notes: ["Typed Jev in Directory and pressed Search after the 3 s confirm. One result, Jev Lindqvist."])
+                            notes: ["Typed Jev in Directory and pressed Search. One result, Jev Lindqvist."])
         t1.steps = [
             step("a1", "click 712 116", "Clicked the search field", .done, [90, 40, 610, 120, 180, 100]),
             step("a2", "type \"Jev\"", "Typed into the field", .done, [80, 40, 430, 90, 120, 80]),
-            step("a3", "click 852 116", "Pressed Search", .done, [90, 40, 410, 3260, 120, 100], waited: 3000),
+            step("a3", "click 852 116", "Pressed Search", .done, [90, 40, 410, 260, 120, 100]),
             step("a4", "check \"Results for Jev\"", "Confirmed one result", .done, [60, 30, 300, 0, 0, 70]),
         ]
         let t2 = TaskRecord(id: "7", title: "Rename the Q4 deck in Finder", state: "done", started: now.addingTimeInterval(-7200), ended: now.addingTimeInterval(-7186), mode: "background")

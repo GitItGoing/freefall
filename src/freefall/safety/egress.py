@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 from ..config import Config, _is_loopback, split_spec
 
-# Deciders that never call out: the offline keyword check and the test fake.
+# Deciders that never call out: the offline heuristics and the test fake.
 OFFLINE_DECIDERS = frozenset({"local", "heuristic", "none", "fake"})
 # Providers that replay a script and send nothing anywhere.
 OFFLINE_PROVIDERS = frozenset({"fake"})
@@ -125,9 +125,9 @@ def keep_local(cfg: Config) -> list[str]:
     """A planner on this computer keeps every job on it (public #1220).
 
     With Ollama, LM Studio, vLLM or another loopback server as the planner,
-    the default safety checker (an OpenAI model) and the default speech-to-text
+    the default decision model (OpenAI's) and the default speech-to-text
     (OpenAI) are not used just because a key for them is in the environment.
-    The safety check falls back to the offline 'local' checker, and push to
+    The decision model falls back to the offline 'local' one, and push to
     talk is off until a speech model on this computer is picked. A job the user
     named (config file, FREEFALL_* variable or flag, `cfg.named`) keeps
     what they named. Changes `cfg`; returns what it changed, in plain words.
@@ -140,8 +140,8 @@ def keep_local(cfg: Config) -> list[str]:
 
 
 def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:v3") -> list[str]:
-    """The safety check and speech-to-text the user did not name stay on this
-    computer: the offline 'local' checker, and push to talk off. Used by
+    """The decision model and speech-to-text the user did not name stay on this
+    computer: the offline 'local' one, and push to talk off. Used by
     keep_local, and by `serve --only-named-hosted` (the Windows client's
     bundled brain, which inherits the shell's keys: a key in the environment
     alone never sends anything to that company). `why` starts each note.
@@ -150,8 +150,8 @@ def keep_unnamed_local(cfg: Config, why: str, voice_hint: str = "--stt parakeet:
     notes = []
     if "decider" not in cfg.named and not is_local("decider", cfg.decider, cfg):
         notes.append(
-            f"{why}, so the safety check uses the offline 'local' "
-            f"checker instead of {cfg.decider} (set decider to choose a hosted one)"
+            f"{why}, so the decision model is the offline 'local' "
+            f"one instead of {cfg.decider} (set decider to choose a hosted one)"
         )
         cfg.decider = "local"
     if "stt" not in cfg.named and not stt_is_local(cfg.stt, cfg):

@@ -1,12 +1,12 @@
-"""Only one of the three interrupts the run can get is the user.
+"""Only one of the two interrupts the run can get is the user.
 
-A key or the mouse raises "user ...", the stale-plan watch raises
-"needs_replan" and a line the client rejected raises "command rejected"
-(server/dispatch.py). The flag carried no reason, so the run recovered from all
-three as a takeover: it waited for the user's keyboard to go idle and told the
-model the user had interrupted. A replan then stalled behind someone typing in
-another app, the model was told a false thing about the user, and on the last
-turn the wait was skipped and the takeover was lost, ending as max_turns.
+A key or the mouse raises "user ..." and a line the client rejected raises
+"command rejected" (server/dispatch.py). The flag carried no reason, so the run
+recovered from both as a takeover: it waited for the user's keyboard to go idle
+and told the model the user had interrupted. The next turn then stalled behind
+someone typing in another app, the model was told a false thing about the user,
+and on the last turn the wait was skipped and the takeover was lost, ending as
+max_turns.
 
 Offline: scripted planner, fake decider, synthetic frames, dry-run backend.
 """
@@ -20,7 +20,6 @@ from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
@@ -65,14 +64,13 @@ def make(script, reason="user key_down", idle=None, **cfg):
     ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, clock.now(), display=DISPLAY))
     killswitch = KillSwitch()
     provider = Interrupting(script=script, chunk=1024, reason=reason)
-    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    decider = FakeDecider()
     printed: list[str] = []
     brain = Brain(
         provider=provider,
         decider=decider,
         ring=ring,
         executor=Executor(DryRunBackend(), clock, killswitch),
-        gate=SafetyGate(decider),
         clock=clock,
         killswitch=killswitch,
         config=BrainConfig(**{"max_turns": 2, "max_seconds": 30, "app_response_timeout_s": 0.01, **cfg}),
@@ -84,26 +82,20 @@ def make(script, reason="user key_down", idle=None, **cfg):
 
 
 def turn_context(provider, turn):
-    return provider.calls[turn]["messages"][1].content
+    return provider.calls[turn]["messages"][-1].content
 
 
 def test_a_rejected_line_does_not_tell_the_model_the_user_interrupted():
-    brain, provider, printed = make(["click 10 10\n", 'say "trying another way"\n'], reason="command rejected")
+    idle = Idle(0.0, 0.0, 2.0)  # the user is typing in another app
+    brain, provider, printed = make(
+        ["click 10 10\n", 'say "trying another way"\n'], reason="command rejected", idle=idle
+    )
     result = asyncio.run(brain.run("open the window"))
     assert result.turns == 2  # the run planned again, as it did before
+    assert idle.calls == 0  # a rejected line is no reason to wait for a keyboard
     assert TAKEOVER not in turn_context(provider, 1)
     assert REJECTED in turn_context(provider, 1)  # the model is told its own line was rejected
     assert not any("waiting for the user to be idle" in line for line in printed)
-
-
-def test_a_replan_does_not_wait_for_the_users_keyboard():
-    idle = Idle(0.0, 0.0, 2.0)  # the user is typing in another app
-    brain, provider, _ = make(["click 10 10\n", 'say "replanning"\n'], reason="needs_replan", idle=idle)
-    result = asyncio.run(brain.run("open the window"))
-    assert result.turns == 2
-    assert idle.calls == 0  # a screen that changed on its own is no reason to wait for a keyboard
-    assert TAKEOVER not in turn_context(provider, 1)
-    assert REJECTED not in turn_context(provider, 1)
 
 
 def test_a_takeover_still_waits_for_the_user_to_be_idle():
@@ -131,21 +123,21 @@ def test_a_takeover_past_the_deadline_ends_the_run_instead_of_waiting():
 
 
 def test_a_key_pressed_while_a_held_drag_is_let_go_is_a_takeover():
-    # A replan interrupts a drag with the button still down; the user presses
+    # A rejected line interrupts a drag with the button still down; the user presses
     # a key while the run moves back and lets go. That key must not be lost.
     idle = Idle(0.0, 2.0)
     brain, provider, printed = make(
-        ["move 10 72\nhold mouse\nmove 70 74\n", 'say "going on"\n'], reason="needs_replan", idle=idle
+        ["move 10 72\nhold mouse\nmove 70 74\n", 'say "going on"\n'], reason="command rejected", idle=idle
     )
-    provider.fired = True  # the replan comes once the drag has moved, not on the first chunk
+    provider.fired = True  # the interrupt comes once the drag has moved, not on the first chunk
     dispatch = brain._dispatch
 
-    async def replan_after_the_drag(cmd, *args, **kwargs):
+    async def reject_after_the_drag(cmd, *args, **kwargs):
         await dispatch(cmd, *args, **kwargs)
         if cmd.raw == "move 70 74":
-            brain.interrupt("needs_replan")
+            brain.interrupt("command rejected")
 
-    brain._dispatch = replan_after_the_drag
+    brain._dispatch = reject_after_the_drag
     let_go = brain._let_go_before_exit
     held = []
 

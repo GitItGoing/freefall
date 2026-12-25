@@ -425,12 +425,14 @@ def test_tool_lines_are_cleaned_and_capped():
         "press cmd+t",
         "a",
         "b",
-        "wait 10",
+        "  wait 10  ",  # the parser drops spaces; a t line types them
     ]
+    longest = "t " + "x" * 2000
+    assert chatgpt.split_lines({"lines": [longest]}) == [longest]
     assert chatgpt.split_lines({"lines": 'done "x"'}) == ['done "x"']
     assert chatgpt.split_lines({"nope": 1}) == [] and chatgpt.split_lines(None) == []
     assert len(chatgpt.split_lines({"lines": ["wait 1"] * 100})) == chatgpt.MAX_LINES_PER_CALL
-    assert len(chatgpt.split_lines({"lines": ["x" * 5000]})[0]) == chatgpt.MAX_LINE_CHARS
+    assert len(chatgpt.split_lines({"lines": ["x" * 50_000]})[0]) == chatgpt.MAX_LINE_CHARS
 
 
 def test_input_keeps_images_in_memory_and_prompt_in_instructions():
@@ -565,8 +567,8 @@ def test_a_cancelled_request_is_cancelled_at_every_loop_step():
 
 
 def test_a_cancel_that_lands_as_a_message_arrives_still_cancels_the_turn():
-    """The brain cancels a speculative planner turn when step_done says the
-    task is done. On Python 3.11, asyncio.wait_for dropped that cancel when
+    """The brain cancels a planner turn it no longer needs (a stop, a takeover).
+    On Python 3.11, asyncio.wait_for dropped that cancel when
     Codex's next message (here turn/completed) arrived in the same loop step:
     the stream then ended normally and the brain waited forever for a turn
     it had cancelled. The cancel must win."""
@@ -827,8 +829,7 @@ async def send(ws, kind, **data):
 
 def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
     """The done check: speech-free text task -> Freefall brain -> chatgpt: provider ->
-    stub Codex app-server -> freefall_commands tool -> safety gate -> dry-run
-    command for the FixtureApp client, acknowledged, task done."""
+    stub Codex app-server -> freefall_commands tool -> dry-run command for the FixtureApp client, acknowledged, task done."""
     cfg = Config(provider="chatgpt:", decider="local", codex_bin=codex.exe, data_dir=str(codex.home / "data"))
 
     async def run():
@@ -874,14 +875,9 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
     assert final["state"] == "done", final
     cmds = [c for e in events if e["type"] == "computer.commands" for c in e["data"]["cmds"]]
     assert [c["line"] for c in cmds] == ["press cmd+t", 'done "opened a new Safari tab"']
-    safety = [e["data"] for e in events if e["type"] == "computer.safety.finished"]
-    assert safety and all(s["outcome"] == "allow" for s in safety)  # the same gate as every provider
     created = next(e["data"] for e in events if e["type"] == "session.created")
     assert created.get("mode", "dry-run") == "dry-run"
     sent = [e["in"] for e in codex.entries() if "in" in e]
     tool_answers = [m for m in sent if "result" in m and "contentItems" in m["result"]]
     assert len(tool_answers) == 1
-    print(
-        f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
-        f"{len(safety)} safety check(s) allow, final state {final['state']}"
-    )
+    print(f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, final state {final['state']}")

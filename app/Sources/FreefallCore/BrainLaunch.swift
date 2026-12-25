@@ -64,8 +64,8 @@ public enum BrainLaunch {
 
     /// The accounts handed to the brain the app starts: the selected
     /// provider's key, the Live model's key, and the OpenAI key, which the
-    /// brain uses for push-to-talk speech-to-text and the safety checker (it
-    /// falls back to an offline checker without one). Other saved keys stay
+    /// brain uses for push-to-talk speech-to-text and the decision model (it
+    /// falls back to an offline one without a key). Other saved keys stay
     /// in the Keychain.
     public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
@@ -116,7 +116,7 @@ public enum BrainLaunch {
     /// A fresh owner token for each brain the app starts: 32 random bytes
     /// as hex. The app sends it in session.create so the brain knows the
     /// session is the app that started it, the only client whose Drive
-    /// consent, confirmations and Live provider count as the user's
+    /// consent and Live provider count as the user's
     /// settings. Kept in memory only: never in arguments, files or logs.
     public static func newOwnerToken() -> String {
         var rng = SystemRandomNumberGenerator()  // the system CSPRNG

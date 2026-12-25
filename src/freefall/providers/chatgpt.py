@@ -24,7 +24,7 @@ What Freefall does and does not do here:
   empty folder. The model gets exactly one tool, `freefall_commands`, which
   hands Freefall command lines back.
 - Lines from that tool are yielded as plain text, so they go through the same
-  LineParser, safety gate and mode (dry-run, background, drive) as every other
+  LineParser and mode (dry-run, background, drive) as every other
   provider. If Codex starts any other tool, the turn is interrupted and the
   step fails closed.
 
@@ -51,12 +51,11 @@ from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
-MAX_LINE_CHARS = 2000
+MAX_LINE_CHARS = 20_000  # longer than any line the parser takes: a line cut here could still run
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
-    'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
-    'done "summary"). Freefall checks every line with its safety gate before anything happens.'
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command from your "
+    "instructions (for example: c 412 230, t hello, p return, done sent it)."
 )
 TOOL_SPEC: dict[str, Any] = {
     "type": "function",
@@ -717,8 +716,7 @@ def split_lines(raw: Any) -> list[str]:
         if not isinstance(item, str):
             continue
         for line in item.replace("\r", "\n").split("\n"):
-            line = line.strip()
-            if line:
+            if line.strip():  # spaces around it stay: `t` types them
                 out.append(line[:MAX_LINE_CHARS])
     return out[:MAX_LINES_PER_CALL]
 
@@ -872,8 +870,8 @@ class ChatGPTProvider:
                                 "contentItems": [
                                     {
                                         "type": "inputText",
-                                        "text": f"Freefall received {len(lines)} line(s). Each one goes through its safety "
-                                        "gate; you will see the result in the next screenshot. End your turn now.",
+                                        "text": f"Freefall received {len(lines)} line(s). You will see the result "
+                                        "in the next screenshot. End your turn now.",
                                     }
                                 ],
                             },
@@ -921,8 +919,8 @@ class ChatGPTProvider:
                         raise ProviderError(codex_error("Codex turn failed", err, self.model))
                     break
             if not sent_lines and "".join(text).strip():
-                # The model wrote its lines as chat text: the parser and the
-                # safety gate decide what they are, as for any text provider.
+                # The model wrote its lines as chat text: the parser
+                # decides what they are, as for any text provider.
                 self.timing.mark_token()
                 yield "".join(text).strip() + "\n"
         except TimeoutError as exc:

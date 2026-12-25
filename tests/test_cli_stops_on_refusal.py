@@ -1,9 +1,9 @@
-"""The CLI planner stops when an action fails or the user declines it.
+"""The CLI planner stops when an action fails or the user takes over, and a
+held mouse button is let go where it went down.
 
-Ports public #296 (Theskr142). A declined or failed line inside `point`
-already stops the run (#92); this covers every mutating line. The app's
-brain (SessionBrain) stops or recovers on each line itself and is
-unchanged.
+Ports public #296 (Theskr142). A failed line inside `point` already stops
+the run (#92); this covers every mutating line. The app's brain
+(SessionBrain) stops or recovers on each line itself.
 """
 
 import asyncio
@@ -15,9 +15,8 @@ import pytest
 
 from freefall.act import windows
 from freefall.brain import loop
-from freefall.brain.loop import RETURN_KEYCODES
+from freefall.brain.loop import NO, RETURN_KEYCODES, YES
 from freefall.commands import parse_line
-from freefall.decide.fake import FakeDecider
 
 from coarse_clock import as_windows_clock
 from test_brain import make
@@ -85,29 +84,29 @@ def test_esc_twice_during_typing_still_stops_the_run_with_its_own_reason():
     assert [(e.kind, e.text) for e in backend.posted] == [("unicode", "x" * 20)]
 
 
+LINE = "x" * 45
+
+
 def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03):
-    """
-    Return). The monitor's callback for one more key runs delay_s after the
+    """A type line after a question, and the user says yes at the terminal
+    ("y", Return). The monitor's callback for one more key runs delay_s after the
     prompt returned, on the tap thread as on a real Mac, while the backend
     types 20 characters per chunk, pace_s apart (the event loop is blocked
     while it posts one). Fake input only."""
-    script = 'type "' + "x" * 45 + '"\n'
-    brain, provider, backend, _ = make(
-        script, decider=FakeDecider({"risk": 4}), dry_run=False, max_turns=1, app_response_timeout_s=0.01
-    )
+    script = f'pu(Go on?)\ntype "{LINE}"\n'
+    brain, provider, backend, _ = make(script, dry_run=False, max_turns=1, app_response_timeout_s=0.01)
     brain.executor.live = True
-    brain.gate.live = True
     key_scheduled = False
     holder = {}
 
-    async def confirm(cmd, verdict):
-        # terminal_confirm waits on input() in a thread: the loop handles the
-        # "y" while the prompt is still open.
+    async def ask(question):
+        # The terminal is read in a thread: the loop handles the "y" while
+        # the prompt is still open.
         holder["monitor"].handle("key_down", 16, tagged=False)
         await asyncio.sleep(0.005)
-        return True
+        return YES
 
-    brain.gate.confirm = confirm
+    brain.ask_user = ask
     post = backend.post
 
     def paced(event):
@@ -119,7 +118,7 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
             time.sleep(pace_s)
             return
         key_scheduled = True
-        # Starting a thread inside confirm can take longer than delay_s on
+        # Starting a thread inside ask can take longer than delay_s on
         # Windows. Schedule during the first chunk, after the prompt closed,
         # and stamp the intended key time relative to that actual close.
         pressed = brain._answered_t + delay_s
@@ -130,6 +129,7 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
 
     backend.post = paced
     result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
+    assert brain._answered_t > 0  # the question was asked
     return brain, backend, result
 
 
@@ -156,7 +156,7 @@ def test_a_late_return_after_the_prompt_does_not_cut_the_approved_line(host, key
     if clock == "windows":
         as_windows_clock(monkeypatch)
     brain, backend, result = approved_type_line_with_a_key_after_the_prompt(keycode, delay_s)
-    assert "".join(e.text for e in backend.posted) == "x" * 45
+    assert "".join(e.text for e in backend.posted) == LINE
     assert brain.takeovers == 0 and "typing interrupted" not in (result.summary or "")
 
 
@@ -171,7 +171,7 @@ def test_a_late_return_the_busy_loop_handles_after_the_grace_window_is_still_the
         as_windows_clock(monkeypatch)
     keycode = min(RETURN_KEYCODES)
     brain, backend, result = approved_type_line_with_a_key_after_the_prompt(keycode, 0.02, pace_s=0.25)
-    assert "".join(e.text for e in backend.posted) == "x" * 45
+    assert "".join(e.text for e in backend.posted) == LINE
     assert brain.takeovers == 0 and "typing interrupted" not in (result.summary or "")
 
 
@@ -203,82 +203,12 @@ def test_failed_cli_open_cannot_type_in_the_previous_app():
     assert "needs the Freefall app client" in result.timings[0].extra["error"]
 
 
-def test_declined_step_does_not_run_following_keys_or_retry():
-    asked = []
-
-    async def decline(cmd, verdict):
-        asked.append(cmd.verb)
-        return False
-
-    script = 'type "sample"\npress tab\ndone "filled"\n'
-    brain, provider, backend, _ = make(
-        script, decider=FakeDecider({"risk": 4}), dry_run=False, app_response_timeout_s=0.01
-    )
-    brain.gate.live = True
-    brain.gate.confirm = decline
-    result = asyncio.run(brain.run("fill the form"))
-    assert asked == ["type"] and backend.posted == []
-    assert result.status == "stopped" and len(provider.calls) == 1
-    assert [t.extra["verdict"] for t in result.timings] == ["deny"]
-
-
-def test_typing_no_at_the_prompt_does_not_trigger_another_attempt():
-    brain, provider, backend, _ = make(
-        'type "sample"\n', decider=FakeDecider({"risk": 4}), dry_run=False, app_response_timeout_s=0.01
-    )
-
-    async def decline(cmd, verdict):
-        # The input monitor also sees the user's answer in the terminal.
-        brain.interrupt("user key_down")
-        return False
-
-    brain.gate.live = True
-    brain.gate.confirm = decline
-    result = asyncio.run(brain.run("fill the form"))
-    assert result.status == "stopped" and len(provider.calls) == 1
-    assert backend.posted == []
-
-
-def test_a_declined_release_still_lets_go_where_the_mouse_went_down_before_the_run_stops():
-    # The stop comes after the refused release's own let-go, which it
-    # would otherwise skip as interrupted.
-    async def decline(cmd, verdict):
-        return False
-
-    script = 'move 10 72\nhold mouse\nmove 70 74\nrelease mouse\npress tab\ndone "x"\n'
-    brain, provider, backend, _ = make(script, decider=ReleaseIsRisky(), dry_run=False, app_response_timeout_s=0.01)
-    brain.gate.live = True
-    brain.gate.confirm = decline
-    result = asyncio.run(brain.run("drag"))
-    lines = [t.command for t in result.timings]
-    assert result.status == "stopped" and result.summary == "release denied", result.summary
-    # The refused release moved back to the press point and let go there.
-    assert lines[-2:] == ["move 10 72  [release where pressed]", "release mouse  [release where pressed]"], lines
-    kinds = [e.kind for e in backend.posted]
-    assert kinds.count("mouse_down") == 1 and kinds[-1] == "mouse_up"
-    assert "key_down" not in kinds  # press tab never ran
-
-
-class ReleaseIsRisky(FakeDecider):
-    """Scores only the release as risky, so the hold runs and the release asks."""
-
-    async def decide(self, questions, *, text="", images=(), state=None):
-        self.answers = {"risk": 4 if "Proposed action: release" in text else 0, "step_done": 0.0}
-        return await super().decide(questions, text=text, images=images, state=state)
-
-
-class PressIsRisky(FakeDecider):
-    async def decide(self, questions, *, text="", images=(), state=None):
-        self.answers = {"risk": 4 if "Proposed action: press" in text else 0, "step_done": 0.0}
-        return await super().decide(questions, text=text, images=images, state=state)
-
-
 DRAG = "move 10 72\nhold mouse\nmove 70 74\n"
 
 
 def lets_go_where_it_went_down(posted):
-    """The button went down after the first move; a stop drags it back
-    there and lets go there, not where the drag had got to."""
+    """The button went down after the first move; a stop drags it
+    back there and lets go there, not where the drag had got to."""
     down = posted[0]  # the first move: where `hold mouse` pressed
     assert down.kind == "mouse_move"
     assert [e.kind for e in posted].count("mouse_down") == 1
@@ -287,20 +217,19 @@ def lets_go_where_it_went_down(posted):
     assert (back.x, back.y) == (up.x, up.y) == (down.x, down.y)
 
 
-def test_a_declined_line_mid_drag_stops_the_run_and_lets_go_where_the_mouse_went_down():
-    # The stop used to come before the let-go, so the executor refused the
-    # move back and the button went up where the drag had got to.
-    async def decline(cmd, verdict):
-        return False
+def test_a_no_mid_drag_lets_go_where_the_mouse_went_down_and_the_task_goes_on():
+    script = [DRAG + "pu(Drop it here?)\nrelease mouse\npress tab\n", 'done "x"\n']
+    brain, provider, backend, _ = make(script, dry_run=False, app_response_timeout_s=0.01)
 
-    brain, provider, backend, _ = make(
-        DRAG + 'press a\ndone "x"\n', decider=PressIsRisky(), dry_run=False, app_response_timeout_s=0.01
-    )
-    brain.gate.live = True
-    brain.gate.confirm = decline
+    async def ask(question):
+        return NO
+
+    brain.ask_user = ask
     result = asyncio.run(brain.run("drag"))
-    assert result.status == "stopped" and result.summary == "press denied"
-    lets_go_where_it_went_down(backend.posted)
+    assert result.status == "done" and len(provider.calls) == 2
+    down, back, up = backend.posted[0], *backend.posted[-2:]  # press tab never ran
+    assert (back.kind, back.x, back.y) == ("mouse_drag", down.x, down.y)
+    assert up.kind == "mouse_up" and up.x is None  # up where the pointer is: moved back
 
 
 def test_esc_twice_mid_drag_lets_go_where_the_mouse_went_down():
@@ -342,27 +271,3 @@ def test_a_release_all_line_still_lets_go_where_the_pointer_is():
     kinds = [e.kind for e in backend.posted]
     assert kinds == ["mouse_move", "mouse_down", "mouse_drag", "mouse_up"], kinds
     assert backend.posted[-1].x is None  # up where the drag ended, as planned
-
-
-def test_takeover_while_the_gate_decides_skips_the_typing_line():
-    # The user takes over while the safety gate is
-    # still judging a `type` line. Fake input and a fake decider only;
-    # nothing reaches the OS.
-    class TakeoverDuringRisk(FakeDecider):
-        brain = None
-
-        async def decide(self, questions, **kw):
-            if self.brain is not None and any(q.name == "risk" for q in questions):
-                self.brain.interrupt("user mouse_move")
-                await asyncio.sleep(0)
-            return await super().decide(questions, **kw)
-
-    decider = TakeoverDuringRisk({"risk": 0, "step_done": 0.9})
-    script = 'type "' + "x" * 45 + '"\npress return\ndone "filled"\n'
-    brain, provider, backend, _ = make(script, decider=decider, dry_run=False, app_response_timeout_s=0.01)
-    decider.brain = brain
-    provider.chunk = len(script)
-    brain.executor.live = True
-    asyncio.run(brain.run("fill the form"))
-    assert backend.posted == []
-    assert any(line.endswith("(skipped: interrupted)") and line.startswith("type") for line in brain.confirmed)

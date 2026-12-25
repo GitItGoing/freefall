@@ -1,9 +1,8 @@
 import Foundation
 
-/// What the brain's safety gate reads around an element besides its own
-/// name: the dialog it sits in and, for an element with no name, its nearest
-/// named ancestor. Pure rules, so they are testable without the
-/// Accessibility API.
+/// What the brain reads around an element besides its own name: the dialog
+/// it sits in and, for an element with no name, its nearest named ancestor.
+/// Pure rules, so they are testable without the Accessibility API.
 public enum ElementContext {
     public static let dialogLimit = 200
     public static let nameLimit = 120
@@ -11,10 +10,7 @@ public enum ElementContext {
     /// A container whose title and text make the context of the buttons in
     /// it: a sheet, a dialog or alert window, or a web page's dialog (a group
     /// with subrole AXApplicationDialog or AXApplicationAlertDialog, from
-    /// role="dialog" and role="alertdialog"). An OK button under "Delete
-    /// “Report 12”? This cannot be undone." is a delete. Titled groups are
-    /// not: a settings pane titled "Notifications for sent mail" would make
-    /// every switch in it ask.
+    /// role="dialog" and role="alertdialog"). Titled groups are not.
     public static func isDialog(role: String, subrole: String, title: String) -> Bool {
         role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXSystemDialog"
             || subrole == "AXApplicationDialog" || subrole == "AXApplicationAlertDialog"
@@ -62,7 +58,7 @@ public enum ElementContext {
     }
 
     /// An unnamed control is listed when it has a tooltip or a named
-    /// ancestor, so a pixel click on it can still be named for the gate.
+    /// ancestor, so it can still be named.
     public static func listsUnnamed(pressable: Bool, help: String, ancestor: String) -> Bool {
         pressable && !(help.isEmpty && ancestor.isEmpty)
     }
@@ -73,8 +69,8 @@ public enum ElementContext {
     }
 
     /// A dialog's title and the text in it (static texts, a bounded walk,
-    /// never under a password field), for the gate: "Delete “Report 12”?
-    /// This cannot be undone."
+    /// never under a password field): "Delete “Report 12”? This cannot be
+    /// undone."
     public static func dialogText<N: ContextNode>(of d: N, title: String, maxNodes: Int = 80) -> String {
         var texts: [String] = []
         var stack = Array(d.children.reversed())
@@ -92,8 +88,8 @@ public enum ElementContext {
     /// The dialog text an open container inherits when the walk starts at
     /// the container itself rather than at its window: that of its nearest
     /// dialog ancestor, up to and including its window. A popover in a
-    /// "Delete account? This cannot be undone." dialog keeps that text for
-    /// the gate. "" when no ancestor up to the window is a dialog.
+    /// "Delete account? This cannot be undone." dialog keeps that text.
+    /// "" when no ancestor up to the window is a dialog.
     public static func inheritedDialogText<N: ContextNode>(_ n: N, maxDepth: Int = 32) -> String {
         var p = n.parent
         var depth = 0

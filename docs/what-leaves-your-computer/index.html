@@ -71,7 +71,7 @@
     <thead><tr><th>Role</th><th>Default</th><th>Screen frames</th><th>Audio</th><th>Accessibility text</th></tr></thead>
     <tbody>
       <tr><th>Planner</th><td data-label="Default">OpenRouter, Gemini Flash Lite</td><td data-label="Screen frames">Yes</td><td data-label="Audio">No (gets the transcript text)</td><td data-label="Accessibility text">Yes, with a target app</td></tr>
-      <tr><th>Decision model</th><td data-label="Default">OpenAI Decisions</td><td data-label="Screen frames">Yes, the current frame</td><td data-label="Audio">No</td><td data-label="Accessibility text">In Live mode, candidate element names for <code>find</code></td></tr>
+      <tr><th>Decision model</th><td data-label="Default">OpenAI Decisions</td><td data-label="Screen frames">Yes, the current frame</td><td data-label="Audio">No</td><td data-label="Accessibility text">In Live mode, names and values of candidate elements for <code>find</code></td></tr>
       <tr><th>Speech to text</th><td data-label="Default">OpenAI transcription</td><td data-label="Screen frames">No</td><td data-label="Audio">Yes, while you talk</td><td data-label="Accessibility text">No</td></tr>
       <tr><th>Live model (preview, off by default)</th><td data-label="Default">Gemini Live</td><td data-label="Screen frames">Yes, about one per second while you talk</td><td data-label="Audio">Yes, while Live is on</td><td data-label="Accessibility text">The name of the element <code>find</code> matched</td></tr>
       <tr><th>Grounder (Live <code>find</code> fallback)</th><td data-label="Default">Gemini Computer Use</td><td data-label="Screen frames">Yes, when the accessibility list has no match</td><td data-label="Audio">No</td><td data-label="Accessibility text">No</td></tr>
@@ -79,18 +79,20 @@
     </tbody>
   </table>
   </div>
-  <p class="muted small">The decision model can be set to <code>local</code>, offline heuristics that send nothing. The grounder can be turned off so <code>find</code> uses accessibility only.</p>
+  <p class="muted small">The decision model can be set to <code>local</code> to use offline heuristics that send nothing. The grounder can be turned off so <code>find</code> uses accessibility only.</p>
 
   <h2>Per provider</h2>
   <div class="table stack">
   <table>
     <thead><tr><th>Provider</th><th>Gets data when you use it as</th><th>Screen frames</th><th>Audio</th><th>Accessibility text</th></tr></thead>
     <tbody>
-      <tr><th>OpenAI</th><td data-label="Gets data when you use it as">Planner, decision model, speech to text (default), Realtime live model</td><td data-label="Screen frames">Yes</td><td data-label="Audio">Yes, for speech to text or Realtime</td><td data-label="Accessibility text">Yes, as planner</td></tr>
+      <tr><th>OpenAI</th><td data-label="Gets data when you use it as">Planner, decision model, speech to text (default), Realtime live model</td><td data-label="Screen frames">Yes</td><td data-label="Audio">Yes, for speech to text or Realtime</td><td data-label="Accessibility text">Yes, as planner or decision model</td></tr>
       <tr><th>Anthropic</th><td data-label="Gets data when you use it as">Planner</td><td data-label="Screen frames">Yes</td><td data-label="Audio">No</td><td data-label="Accessibility text">Yes</td></tr>
       <tr><th>Google Gemini</th><td data-label="Gets data when you use it as">Planner, Gemini Live, Computer Use grounder, speech to text</td><td data-label="Screen frames">Yes</td><td data-label="Audio">Yes, for Live or speech to text</td><td data-label="Accessibility text">Yes, as planner</td></tr>
-      <tr><th>OpenRouter</th><td data-label="Gets data when you use it as">Planner (default route), decision model</td><td data-label="Screen frames">Yes</td><td data-label="Audio">No</td><td data-label="Accessibility text">Yes, as planner</td></tr>
-      <tr><th>TypeSafe (Jev)</th><td data-label="Gets data when you use it as">Decision model, only if you pick it</td><td data-label="Screen frames">Yes, the current frame</td><td data-label="Audio">No</td><td data-label="Accessibility text">No</td></tr>
+      <tr><th>OpenRouter</th><td data-label="Gets data when you use it as">Planner (default route), decision model</td><td data-label="Screen frames">Yes</td><td data-label="Audio">No</td><td data-label="Accessibility text">Yes, as planner or decision model</td></tr>
+      <tr><th>Amazon Web Services (Bedrock, in your own account)</th><td data-label="Gets data when you use it as">Planner, only if you pick it</td><td data-label="Screen frames">Yes</td><td data-label="Audio">No</td><td data-label="Accessibility text">Yes</td></tr>
+      <tr><th>Google Cloud (Vertex AI, in your own project)</th><td data-label="Gets data when you use it as">Planner, only if you pick it. For a Claude model with data sharing on, Anthropic gets the same data</td><td data-label="Screen frames">Yes</td><td data-label="Audio">No</td><td data-label="Accessibility text">Yes</td></tr>
+      <tr><th>TypeSafe (Jev)</th><td data-label="Gets data when you use it as">Decision model, only if you pick it</td><td data-label="Screen frames">Yes, the current frame</td><td data-label="Audio">No</td><td data-label="Accessibility text">In Live mode, for <code>find</code></td></tr>
       <tr><th>Local: Ollama, LM Studio, vLLM</th><td data-label="Gets data when you use it as">Planner</td><td colspan="3" data-label="Screen frames, Audio, Accessibility text">Stays on your machine</td></tr>
     </tbody>
   </table>
@@ -105,7 +107,7 @@
   </ul>
 
   <h2>What stays on your Mac</h2>
-  <p>Text Freefall types for you (a search, a reply, a password or a card number after you said yes) is kept in memory for the running task only. Every file and log on your Mac keeps it as its length and a kind, such as <code>[typed 12 chars: password]</code>, never the text: the timing logs under <code>runs/</code>, the task store, the brain's log and the app's task history (a value of one or two characters is replaced in the typing step itself, not elsewhere in a line). The step list on screen shows the text until the app quits. There is no setting that keeps typed text. Your requests and the model's replies stay in those logs, readable by your user only.</p>
+  <p>Text Freefall types for you (a search, a reply, a password or a card number) is kept in memory for the running task only. Every file and log on your Mac keeps it as its length and a kind, such as <code>[typed 12 chars: password]</code>, never the text: the timing logs under <code>runs/</code>, the task store, the brain's log and the app's task history (a value of one or two characters is replaced in the typing step itself, not elsewhere in a line). The step list on screen shows the text until the app quits. There is no setting that keeps typed text. Your requests and the model's replies stay in those logs, readable by your user only.</p>
 
   <h2 id="local">Keep everything on your Mac</h2>
   <ol>

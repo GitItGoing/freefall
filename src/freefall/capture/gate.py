@@ -25,11 +25,11 @@ def downscale(img: Image.Image, max_edge: int) -> Image.Image:
     return img.resize(size, Image.Resampling.BILINEAR)
 
 
-def encode_jpeg(img: Image.Image, quality: int = 70) -> bytes:
+def encode_jpeg(img: Image.Image, quality: int = 70, optimize: bool = False) -> bytes:
     if img.mode != "RGB":
         img = img.convert("RGB")
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=quality, optimize=False)
+    img.save(buf, format="JPEG", quality=quality, optimize=optimize)
     return buf.getvalue()
 
 

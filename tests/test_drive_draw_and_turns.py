@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from freefall.brain.prompt import DRAW_IN_APP, DRAW_SECTION, system_prompt
+from freefall.brain.prompt import DRAW_SECTION, system_prompt
 from freefall.cli import _config_from_args, build_parser
 from freefall.config import DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS, Config, ConfigError, load_config
 from freefall.providers.fake import FakeProvider
@@ -27,34 +27,28 @@ from test_brain import _clicks, _live, _screen_moves_after_each_action
 @pytest.mark.parametrize("space", ["pixels", "norm1000"])
 def test_the_acting_prompt_says_the_model_can_draw_with_the_mouse(platform, draw, space):
     prompt = system_prompt(space, platform=platform, app_client=True, draw=draw)
-    assert DRAW_IN_APP in prompt
-    assert "You can draw." in prompt and "Never reply that you cannot draw." in prompt
+    assert "To draw a curve in an app: h mouse, m X Y for each point, u mouse." in prompt
     # The commands it names are the ones the command list offers.
-    for command in ("drag X1 Y1 X2 Y2", "hold mouse left", "move X Y", "release mouse"):
-        assert command in prompt
-    assert "hold mouse [left|right|middle] | release mouse" in prompt
-    # It sits with the other working rules, after the command list.
-    assert prompt.index("How to work:") < prompt.index("You can draw.")
+    for row in (": d X Y X Y\n", ": h mouse\n", ": m X Y\n", ": u mouse\n"):
+        assert row in prompt
 
 
 def test_the_overlay_section_is_not_mistaken_for_the_way_to_draw():
     prompt = system_prompt(platform="macos", app_client=True, draw=True)
     assert DRAW_SECTION in prompt
-    assert "Marking up the user's screen (an overlay" in prompt
-    assert "to draw in the app itself, use the mouse" in prompt
-    assert "Drawing on the user's screen" not in prompt
+    assert "over the apps and not in them" in prompt
 
 
 @pytest.mark.parametrize("draw", [True, False])
 def test_guide_mode_never_acts_so_it_gets_no_mouse_drawing(draw):
     prompt = system_prompt(guide=True, platform="macos", draw=draw)
-    assert "You can draw." not in prompt and "hold mouse left" not in prompt
+    assert "h mouse" not in prompt and "To draw a curve" not in prompt
 
 
 def test_a_drawing_path_in_the_prompt_parses_and_runs_as_a_drag():
     """The lines the prompt teaches post a press, moves with the button down,
     and one release."""
-    path = "hold mouse left\nmove 120 200\nmove 160 180\nmove 200 200\nrelease mouse\n"
+    path = "h mouse\nm 120 200\nm 160 180\nm 200 200\nu mouse\n"
     brain, _, backend, _ = _live(["move 100 200\n" + path + 'done "drew it"\n'], max_turns=1)
     asyncio.run(brain.run("draw a curve in the canvas"))
     kinds = [e.kind for e in backend.posted]
@@ -128,13 +122,6 @@ def test_the_app_session_gives_the_brain_the_modes_turn_limit(mode, cfg, turns):
 
 
 # ----------------------------------------- runaway runs still stop at 10 turns
-
-
-def test_the_repeat_detector_still_stops_a_ten_turn_run_at_turn_three():
-    brain, provider, backend, _ = _live("click 746 519\n", max_turns=DRIVE_MAX_TURNS)
-    result = asyncio.run(brain.run("open the video"))
-    assert result.status == "stuck" and result.turns == 3
-    assert len(provider.calls) == 3 and _clicks(backend) == 2
 
 
 def test_a_run_that_keeps_changing_the_screen_stops_at_ten_turns():

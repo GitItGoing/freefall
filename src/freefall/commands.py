@@ -1,6 +1,20 @@
 """Line-command grammar, incremental parser and validation.
 
-One command per line; a line is executed as soon as its newline arrives.
+One command per line; a line is executed as soon as its newline arrives. The
+planner is taught the short form (lowercase only):
+
+    c X Y    c X Y r    c X Y m    c X Y 2    c #N      (click: right, middle,
+                         double; press or focus element N)
+    t TEXT              (types all of TEXT up to the end of the line, exactly
+                         as written: no quotes, no escapes)
+    p return    p ctrls    p ctrlshiftt    p ctrl+s     (press)
+    m X Y    d X Y X Y    s X Y DX DY                   (move, drag, scroll)
+    h KEY    u KEY    h mouse    u mouse                (hold, release)
+    o NAME    w MS    i X Y W H    n TEXT               (open, wait, inspect,
+                         note; say TEXT and done TEXT need no quotes either)
+
+Each short line is turned into its long line below, which is what goes to the
+client; `Command.source` keeps the short one. The long form works too:
 
     move X Y            click X Y [left|right|middle] [xN]     double X Y
     drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
@@ -8,9 +22,12 @@ One command per line; a line is executed as soon as its newline arrives.
     hold mouse [left|right|middle] | release mouse
     inspect X Y W H     say "short spoken reply"                done "summary"
     task add "..." | task activate ID | task done ID | note "..."
+    pu(question)        (prompt user: a yes/no question the user answers before
+                         the lines after it run; never sent as a line)
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
-    open "Safari" | open "Downloads"  (open or bring forward an app, or open a
-                                       folder; the client resolves the name)
+    open "Safari" | open "Downloads" | open "https://..."
+                        (open or bring forward an app, or open a folder, a path
+                         or a link of any scheme; the client resolves it)
     copy X Y W H        (copy that part of the screenshot to the clipboard as
                          an image; the brain crops the frame, the client only
                          puts the picture on the clipboard)
@@ -41,8 +58,7 @@ from dataclasses import dataclass, field
 from typing import Any, Union
 
 from . import draw
-from .act.keys import MODIFIERS, normalize_key, parse_combo
-from .open_links import link_error
+from .act.keys import ALIASES, MODIFIERS, normalize_key, parse_combo
 from .typed_text import remember as remember_typed
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
@@ -68,6 +84,7 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    "pu",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -84,19 +101,12 @@ VERB_ALIASES = {
     "finish": "done",
     "write": "type",
 } | draw.DRAW_ALIASES
-# Commands that change the outside world (used by safety and timing).
+# Commands that change the outside world (used by timing).
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
-# Mouse drawing in one turn, enforced by the brain where lines run (not only
-# said in the prompt): at most this many strokes (a `drag` line, or a `hold
-# mouse` ... `release mouse` path), and at most this many `move` points while
-# the button is held. Past either, the rest of the turn is skipped (a release
-# that lets go of a held button still runs) and the model goes on next turn.
-MAX_STROKES_PER_TURN = 6
-MAX_STROKE_POINTS = 40
 # Rectangles of the screenshot: X Y W H.
 RECT_VERBS = {"inspect", "highlight", "copy"}
 # Guide mode shows, it never acts: `point X Y` (point_at), `point #N`
@@ -115,7 +125,7 @@ MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
-MAX_OPEN_CHARS = 200
+MAX_OPEN_CHARS = 8_192
 MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
@@ -146,29 +156,6 @@ def element_role(el: dict) -> str:
     return (r[2:] if r.startswith("AX") else r).lower() or "element"
 
 
-def element_describe(el: dict) -> str:
-    """`button "Send"`; an unnamed element by its nearest named ancestor
-    (`button in "Message actions"`). Untrusted app text, name capped at 80."""
-    name = element_name(el)
-    if name:
-        return f"{element_role(el)} {quote(name[:80])}"
-    ancestor = el.get("ancestor")
-    if isinstance(ancestor, str) and ancestor.strip():
-        return f"{element_role(el)} in {quote(ancestor.strip()[:80])}"
-    return element_role(el)
-
-
-def element_names(el: dict) -> list[str]:
-    """Every name the element goes by, for the safety gate's name floor: all
-    of title, label, placeholder, help and id (an icon button titled "🗑"
-    may have id "delete-button"), and the nearest named ancestor when the
-    element has no name of its own."""
-    out = [v.strip() for k in NAME_KEYS if isinstance(v := el.get(k), str) and v.strip()]
-    if not out and isinstance(a := el.get("ancestor"), str) and a.strip():
-        out.append(a.strip())
-    return out
-
-
 def element_dialog(el: dict) -> str:
     """The title and text of the dialog, sheet or alert the element
     sits in (`Delete "Report 12"? This cannot be undone.`), or ""."""
@@ -178,21 +165,6 @@ def element_dialog(el: dict) -> str:
 
 def command_element(cmd: "Command") -> dict | None:
     return cmd.args.get("element") if cmd.verb in ELEMENT_REF_VERBS else None
-
-
-def element_text(cmd: "Command") -> str:
-    """What an element id stands for: `button "Send"` (name capped at 80
-    characters), or "" for other commands. Role and name come from the
-    target app, so callers treat this as untrusted app text."""
-    el = command_element(cmd)
-    return element_describe(el) if el else ""
-
-
-def describe_command(cmd: "Command") -> str:
-    """The line plus what an element id stands for, for the confirmation pill
-    and logs: `press #12 (button "Send")`."""
-    what = element_text(cmd)
-    return f"{cmd.raw} ({what})" if what else cmd.raw
 
 
 @dataclass
@@ -222,9 +194,50 @@ class Rejected:
 
 Parsed = Union[Command, Rejected]
 
+# Short names of verbs with plain arguments; t, o and n take text (_text_line).
+SHORT_VERBS = {
+    "c": "click",
+    "p": "press",
+    "m": "move",
+    "d": "drag",
+    "s": "scroll",
+    "h": "hold",
+    "u": "release",
+    "w": "wait",
+    "i": "inspect",
+}
+_SHORT_NEEDS = {
+    "m": (2, "m needs X Y"),
+    "d": (4, "d needs X Y X Y"),
+    "s": (4, "s needs X Y DX DY"),
+    "w": (1, "w needs MS"),
+    "i": (4, "i needs X Y W H"),
+}
+_CLICK_OPTIONS = {"l": "left", "r": "right", "m": "middle", "1": "x1", "2": "x2", "3": "x3"}
+_SHORT_TEXT = re.compile(r"([ton])(?:[ \t](.*))?$", re.S)
+# Verbs whose options may arrive in the brackets of a grammar: `click 5 6 [left]`.
+_BRACKET_VERBS = POINTER | {"press", "hold", "release", "wait", "copy"}
+_BRACKETS = re.compile(r"\[([^\[\]]+)\]")
+# Text elements: `c #N` puts the cursor there. Pressing one can run the
+# field's own action (Linux), which may submit it.
+_TEXT_ROLES = {
+    "textfield",
+    "textarea",
+    "searchfield",
+    "securetextfield",
+    "field",
+    "document",
+    "terminal",
+    "password",
+    "password text",
+}
+_MODIFIER_NAMES = sorted(MODIFIERS | {k for k, v in ALIASES.items() if v in MODIFIERS}, key=len, reverse=True)
+
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
+# In plain double quotes already: the curly ones inside are part of the text.
+_PLAIN_QUOTES = re.compile(r"""[^"'“”„‘’]*".*"[`\s]*$""", re.S)
 
 
 def _unquote(text: str) -> str:
@@ -261,13 +274,162 @@ def _unterminated_quote(text: str) -> bool:
     return True
 
 
+_WINDOWS_PATH = re.compile(r"[A-Za-z]:\\|~\\|\\\\")
+
+
+def _path(rest: str) -> str | None:
+    """A Windows path after `open`, whose backslashes are not escapes
+    (`"C:\\new"` has no line break in it), or None for any other text."""
+    s = rest.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        s = s[1:-1]
+    if not _WINDOWS_PATH.match(s):
+        return None
+    if s.startswith("\\\\") and not s.startswith("\\\\\\\\"):
+        return s  # \\\\server\\share, written without escapes
+    return s.replace("\\\\", "\\")
+
+
+# pu(question), also behind a bullet or a number, in backticks or with a
+# space before the bracket.
+_PU = re.compile(r"pu\s*\((.*)$", re.I | re.S)
+
+
+def _question(line: str, index: int) -> Parsed | None:
+    """`pu(question)`: everything between the first "(" and the last ")",
+    word for word. A missing last ")" is accepted. None: another line."""
+    raw = _PREFIX.sub("", line.strip(), count=1).rstrip("`").strip()
+    m = _PU.match(raw)
+    if not m:
+        return None
+    text = m.group(1).rstrip("; \t")
+    end = text.rfind(")")
+    # Text after the last ")" belongs to the question only when that ")"
+    # closes a bracket inside it: `pu(Send it (to all) now?`.
+    if end >= 0 and (end == len(text) - 1 or text.count(")") > text.count("(")):
+        text = text[:end]
+    text = "".join(c if c.isprintable() else " " for c in text).strip()
+    close = {'"': '"', "'": "'", "“": "”", "‘": "’"}.get(text[:1])
+    if close and len(text) >= 2 and text.find(close, 1) == len(text) - 1:
+        text = text[1:-1].strip()
+    if not text:
+        return Rejected(raw=raw, reason="pu needs a question: pu(question)", index=index)
+    canonical = f"pu({text})"
+    return Command("pu", {"text": text}, canonical, index, source=raw if raw != canonical else None)
+
+
 def _clean(line: str) -> str:
-    s = line.translate(_SMART).strip()
+    s = (line if _PLAIN_QUOTES.match(line) else line.translate(_SMART)).strip()
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
     return s
+
+
+def _text_line(line: str, index: int) -> Parsed | None:
+    """`t TEXT`, `o NAME`, `n TEXT`: the text is taken as written. None: another line."""
+    body = _PREFIX.sub("", line, count=1).removesuffix("\r")
+    if line.lstrip().startswith("`"):
+        body = body.rstrip("`")
+    m = _SHORT_TEXT.match(body)
+    if not m:
+        return None
+    name, text = m.group(1), m.group(2) or ""
+    if name == "t":
+        if not text:
+            return Rejected(raw=body, reason="t needs text: t TEXT", index=index)
+        remember_typed(text)  # written down only as its length (typed_text.py)
+        if len(text) > MAX_TYPE_CHARS:
+            reason = f"text longer than {MAX_TYPE_CHARS} characters; split it over several t lines"
+            return Rejected(raw=f"t ({len(text)} characters)", reason=reason, index=index)
+        return Command("type", {"text": text}, f"type {quote(text)}", index, source=body)
+    text = text.strip()
+    if not text:
+        return None
+    if name == "n":
+        return Command("note", {"text": text}, f"note {quote(text)}", index, source=body)
+    if len(text) > 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = _path(text) or _unquote(text)  # quoted out of habit: no name is
+    if not (len(text) <= MAX_OPEN_CHARS and text.isprintable()):
+        reason = f"o needs an app, folder, path or link (1-{MAX_OPEN_CHARS} printable chars)"
+        return Rejected(raw=body, reason=reason, index=index)
+    return Command("open", {"text": text}, f"open {quote(text)}", index, source=body)
+
+
+def _glued(keys: str) -> list[str] | None:
+    """`ctrlshiftt` -> ctrl, shift, t: a key of that name first (`delete`,
+    `end`), then modifier names off the front while a key is left."""
+    if normalize_key(keys):
+        return [keys]
+    for name in _MODIFIER_NAMES:
+        if keys.startswith(name) and (rest := _glued(keys[len(name) :])):
+            return [name, *rest]
+    return None
+
+
+def _combo(rest: str) -> str | None:
+    """The keys of `p KEYS` (`ctrls`, `ctrl+s`, `ctrl + s`, `ctrl s`) as
+    KEY+KEY, by the names every client knows (Windows has no `del`)."""
+    text = rest.lower()
+    joined = "".join(text.split())
+    keys = parse_combo(joined) or (_glued(joined) if len(joined) == len(text) else None)
+    if keys is None:
+        parts = [_glued(p) for p in re.split(r"[\s+]+", text)]
+        keys = [k for part in parts for k in part] if all(parts) else []
+        if not keys or any(normalize_key(k) not in MODIFIERS for k in keys[:-1]):
+            return None
+    # A backtick at the end of a line is read as the end of `code`.
+    return "+".join(normalize_key(k) for k in keys).replace("`", "backtick")
+
+
+def _long_line(line: str, elements) -> str | Rejected | None:
+    """The long line that a short line, or a line with its options still in
+    brackets, stands for. None: neither (prose, or a long line as it is)."""
+    s = _clean(line)
+    m = re.match(r"([A-Za-z_]+)\s+(.+)$", s)
+    if not m:
+        return None
+    word, rest = m.groups()
+    verb = SHORT_VERBS.get(word)
+    if (verb or VERB_ALIASES.get(word.lower(), word.lower())) not in _BRACKET_VERBS:
+        return None
+    # `[left|right|middle]` and `[xN]` were copied, not chosen: the default.
+    plain = _BRACKETS.sub(lambda b: "" if "|" in b[1] or b[1].lower() == "xn" else b[1], rest)
+    if verb is None:
+        return f"{word} {plain}" if plain != rest else None
+    rest = plain.strip()
+    tokens = [t for t in re.split(r"[\s,]+", rest) if t]
+    if not tokens:
+        return None
+
+    def bad(reason: str) -> Rejected:
+        return Rejected(raw=s, reason=reason)
+
+    if word == "p":
+        if line.rstrip().endswith("`") and not line.lstrip().startswith("`"):
+            rest += "backtick"  # the key, which _clean took for the end of `code`
+        if keys := _combo(rest):
+            return f"press {keys}"
+        # Several words that start with no key are prose.
+        return bad(f"unknown key in {rest!r}") if len(tokens) == 1 or _glued(tokens[0].lower()) else None
+    if word in "hu":
+        if len(tokens) == 1 or (tokens[0].lower() == "mouse" and len(tokens) == 2):
+            return " ".join([verb, normalize_key(tokens[0]) or tokens[0], *tokens[1:]])
+        return bad(f"{word} takes one key") if normalize_key(tokens[0]) else None
+    if word == "c" and (el := _ELEMENT.match(rest)):
+        found = elements.get(int(el.group(1))) if elements is not None else None
+        text_field = isinstance(found, dict) and element_role(found) in _TEXT_ROLES
+        return f"{'focus' if text_field else 'press'} {rest}"
+    if not re.match(_NUM, tokens[0]):
+        return None
+    if word == "c":
+        options = [_CLICK_OPTIONS.get(t.lower(), t) for t in tokens[2:]]
+        if options == ["x2"]:
+            return f"double {tokens[0]} {tokens[1]}"
+        return " ".join(["click", *tokens[:2], *options])
+    count, needs = _SHORT_NEEDS[word]
+    return f"{verb} {rest}" if len(tokens) == count else bad(needs)
 
 
 def _nums(tokens: list[str], n: int) -> list[int] | None:
@@ -353,7 +515,8 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         line = f"{'focus' if kind == 'el_focus' else 'press'} #{n}"
     else:
         args["text"] = text
-        remember_typed(text)  # written down only as its length (typed_text.py)
+        # Written down only as its length (typed_text.py).
+        remember_typed(text, "password" if "secure" in element_role(el) else "text")
         line = f"type #{n} {quote(text)}"
     return Command(kind, args, line, index, source=raw if raw != line else None)
 
@@ -367,6 +530,20 @@ def parse_line(
     with `.get(n) -> dict`, optionally `.table` for its id). Without it,
     element lines are rejected so the model falls back to coordinates.
     """
+    if (question := _question(line, index)) is not None:
+        return question
+    if (text_line := _text_line(line, index)) is not None:
+        return text_line
+    if (long := _long_line(line, elements)) is not None:
+        p = long
+        if isinstance(long, str):
+            p = parse_line(long, width=width, height=height, index=index, elements=elements)
+        written = _clean(line)
+        if isinstance(p, Rejected):
+            return Rejected(raw=written, reason=p.reason, index=index)
+        if isinstance(p, Command) and p.raw != written:
+            p.source = written
+        return p
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
@@ -379,6 +556,9 @@ def parse_line(
     verb = VERB_ALIASES.get(verb, verb)
     if verb not in VERBS:
         return None
+    if verb == "pu":
+        # Not a question the parser can read: `pu Really?`, `pu: "Really?"`.
+        return Rejected(raw=s, reason="pu needs a question: pu(question)", index=index)
     # A capitalised prose sentence like "Move the mouse to..." has no numbers;
     # treat verb lines that clearly aren't commands as prose, not errors.
     raw = s
@@ -434,10 +614,11 @@ def parse_line(
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
         if verb == "open":
+            path = _path(rest)
+            if path is not None and path != text:
+                text, raw = path, f"open {quote(path)}"
             if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
-                return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
-            if error := link_error(text):
-                return bad(error)
+                return bad(f"open needs an app, folder, path or link (1-{MAX_OPEN_CHARS} printable chars)")
         if verb == "type":
             remember_typed(text)  # written down only as its length (typed_text.py)
         return Command(verb, {"text": text}, raw, index)
@@ -565,7 +746,7 @@ def parse_line(
 # used by Gemini and Qwen3-VL. Lines in "norm1000" are
 # validated on the grid, then converted to the frame's pixels (the whole
 # display or the app crop, whichever the frame is) and rewritten, so the
-# safety gate, the logs and the client only ever see pixels.
+# logs and the client only ever see pixels.
 PIXELS, NORM1000 = "pixels", "norm1000"
 COORDINATE_SPACES = (PIXELS, NORM1000)
 GRID = 1000
@@ -627,7 +808,7 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
         a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
     if cmd.verb == "circle":
         a["r"] = grid_len_to_px(a["r"], round((width + height) / 2))
-    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.raw)
+    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.as_written)
     out.raw = format_command(out)
     return out
 
@@ -713,7 +894,7 @@ class LineParser:
             # ```text  -> language tag, ignore; ```click 1 2``` -> command
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
-            line = rest
+            line = "`" + rest  # still in backticks: `t` does not type the last ones
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
             p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)

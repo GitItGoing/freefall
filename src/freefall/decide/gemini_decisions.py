@@ -21,8 +21,7 @@ decider is this backend (FreefallCore/Disclosure.swift, `deciderVendor`).
 
 A reply that answered with nothing usable (an error status, a blocked input,
 an incomplete or wrong answer set, an out-of-range value) raises
-MalformedDecision, so the safety gate asks instead of falling back to the
-offline check. A backend that cannot be reached or times out is a failed
+MalformedDecision. A backend that cannot be reached or times out is a failed
 decider, like any other. Errors never echo the reply body, the URL or the key.
 """
 

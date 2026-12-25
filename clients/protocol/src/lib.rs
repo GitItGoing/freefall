@@ -43,8 +43,6 @@ pub mod ev {
     pub const SESSION_CREATED: &str = "session.created";
     pub const LABEL_UPDATED: &str = "computer.label.updated";
     pub const COMMANDS: &str = "computer.commands";
-    pub const SAFETY_STARTED: &str = "computer.safety.started";
-    pub const SAFETY_FINISHED: &str = "computer.safety.finished";
     pub const CONFIRM_REQUEST: &str = "confirm.request";
     pub const INK_DRAW: &str = "ink.draw";
     pub const SAY: &str = "say";
@@ -78,12 +76,10 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 15] = [
+pub const BRAIN_TO_CLIENT: [&str; 13] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
-    ev::SAFETY_STARTED,
-    ev::SAFETY_FINISHED,
     ev::CONFIRM_REQUEST,
     ev::INK_DRAW,
     ev::SAY,
@@ -97,7 +93,10 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// `frames.settle`: after every line that can change the screen, and after a
+/// `wait`, the client soon sends a frame and then one every 40 ms or so,
+/// unchanged ones too, for 0.4 s (less once the screen changed).
+pub const CAPABILITIES: [&str; 4] = ["ax.query", "ax.elements", "frames.pixels", "frames.settle"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -256,6 +255,9 @@ pub struct InputNack {
 pub struct ConfirmReply {
     pub confirm_id: String,
     pub approved: bool,
+    /// false: nobody could be asked. None: the user answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -272,19 +274,6 @@ pub struct ClientState {
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
-    /// The field with the keyboard focus, for the brain's safety gate only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ax_focus: Option<AxFocus>,
-}
-
-/// What `client.state` says about the focused element; never a value.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct AxFocus {
-    pub role: String,
-    pub title: String,
-    /// The last command that had run when the focus was read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub after_cmd: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -306,8 +295,8 @@ pub struct AxElement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// Title and text of the dialog, sheet or alert the element sits in
-    /// (`Delete "Report 12"? This cannot be undone.`), for the brain's
-    /// safety gate; omitted outside a dialog.
+    /// (`Delete "Report 12"? This cannot be undone.`); omitted
+    /// outside a dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
     pub x: i64,
@@ -359,6 +348,9 @@ pub struct SessionCreated {
     /// the brain holds no token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_proof: Option<String>,
+    /// The brain takes frames as pixels (`frames.pixels`). Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -396,10 +388,6 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
-    /// The user said yes to this line (the brain asked first). The client
-    /// types into a password field only with it (`secure_field` otherwise).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirmed: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

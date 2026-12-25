@@ -244,8 +244,9 @@ def settings(data: dict) -> str:
             else f"model {a['ttft_ms']:.0f} ms to first token"
         )
         line += (
-            f"; speech to text {a['stt_ms']:.0f} ms, {planner}, safety decision {a['decide_ms']:.0f} ms, "
-            f"jitter ±{a['jitter'] * 100:.0f}%; the simulated app acknowledges in {a['exec_ms']:.0f} ms, "
+            f"; speech to text {a['stt_ms']:.0f} ms, {planner}, "
+            + (f"safety decision {a['decide_ms']:.0f} ms, " if "decide_ms" in a else "")
+            + f"jitter ±{a['jitter'] * 100:.0f}%; the simulated app acknowledges in {a['exec_ms']:.0f} ms, "
             f"sends a frame {a['render_ms']:.0f} ms after a change and its element table {a['ax_ms']:.0f} ms "
             "after each frame"
         )

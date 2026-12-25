@@ -11,6 +11,7 @@ import shutil
 import socket
 import sys
 import textwrap
+import threading
 import time
 from contextlib import aclosing
 from pathlib import Path
@@ -19,6 +20,9 @@ from typing import TextIO
 from . import __version__, app_status
 from .config import Config, ConfigError, load_config, split_spec
 from .platforms import THIS_COMPUTER
+from .providers.cloud_auth import SETUP as CLOUD_SETUP
+from .providers.cloud_auth import missing as cloud_missing
+from .providers.cloud_auth import ready as cloud_ready
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -159,7 +163,7 @@ def _key_vendor(spec: str) -> str | None:
 
 def _vendor_has_key(cfg: Config, spec: str) -> bool:
     key_vendor = _key_vendor(spec)
-    return key_vendor is None or cfg.api_key(key_vendor) is not None
+    return key_vendor is None or cfg.can_sign_in(key_vendor)
 
 
 # ---------------------------------------------------------------------- doctor
@@ -280,16 +284,21 @@ def _ping_specs(cfg: Config) -> list[str]:
 
     # Match adapters, not keys: Gemini Live shares a key with the text adapter.
     selected, _ = split_spec(cfg.provider)
-    return [
+    specs = [
         cfg.provider if VENDORS.get(selected) == VENDORS[vendor] else default
         for vendor, default in DEFAULT_PING_MODELS.items()
         if cfg.api_key(vendor)
     ]
+    # The user's own cloud account: only when chosen, never because a sign-in exists.
+    if selected in CLOUD_SETUP and _vendor_has_key(cfg, cfg.provider):
+        specs.append(cfg.provider)
+    return specs
 
 
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
     from .providers import get_provider
     from .providers.base import Message
+    from .redact import error_text
 
     try:
         p = get_provider(spec, cfg)
@@ -305,7 +314,7 @@ async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
             return False, "FAIL no text returned within the 20-token ping limit"
         return True, f"ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
     except Exception as exc:
-        return False, f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
+        return False, f"FAIL {error_text(exc, 160)}"
 
 
 def _is_loopback(url: str) -> bool:
@@ -472,9 +481,12 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
     else:
         env = " or ".join(cfg.key_envs.get(key_vendor, [])) or f"a {key_vendor} key"
         src = cfg.api_key_source(key_vendor)
+        signs_in = None if src else cloud_ready(key_vendor)
         lines.append(
             f"Selected model: {cfg.provider}. Its key {env} is available here (from ${src})."
             if src
+            else f"Selected model: {cfg.provider}. It signs in with {signs_in}."
+            if signs_in
             else f"Selected model: {cfg.provider}. FAIL: its key {env} is NOT set in this terminal, so every "
             "request to a brain started here fails."
         )
@@ -612,7 +624,7 @@ def _model_fixes(
     app: tuple[str | None, bool | None],
 ) -> None:
     vendor, _ = split_spec(cfg.provider)
-    usable = bool(key_vendors) or bool(local_up)
+    usable = bool(key_vendors) or bool(local_up) or vendor in CLOUD_SETUP
     if not usable and sys.platform == "win32":
         fixes.append(
             "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
@@ -634,11 +646,16 @@ def _model_fixes(
         env = KEY_ENV_FOR.get(key_vendor, f"the {key_vendor} key")
         alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
         hint = f", or use a model you have a key for: --provider {alt}" if alt else ""
-        fix = f"The configured model {cfg.provider} needs {env}, which is not set. Set {env} in your environment{hint}."
+        if key_vendor in CLOUD_SETUP:
+            fix = f"The configured model {cfg.provider} has no sign-in. {CLOUD_SETUP[key_vendor]}{hint}."
+        else:
+            fix = f"The configured model {cfg.provider} needs {env}, which is not set. Set {env} in your environment{hint}."
         app_name = app[0]
         if app_name and APP_PROVIDERS.get(app_name.lower()) != key_vendor:
             fix += f" This is only for a brain you start in this terminal: Freefall.app uses {app_name}."
         fixes.append(fix)
+    elif why := cloud_missing(vendor):
+        fixes.append(f"The configured model {cfg.provider} cannot be used yet: {why}.")
     elif vendor in LOCAL_SERVERS and vendor not in local_up:
         name, start = LOCAL_SERVERS[vendor]
         try:
@@ -668,12 +685,12 @@ def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
     notes = []
     if not _vendor_has_key(cfg, cfg.decider):
-        # The variable this checker reads (GEMINI_API_KEY for gemini-decision).
+        # The variable this decider reads (GEMINI_API_KEY for gemini-decision).
         vendor = _key_vendor(cfg.decider) or "openai"
         env = (cfg.key_envs.get(vendor) or [KEY_ENV_FOR.get(vendor, "OPENAI_API_KEY")])[0]
         notes.append(
-            f"The safety checker {cfg.decider} has no key, so Freefall uses the offline 'local' checker. "
-            f"That works; set {env} for a smarter one."
+            f"The decision model {cfg.decider} (freefall_decide and Live's check) has no key, so Freefall uses "
+            f"the offline 'local' one; set {env} for one that looks at the screen."
         )
     return notes
 
@@ -841,12 +858,16 @@ def cmd_doctor(args) -> int:
         "openrouter",
         "deepseek",
         "vercel",
+        "bedrock",
+        "vertex",
         "openai-compatible",
         "typesafe",
         "deepgram",
     ):
         src = cfg.api_key_source(vendor)
         status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
+        if not src and (signs_in := cloud_ready(vendor)):
+            status = f"no key set; would sign in with {signs_in}"
         print_report(status, first=f"  {vendor:<18} ", rest=" " * 20)
     print("\nLocal OpenAI-compatible servers:")
     local = asyncio.run(_local_servers(cfg))
@@ -930,8 +951,7 @@ def watch_user_input(brain, executor, loop):
     """Connect the CLI input monitor to the brain. Returns the monitor's
     on_user_input hook: each event goes to brain.interrupt on the loop. A
     type line stops only on a takeover the brain did not ignore (not on the
-    keys that answer a terminal confirmation, which the raw monitor count
-    would include)."""
+    keys that answer a question, which the raw monitor count would include)."""
     executor.user_event_count = lambda: brain.takeovers
 
     def on_user_input(kind, keycode=None, at=None):
@@ -941,6 +961,22 @@ def watch_user_input(brain, executor, loop):
         loop.call_soon_threadsafe(brain.interrupt, f"user {kind}", keycode, time.monotonic() if at is None else at)
 
     return on_user_input
+
+
+async def ask_in_terminal(question: str, stopping) -> str:
+    """The user's answer to a question of the model (`pu`), typed in this
+    terminal. A cancel or `stopping()` ends the wait."""
+    from .brain.loop import ANSWER_TIMEOUT_S, NO, NO_ANSWER, NOBODY, YES
+    from .safety.terminal import ask_yes_no
+
+    if sys.stdin is None or not sys.stdin.isatty():
+        return NOBODY
+    left = threading.Event()
+    try:
+        answer = await asyncio.to_thread(ask_yes_no, question, ANSWER_TIMEOUT_S, lambda: left.is_set() or stopping())
+    finally:
+        left.set()
+    return NO_ANSWER if answer is None else YES if answer else NO
 
 
 async def _run_async(args, cfg: Config) -> int:
@@ -956,7 +992,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .decide import get_decider
     from .providers import get_provider
     from .providers._http import aclose_all
-    from .safety import KillSwitch, SafetyGate, terminal_confirm
+    from .safety import KillSwitch
     from .tasks import TaskStore
     from .telemetry import Telemetry
 
@@ -1022,16 +1058,6 @@ async def _run_async(args, cfg: Config) -> int:
     )
     capturer.start()
 
-    gate = SafetyGate(
-        decider,
-        threshold=cfg.risk_threshold,
-        timeout_s=cfg.risk_timeout_s,
-        mode=cfg.risk_check,
-        confirm=terminal_confirm,
-        live=live,
-        confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
-        fast_path=cfg.risk_fast_path,
-    )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
@@ -1041,7 +1067,6 @@ async def _run_async(args, cfg: Config) -> int:
         decider=decider,
         ring=ring,
         executor=executor,
-        gate=gate,
         clock=clock,
         telemetry=tele,
         tasks=tasks,
@@ -1049,14 +1074,16 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
-        # Keyboard lines after a terminal confirmation go back to the target
-        # app first (issue #236). Live only: dry-run never asks.
+        ask_user=lambda question: ask_in_terminal(question, lambda: killswitch.stopped),
+        # Answering in the terminal takes the keyboard from the app in front:
+        # it gets it back afterwards (issue #236).
         front_app=make_front_app() if live else None,
         config=BrainConfig(
             max_turns=cfg.turns_for("drive" if live else "dry-run"),
             max_seconds=cfg.max_seconds,
             max_tokens=cfg.max_tokens,
             frames_per_turn=cfg.frames_per_turn,
+            pictures=cfg.pictures,
             app_response_timeout_s=cfg.app_response_timeout_s,
             coordinate_space=cfg.coordinate_space,
             language=cfg.stt_language,
@@ -1144,18 +1171,11 @@ async def _run_async(args, cfg: Config) -> int:
             voice_task.cancel()
         await aclose_all()
 
-    if result.status == "unverified":
-        out(
-            f"result: unverified after {result.turns} turn(s), {result.commands} command(s); "
-            f"model claimed: {result.summary}"
-        )
-        out(f"  why: {result.error}")
-    else:
-        out(
-            f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s)"
-            + (f": {result.summary}" if result.summary else "")
-            + (f" [{result.error}]" if result.error else "")
-        )
+    out(
+        f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s)"
+        + (f": {result.summary}" if result.summary else "")
+        + (f" [{result.error}]" if result.error else "")
+    )
     print(
         "\nPer-action clocks (ms): obs=observation net=transport inf=inference line=writing the line "
         "disp=dispatch app=app response fb=feedback"
@@ -1169,8 +1189,7 @@ async def _run_async(args, cfg: Config) -> int:
     print(f"log: {tele.path}")
     tele.close()
     tasks.close()
-    ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
-    return 0 if result.status in ok else 1
+    return 0 if result.status in {"done", "asked", "max_turns"} else 1
 
 
 async def _voice_start(args, cfg: Config, decider, brain, out):
@@ -1312,7 +1331,10 @@ def cmd_run(args) -> int:
     if args.live:
         cfg.dry_run = False
         if not args.yes_live:
-            print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
+            print(
+                "LIVE mode moves your mouse and types on this computer. It runs what the model writes, unchecked, and only the "
+                "model can ask you a question. Esc twice stops it."
+            )
             from .safety.terminal import ask_line
 
             try:
@@ -1488,10 +1510,9 @@ STT_LANGUAGE_HELP = (
 
 
 class _ExactArgs(argparse.ArgumentParser):
-    """No flag abbreviations: `--yes` is not `--yes-live` and `--no-c` is not
-    `--no-confirm` (public #63: a shortened flag could turn a run's checks off
-    past a rule that looks for the full name). Subcommands inherit it, since
-    argparse builds them from the parent's class."""
+    """No flag abbreviations: `--yes` is not `--yes-live` (public #63).
+    Subcommands inherit it, since argparse builds them from the parent's
+    class."""
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("allow_abbrev", False)
@@ -1538,15 +1559,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     mode = r.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
-    mode.add_argument("--live", action="store_true", help="inject real input")
+    mode.add_argument("--live", action="store_true", help="inject real input: runs what the model writes, unchecked")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
-    r.add_argument(
-        "--no-confirm", action="store_true", help="never ask before sending, deleting, paying or entering credentials"
-    )
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
     r.set_defaults(func=cmd_run)
 
@@ -1589,7 +1607,7 @@ def build_parser() -> argparse.ArgumentParser:
     lb.add_argument(
         "--planner", default="gemini-computer-use:gemini-3.5-flash-lite", help="provider for the planner loop"
     )
-    lb.add_argument("--decider", help="decider for the safety gate and check (default from config)")
+    lb.add_argument("--decider", help="decider for Live's check (default from config)")
     lb.add_argument("--stt", help="speech-to-text for the planner path")
     lb.add_argument("--freefall", help="path to the native client (default app/build/freefall-client)")
     lb.add_argument("--fixture", help="path to FixtureApp.app (default app/build/FixtureApp.app)")
@@ -1615,7 +1633,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--only-named-hosted",
         action="store_true",
-        help="use a hosted safety checker or speech-to-text only when you named it (config file, "
+        help="use a hosted decision model or speech-to-text only when you named it (config file, "
         "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt), never just because its key is set",
     )
     serve.set_defaults(func=cmd_serve)
@@ -1754,7 +1772,7 @@ def serve_notes(cfg: Config) -> list[str]:
     """Adjust cfg for an unattended brain and say what changed, in plain words."""
     notes = list(cfg.kept_local)  # public #1220, applied by load_config
     if not _vendor_has_key(cfg, cfg.decider):
-        notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
+        notes.append(f"decision model {cfg.decider} has no key, using the offline 'local' one")
         cfg.decider = "local"
     if (
         not _vendor_has_key(cfg, cfg.stt)
@@ -1783,7 +1801,12 @@ def serve_notes(cfg: Config) -> list[str]:
         notes.append(f"{why}: every request will fail until you name one, then restart this brain")
     elif not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
-        if from_app is not None:
+        if key_vendor in CLOUD_SETUP:
+            notes.append(
+                f"model {cfg.provider} has no sign-in: tasks will fail until you set one up. "
+                f"{CLOUD_SETUP[key_vendor]}, then restart this brain, or pick another model."
+            )
+        elif from_app is not None:
             notes.append(
                 f"model {cfg.provider} needs {env}, which is not saved in Freefall.app: tasks will fail "
                 "until you paste it in Settings > Models or pick another model"
@@ -1806,7 +1829,13 @@ def serve_notes(cfg: Config) -> list[str]:
         src = cfg.api_key_source(key_vendor)
         supplied = set(filter(None, (from_app or "").split(",")))
         where = "from Freefall.app (Keychain)" if src in supplied else "from this environment"
-        notes.append(f"model {cfg.provider} uses {src}, {where}")
+        notes.append(
+            f"model {cfg.provider} uses {src}, {where}"
+            if src
+            else f"model {cfg.provider} signs in with {cloud_ready(key_vendor)}"
+        )
+        if why := cloud_missing(key_vendor):
+            notes.append(f"model {cfg.provider} cannot be used yet: {why}. Then restart this brain")
     from .audio.stt import LOCAL_VENDOR, LocalURLError, language_name, loopback_url
 
     if split_spec(cfg.stt)[0] == LOCAL_VENDOR:

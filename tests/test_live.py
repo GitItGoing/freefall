@@ -521,7 +521,6 @@ def test_live_start_keeps_a_command_started_during_connect(monkeypatch):
         try:
             await s.live_start()
             assert s.live is not None and s.status == "Working"
-            assert s.held == {"shift"}
             s.resolve(s.cmd_id, {"ok": True})
             assert "(ok" in (await asyncio.wait_for(action, 2))[-1]
             assert s.status == "Listening" and not s.held
@@ -835,22 +834,20 @@ def test_live_interruption_discards_the_unfinished_reply(complete_after_interrup
 
 
 @pytest.mark.parametrize("complete_after_interrupt", [False, True])
-def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, complete_after_interrupt):
+def test_live_discarded_reply_never_runs(monkeypatch, complete_after_interrupt):
     # An interrupted reply that reads like commands is only display text: it
-    # never becomes a command, never reaches the safety gate, and the next
-    # turn's tool call runs only its own line. The act path scores every
-    # command with SafetyGate.assess (check is not on that path), so the spy
-    # sits on assess and the tool call runs the real Session.live_act.
-    from freefall.safety.gate import SafetyGate
+    # never becomes a command, and the next turn's tool call runs only its
+    # own line, through the real Session.live_act.
+    from freefall.server.dispatch import WireSink
 
-    assessed: list[str] = []
-    real_assess = SafetyGate.assess
+    ran: list[str] = []
+    real_execute = WireSink.execute
 
-    async def spy_assess(self, cmd, *args, **kwargs):
-        assessed.append(cmd.as_written)
-        return await real_assess(self, cmd, *args, **kwargs)
+    async def execute(self, cmd, frame):
+        ran.append(cmd.as_written)
+        return await real_execute(self, cmd, frame)
 
-    monkeypatch.setattr(SafetyGate, "assess", spy_assess)
+    monkeypatch.setattr(WireSink, "execute", execute)
 
     async def run():
         s, _ = local_session()
@@ -871,7 +868,7 @@ def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, comple
                 await agent._on_event(LiveEvent("turn_complete"))
             await asyncio.gather(*list(agent.tasks))
             assert agent.agent_text == ""
-            assert acted == [] and assessed == [] and agent.metrics.tool_calls == []
+            assert acted == [] and ran == [] and agent.metrics.tool_calls == []
 
             # Next turn: a real tool call and a fresh reply.
             await agent._on_event(LiveEvent("tool_call", name="act", args={"lines": ["press tab"]}, call_id="c1"))
@@ -884,8 +881,8 @@ def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, comple
 
     agent, acted, events = asyncio.run(run())
     assert acted == [["press tab"]]
-    # The spy is live on the act path: the real tool call is assessed, alone.
-    assert assessed == ["press tab"]
+    # The spy is live on the act path: the real tool call runs, alone.
+    assert ran == ["press tab"]
     assert [c["name"] for c in agent.metrics.tool_calls] == ["act"]
     finals = [e["data"]["text"] for e in events if e["type"] == "live.transcript" and e["data"].get("final")]
     assert finals == ["Done."]
@@ -945,7 +942,7 @@ def test_act_failed_ignores_words_inside_the_command():
     assert not act_failed('type "error log" (ok, simulated)')
     assert not act_failed('type "access denied" (ok)')
     assert not act_failed("click 1036 568 (ok)")
-    assert act_failed("click 1 2 (denied: risk 1.00 (not confirmed))")
+    assert act_failed("click 1 2 (error: no reply (timed out))")
     assert act_failed("click 1 2 (error: stale_target)")
     assert act_failed("press escape (skipped: interrupted)")
     assert act_failed("press escape (refused: guide mode never acts)")
@@ -960,12 +957,12 @@ NAMES_THAT_LOOK_OK = ['button "Send (ok)"', 'button "Delete (ok, undo)"', 'link 
 
 
 def test_act_failed_reads_only_the_trailing_outcome_not_a_quoted_name():
-    # The gate's reason quotes the element name: "(ok" inside it is not the outcome.
+    # A reason can quote the element name: "(ok" inside it is not the outcome.
     for name in NAMES_THAT_LOOK_OK:
-        line = f"press #3 (denied: risky element {name} (not confirmed))"
+        line = f"press #3 (error: {name} is gone (look again))"
         assert act_failed(line), line
     assert not act_failed("press #3 (ok)")
-    assert act_failed('click 5 5 (denied: risk 1.00 for button "A (ok" (not confirmed))')  # unbalanced inside quotes
+    assert act_failed('click 5 5 (error: button "A (ok" is gone (look again))')  # unbalanced inside quotes
 
 
 def test_act_failed_counts_backslashes_before_a_quote():
@@ -974,22 +971,18 @@ def test_act_failed_counts_backslashes_before_a_quote():
     from freefall.commands import quote
 
     for name in ["Send (ok) \\", "Send (ok)\\\\", "\\", '(ok) \\"']:
-        line = f"press #3 (denied: risky element button {quote(name)} (not confirmed))"
+        line = f"press #3 (error: button {quote(name)} is gone (look again))"
         assert act_failed(line), line
-        assert act_failed(f"press #3 (denied: button {quote(name)})"), line
+        assert act_failed(f"press #3 (error: button {quote(name)})"), line
 
 
 def test_act_failed_fails_closed_when_no_outcome_group_reads():
-    assert act_failed('press #3 (denied: button "Send (ok) \\" (not confirmed)')  # no closing group
+    assert act_failed('press #3 (error: button "Send (ok) \\" is gone')  # no closing group
     assert act_failed("something unexpected")
     assert not act_failed("press #3 (ok)")
 
 
-def test_a_repeat_guard_skip_counts_as_not_run():
-    assert act_failed("click 10 10 (skipped: the same action already ran in the last two turns)")
-
-
-def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
+def test_tool_act_stops_after_an_error_on_a_name_that_says_ok():
     async def run(name):
         s, _ = local_session()
         agent = LiveAgent.__new__(LiveAgent)
@@ -1003,7 +996,7 @@ def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
         async def live_act(lines):
             seen.append(lines[0])
             if len(seen) == 1:
-                return [f"{lines[0]} (denied: risky element {name} (not confirmed))"]
+                return [f"{lines[0]} (error: {name} is gone (look again))"]
             return [f"{lines[0]} (ok)"]
 
         s.live_act = live_act
@@ -1012,7 +1005,7 @@ def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
 
     for name in NAMES_THAT_LOOK_OK:
         out, seen = asyncio.run(run(name))
-        assert not out["ok"] and "not confirmed" in out["error"], name
+        assert not out["ok"] and "look again" in out["error"], name
         assert seen == ['type "pay"'], name  # the rest of the batch did not run
 
 
@@ -1030,17 +1023,17 @@ def test_tool_act_does_not_stop_after_typing_those_words():
         async def live_act(lines):
             seen.append(lines[0])
             if lines[0].startswith("press"):
-                return [f"{lines[0]} (denied: risk 1.00 (not confirmed))"]
+                return [f"{lines[0]} (error: no reply (timed out))"]
             return [f"{lines[0]} (ok)"]
 
         s.live_act = live_act
         typed = await agent.tool_act(['type "busy"', 'type "error log"'])
-        denied = await agent.tool_act(['type "hello"', "press return", 'type "after"'])
-        return typed, denied, seen
+        failed = await agent.tool_act(['type "hello"', "press return", 'type "after"'])
+        return typed, failed, seen
 
-    typed, denied, seen = asyncio.run(run())
+    typed, failed, seen = asyncio.run(run())
     assert typed["ok"] and len(typed["done"]) == 2
-    assert not denied["ok"] and "denied:" in denied["error"]
+    assert not failed["ok"] and "error:" in failed["error"]
     assert seen == ['type "busy"', 'type "error log"', 'type "hello"', "press return"]
 
 
@@ -1124,16 +1117,11 @@ def test_live_batch_holds_the_turn_between_lines():
     asyncio.run(run())
 
 
-def live_confirm_session(monkeypatch):
-    """A Background session bound to FixtureApp whose gate asks about every
-    line, with a fake client that records what it is sent."""
-    from freefall.safety.gate import SafetyGate, Verdict
+def live_client_session(monkeypatch):
+    """A Background session bound to FixtureApp, with a fake client that
+    records what it is sent."""
     from freefall.server import dispatch
 
-    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None, screen=(), blind=""):
-        return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)
-
-    monkeypatch.setattr(SafetyGate, "assess", risky)
     monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set())
     s, _ = local_session()
     s.local, s.target_app, s.capture_mode = False, "FixtureApp", "app"
@@ -1155,15 +1143,15 @@ async def next_of(sent, kind):
         assert k != "computer.commands", data  # nothing reaches the app first
 
 
-def test_a_pending_live_confirmation_blocks_every_other_action_and_stop_clears_it(monkeypatch):
+def test_a_pending_live_question_blocks_every_other_action_and_stop_clears_it(monkeypatch):
     async def run():
-        s, sent = live_confirm_session(monkeypatch)
+        s, sent = live_client_session(monkeypatch)
         await s.live_start()
         try:
             async with asyncio.timeout(5):
                 # Through Live's own tool dispatch, as the model calls it.
                 call = LiveEvent(
-                    "tool_call", call_id="a1", name="act", args={"lines": ['type "pay now"', "press return"]}
+                    "tool_call", call_id="a1", name="act", args={"lines": ["pu(Pay now?)", "press return"]}
                 )
                 await s.live._on_event(call)
                 (act,) = s.live.tasks
@@ -1249,14 +1237,14 @@ def test_live_stop_tool_cancels_delegated_job_and_allows_followup():
     asyncio.run(run())
 
 
-def test_a_denied_live_act_drops_the_acts_and_draws_queued_behind_it(monkeypatch):
+def test_a_no_drops_the_live_acts_and_draws_queued_behind_the_question(monkeypatch):
     async def run():
-        s, sent = live_confirm_session(monkeypatch)
+        s, sent = live_client_session(monkeypatch)
         await s.live_start()
         try:
             async with asyncio.timeout(5):
                 calls = [
-                    ("a1", "act", ['type "pay now"']),
+                    ("a1", "act", ["pu(Pay now?)", 'type "pay"']),
                     ("a2", "act", ["press return"]),
                     ("d1", "draw", ["box 1 1 20 20"]),
                 ]
@@ -1267,21 +1255,20 @@ def test_a_denied_live_act_drops_the_acts_and_draws_queued_behind_it(monkeypatch
                     json.dumps(dict(type="confirm.reply", data=dict(confirm_id=ask["confirm_id"], approved=False)))
                 )
                 await asyncio.gather(*s.live.tasks, return_exceptions=True)
-                (denied, queued_act, queued_draw) = s.live.backend.results
-                assert denied[0] == "act" and not denied[1]["ok"] and "denied" in denied[1]["error"], denied
+                (asked, queued_act, queued_draw) = s.live.backend.results
+                assert asked[0] == "act" and not asked[1]["ok"] and "the user said no" in asked[1]["error"], asked
                 assert queued_act == ("act", {"ok": False, "done": [], "error": QUEUED_AFTER_DENY})
                 assert queued_draw == ("draw", {"ok": False, "done": [], "error": QUEUED_AFTER_DENY})
-                # Only the denied line was asked about, and nothing reached the app.
+                # One question, and nothing reached the app.
                 assert all(k != "confirm.request" for k, _ in list(sent._queue))
                 assert all(k != "computer.commands" for k, _ in list(sent._queue))
                 assert not s.acting
                 s.idle()
-                # An act the model sends after the deny is asked about as usual.
+                # An act the model sends after the no runs, and asks nothing.
                 await s.live._on_event(
                     LiveEvent("tool_call", call_id="a3", name="act", args={"lines": ["press return"]})
                 )
-                again = await next_of(sent, "confirm.request")
-                assert again["confirm_id"] != ask["confirm_id"]
+                assert (await next_of(sent, "computer.commands"))["cmds"][0]["line"] == "press return"
                 await s.stop()
             assert not s.acted
         finally:
@@ -1298,7 +1285,7 @@ def test_stop_does_not_wait_long_for_a_stalled_live_tool_reply(monkeypatch):
     monkeypatch.setattr(session_mod, "LIVE_TOOL_STOP_WAIT_S", 0.2)
 
     async def run():
-        s, sent = live_confirm_session(monkeypatch)
+        s, sent = live_client_session(monkeypatch)
         await s.live_start()
         stalled = asyncio.Event()
 
@@ -1310,7 +1297,7 @@ def test_stop_does_not_wait_long_for_a_stalled_live_tool_reply(monkeypatch):
         try:
             async with asyncio.timeout(5):
                 await s.live._on_event(
-                    LiveEvent("tool_call", call_id="a1", name="act", args={"lines": ['type "pay now"']})
+                    LiveEvent("tool_call", call_id="a1", name="act", args={"lines": ["pu(Pay now?)"]})
                 )
                 (act,) = s.live.tasks
                 await next_of(sent, "confirm.request")

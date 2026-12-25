@@ -187,7 +187,6 @@ fn client_payloads_round_trip_with_every_field() {
 #[test]
 fn brain_payloads_round_trip_with_every_field() {
     let s = spec();
-    check::<SafetyEvent>(&s, "SafetyEvent");
     check::<ClockReport>(&s, "ClockReport");
     check::<InkDraw>(&s, "InkDraw");
     check::<LiveState>(&s, "LiveState");
@@ -224,26 +223,23 @@ fn frames_parse_and_encode() {
     assert!(Incoming::parse(r#"{"type":"say","data":{"text":"x"}}"#).is_err());
 
     let out = encode_brain(
-        "computer.safety.finished",
+        "ink.draw",
         "evt_2",
         "s1",
         2.0,
-        &SafetyEvent {
-            cmd_id: "0001".into(),
-            risk: Some(0.1),
-            outcome: Some(SafetyOutcome::Allow),
-            reason: None,
-            target: None,
-            frame_seq: None,
-            withdrawn: None,
+        &InkDraw {
+            shape: InkShape::Clear,
+            params: Map::new(),
+            color: None,
+            ttl_ms: Some(5),
         },
     )
     .unwrap();
     let v: Value = serde_json::from_str(&out).unwrap();
     let mut want = Map::new();
-    want.insert("cmd_id".into(), json!("0001"));
-    want.insert("risk".into(), json!(0.1));
-    want.insert("outcome".into(), json!("allow"));
+    want.insert("shape".into(), json!("clear"));
+    want.insert("params".into(), json!({}));
+    want.insert("ttl_ms".into(), json!(5));
     assert_eq!(v["data"], Value::Object(want));
     assert_eq!(v["session"], "s1");
     for kind in BRAIN_TO_CLIENT {

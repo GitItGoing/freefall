@@ -58,12 +58,16 @@ pub trait DriveOs {
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);
     }
+    /// The usual pause between typed characters.
+    fn type_gap(&self) -> Duration {
+        TYPE_GAP
+    }
 }
 
 /// The pause between characters for a line of `chars`: the usual one, less
 /// for a line that would otherwise outlast the brain's wait.
-pub fn type_gap(chars: usize) -> Duration {
-    TYPE_GAP.min(TYPE_BUDGET / chars.max(1) as u32)
+pub fn type_gap(usual: Duration, chars: usize) -> Duration {
+    usual.min(TYPE_BUDGET / chars.max(1) as u32)
 }
 
 /// Posts drive-mode events and remembers what it holds down.
@@ -192,7 +196,7 @@ impl Driver {
         before: u64,
         target: Option<TargetBinding>,
     ) -> Result<(), String> {
-        let gap = type_gap(text.chars().count());
+        let gap = type_gap(os.type_gap(), text.chars().count());
         for (i, c) in text.chars().enumerate() {
             if i > 0 {
                 os.sync()?;
@@ -522,9 +526,9 @@ mod tests {
 
     #[test]
     fn long_text_fits_the_brains_wait_and_line_breaks_are_one_return() {
-        assert_eq!(type_gap(0), TYPE_GAP);
-        assert_eq!(type_gap(10), TYPE_GAP);
-        assert!(type_gap(10_000) * 10_000 <= TYPE_BUDGET);
+        assert_eq!(type_gap(TYPE_GAP, 0), TYPE_GAP);
+        assert_eq!(type_gap(TYPE_GAP, 10), TYPE_GAP);
+        assert!(type_gap(TYPE_GAP, 10_000) * 10_000 <= TYPE_BUDGET);
         let (mut d, mut os) = (Driver::default(), Fake::default());
         d.post(&mut os, &[PlannedEvent::Unicode { text: "a\r\nb".into() }], None)
             .unwrap();

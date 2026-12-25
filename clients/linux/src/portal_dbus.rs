@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use freefall_client_core::backend::{Capture, Frame, Input, Opened};
+use freefall_client_core::backend::{Capture, Frame, Input, LastJpeg, Opened};
+use freefall_client_core::picture::Pixels;
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
@@ -439,6 +440,7 @@ pub struct PortalCapture {
     /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
     /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
     pending: Option<Result<RawFrame, String>>,
+    last: LastJpeg<Canvas>,
 }
 
 impl PortalCapture {
@@ -456,6 +458,7 @@ impl PortalCapture {
             target,
             last_size: [first.width, first.height],
             pending: None,
+            last: LastJpeg::default(),
         })
     }
 
@@ -478,6 +481,46 @@ impl PortalCapture {
 
     fn bounds(&self) -> Option<[f64; 4]> {
         self.bounds_for(self.frame_size())
+    }
+}
+
+impl PortalCapture {
+    /// The frame before its JPEG.
+    fn picture(&mut self, plan: &CapturePlan) -> Result<(Canvas, Option<TargetBinding>), String> {
+        let f = match self.pending.take() {
+            Some(res) => res?,
+            None => self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT)?,
+        };
+        // Private mode, second check after the frame source's own: never send
+        // the picked window while it is undrawn (all black).
+        if self.target.is_some() && !pixels::is_drawn(&f.data, f.width, f.height, f.stride) {
+            return Err(crate::frames::Skip::Undrawn.explain().into());
+        }
+        self.last_size = [f.width, f.height];
+        let bounds = self.bounds_for([f.width, f.height]).ok_or("unknown stream size")?;
+        let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
+        let full = Canvas {
+            width: f.width,
+            height: f.height,
+            rgb,
+        };
+        // The plan's region in buffer pixels (HiDPI buffers are larger than points).
+        let region = [
+            plan.region[0] - bounds[0],
+            plan.region[1] - bounds[1],
+            plan.region[2],
+            plan.region[3],
+        ];
+        let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
+        let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
+        canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
+        let owner = match (plan.keep.is_some(), self.target) {
+            (false, _) => None,
+            // The compositor streams only the picked window.
+            (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
+            (true, _) => return Err("Private mode without a window stream".into()),
+        };
+        Ok((canvas.fit_width(pixels::frame_width()), owner))
     }
 }
 
@@ -517,46 +560,22 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = match self.pending.take() {
-            Some(res) => res?,
-            None => self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT)?,
-        };
-        // Private mode, second check after the frame source's own: never send
-        // the picked window while it is undrawn (all black).
-        if self.target.is_some() && !pixels::is_drawn(&f.data, f.width, f.height, f.stride) {
-            return Err(crate::frames::Skip::Undrawn.explain().into());
-        }
-        self.last_size = [f.width, f.height];
-        let bounds = self.bounds_for([f.width, f.height]).ok_or("unknown stream size")?;
-        let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
-        let full = Canvas {
-            width: f.width,
-            height: f.height,
-            rgb,
-        };
-        // The plan's region in buffer pixels (HiDPI buffers are larger than points).
-        let region = [
-            plan.region[0] - bounds[0],
-            plan.region[1] - bounds[1],
-            plan.region[2],
-            plan.region[3],
-        ];
-        let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
-        let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
-        canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
-        let owner = match (plan.keep.is_some(), self.target) {
-            (false, _) => None,
-            // The compositor streams only the picked window.
-            (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
-            (true, _) => return Err("Private mode without a window stream".into()),
-        };
-        let canvas = canvas.fit_width(pixels::frame_width());
+        let (canvas, owner) = self.picture(plan)?;
         Ok(Frame {
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,
+            jpeg: self.last.of(canvas, |c| c.jpeg(pixels::JPEG_QUALITY))?,
             owner,
         })
+    }
+
+    fn grab_pixels(
+        &mut self,
+        _display: u32,
+        plan: &CapturePlan,
+    ) -> Result<Option<(Pixels, Option<TargetBinding>)>, String> {
+        let (canvas, owner) = self.picture(plan)?;
+        Ok(canvas.pixels().map(|p| (p, owner)))
     }
 }
 

@@ -3,10 +3,11 @@
 //! keyboard, so the whole client is testable on a Mac.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Confirmer, Focus, Frame, Input, Opened};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Confirmer, Frame, Input, Opened};
+use crate::picture::Pixels;
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, ConfirmRequest, DisplayInfo, Mode};
@@ -15,20 +16,32 @@ use crate::protocol::{AxElement, ConfirmRequest, DisplayInfo, Mode};
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
 pub const FIXTURE_SIZE: [u32; 2] = [1280, 800];
 
+/// What the next grabs answer.
+pub type Pictures = Rc<RefCell<VecDeque<Result<Vec<u8>, String>>>>;
+
 pub struct FakeCapture {
     pub display: DisplayInfo,
-    pub windows: Vec<WindowInfo>,
+    pub windows: Rc<RefCell<Vec<WindowInfo>>>,
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
     pub grabs: Rc<RefCell<u32>>,
+    /// How often the window list was read.
+    pub window_lists: Rc<RefCell<u32>>,
     /// Windows the fake reports as password managers (global points).
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
+    /// How often they were read, and whether they are somewhere else each time.
+    pub vault_looks: Rc<RefCell<u32>>,
+    pub vaults_move: Rc<RefCell<bool>>,
     /// Every plan `grab` was given, in order.
     pub plans: Rc<RefCell<Vec<CapturePlan>>>,
     /// Password manager windows that open while the next grab runs.
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     /// What each grab blacked out (`CapturePlan::hidden_after_grab`).
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
+    /// The screen as pixels. None: this backend has only JPEGs.
+    pub pixels: Rc<RefCell<Option<Pixels>>>,
+    /// In order; the fixture once it is empty.
+    pub pictures: Pictures,
 }
 
 impl FakeCapture {
@@ -41,13 +54,18 @@ impl FakeCapture {
                 scale: 1.0,
                 origin: [0.0, 0.0],
             },
-            windows: Vec::new(),
+            windows: Rc::default(),
             owner: None,
             grabs: Rc::new(RefCell::new(0)),
+            window_lists: Rc::default(),
             password_managers: Rc::default(),
+            vault_looks: Rc::default(),
+            vaults_move: Rc::default(),
             plans: Rc::default(),
             opens_during_grab: Rc::default(),
             hidden: Rc::default(),
+            pixels: Rc::default(),
+            pictures: Rc::default(),
         }
     }
 }
@@ -71,9 +89,14 @@ impl Capture for FakeCapture {
         ])
     }
     fn windows(&self) -> Vec<WindowInfo> {
-        self.windows.clone()
+        *self.window_lists.borrow_mut() += 1;
+        self.windows.borrow().clone()
     }
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        *self.vault_looks.borrow_mut() += 1;
+        if *self.vaults_move.borrow() {
+            self.password_managers.borrow_mut().iter_mut().for_each(|v| v[0] += 1.0);
+        }
         self.password_managers.borrow().clone()
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
@@ -86,12 +109,23 @@ impl Capture for FakeCapture {
         // The fixture stands in for whatever the plan allows; Private-mode
         // frames report the owner the test set.
         let owner = if plan.keep.is_some() { self.owner } else { None };
+        let next = self.pictures.borrow_mut().pop_front();
         Ok(Frame {
-            jpeg: FIXTURE_JPEG.to_vec(),
+            jpeg: next.unwrap_or(Ok(FIXTURE_JPEG.to_vec()))?,
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
         })
+    }
+    fn grab_pixels(
+        &mut self,
+        display: u32,
+        plan: &CapturePlan,
+    ) -> Result<Option<(Pixels, Option<TargetBinding>)>, String> {
+        let Some(pixels) = self.pixels.borrow().clone() else {
+            return Ok(None);
+        };
+        Ok(Some((pixels, self.grab(display, plan)?.owner)))
     }
 }
 
@@ -103,13 +137,24 @@ pub struct FakeAccessibility {
     /// Every tree read fails with this error while it is set (a timeout, a
     /// dead AT-SPI bus).
     pub fail: Rc<RefCell<Option<String>>>,
-    /// Drive: what has the focus. None: the desktop does not say.
-    pub focus: Rc<RefCell<Option<Focus>>>,
+    /// How many reads started by `start` may end. None: this backend has no
+    /// reads of its own, every one is waited for.
+    pub may_end: Rc<RefCell<Option<u32>>>,
+    reading: Option<TargetBinding>,
 }
 
 impl Accessibility for FakeAccessibility {
-    fn focus(&mut self) -> Result<Focus, String> {
-        self.focus.borrow().clone().ok_or("no focused element (fake)".into())
+    fn start(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> bool {
+        assert!(self.reading.is_none(), "one read at a time");
+        self.reading = self.may_end.borrow().map(|_| target);
+        self.reading.is_some()
+    }
+    fn finished(&mut self) -> Option<Result<Vec<AxNode>, String>> {
+        let target = self.reading?;
+        let left = self.may_end.borrow().unwrap_or_default().checked_sub(1)?;
+        *self.may_end.borrow_mut() = Some(left);
+        self.reading = None;
+        Some(self.tree(target, [0.0; 4], [0; 2]))
     }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
@@ -225,8 +270,6 @@ pub struct FakeConfirmer {
     pub answer: Rc<RefCell<Option<Result<bool, String>>>>,
     /// Asking fails with this (no notification service).
     pub cannot_ask: Rc<RefCell<Option<String>>>,
-    /// What `ready` says (the window changed).
-    pub not_ready: Rc<RefCell<Option<String>>>,
     pub cancelled: Rc<RefCell<u32>>,
 }
 
@@ -241,9 +284,6 @@ impl Confirmer for FakeConfirmer {
     fn answer(&mut self) -> Result<Option<bool>, String> {
         self.answer.borrow_mut().take().transpose()
     }
-    fn ready(&mut self) -> Result<(), String> {
-        self.not_ready.borrow().clone().map_or(Ok(()), Err)
-    }
     fn cancel(&mut self) {
         *self.cancelled.borrow_mut() += 1;
     }
@@ -252,11 +292,13 @@ impl Confirmer for FakeConfirmer {
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
+    pub windows: Rc<RefCell<Vec<WindowInfo>>>,
+    pub window_lists: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
-    pub focus: Rc<RefCell<Option<Focus>>>,
+    pub ax_may_end: Rc<RefCell<Option<u32>>>,
     pub opened: Rc<RefCell<Vec<String>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
@@ -264,9 +306,13 @@ pub struct FakeHandles {
     pub fail_after: Rc<RefCell<Option<usize>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub password_managers: Rc<RefCell<Vec<[f64; 4]>>>,
+    pub vault_looks: Rc<RefCell<u32>>,
+    pub vaults_move: Rc<RefCell<bool>>,
     pub plans: Rc<RefCell<Vec<CapturePlan>>>,
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
+    pub pixels: Rc<RefCell<Option<Pixels>>>,
+    pub pictures: Pictures,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -276,7 +322,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let probe = FakeProbe::default();
     if let Some(t) = target {
         capture.owner = Some(t);
-        capture.windows.push(WindowInfo {
+        capture.windows.borrow_mut().push(WindowInfo {
             owner: t,
             rect: [100.0, 100.0, 800.0, 500.0],
             on_screen: true,
@@ -287,11 +333,13 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let input = FakeInput::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
+        windows: capture.windows.clone(),
+        window_lists: capture.window_lists.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),
-        focus: ax.focus.clone(),
+        ax_may_end: ax.may_end.clone(),
         opened: input.opened.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
@@ -299,9 +347,13 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         fail_after: input.fail_after.clone(),
         alive: probe.alive.clone(),
         password_managers: capture.password_managers.clone(),
+        vault_looks: capture.vault_looks.clone(),
+        vaults_move: capture.vaults_move.clone(),
         plans: capture.plans.clone(),
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
+        pixels: capture.pixels.clone(),
+        pictures: capture.pictures.clone(),
     };
     (
         Backends {

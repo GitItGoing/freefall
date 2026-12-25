@@ -12,7 +12,6 @@ import asyncio
 import httpx
 import pytest
 
-from freefall.decide.fake import FakeDecider
 from freefall.providers import _http
 from freefall.providers.base import ProviderError, blip_delay, next_step, parse_retry_after
 from test_brain import _clicks, _live
@@ -22,9 +21,7 @@ REQ = httpx.Request("POST", "https://api.example.com/v1/chat")
 
 
 def run(*replies, max_turns=4, stop_during_wait=False):
-    brain, _, backend, _ = _live(
-        "", decider=FakeDecider({"risk": 0, "step_done": 0.99}), max_turns=max_turns, early_done_threshold=None
-    )
+    brain, _, backend, _ = _live("", max_turns=max_turns)
     brain.provider = Planner(*replies)
     waits: list[float] = []
 
@@ -177,7 +174,7 @@ def test_the_turn_planned_again_still_gets_the_feedback_of_the_turn_before():
         "frobnicate 1 2\n", ProviderError("HTTP 503 from x", status=503), 'done "ok"\n', max_turns=3
     )
     assert len(provider.calls) == 3 and waits == [1.0]
-    failed, retried = (c["messages"][1].content for c in provider.calls[1:])
+    failed, retried = (c["messages"][-1].content for c in provider.calls[1:])
     said = "Your last reply had no valid command lines"
     assert said in failed, "turn 2 is told what went wrong in turn 1"
     assert said in retried, "and so is the same turn planned again"

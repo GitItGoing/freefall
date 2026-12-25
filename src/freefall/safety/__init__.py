@@ -1,6 +1,5 @@
-"""Safety: allow/deny rules, decider risk scores, confirmations, kill switch."""
+"""Safety: the kill switch, one acting run at a time, and where data may go."""
 
-from .gate import SafetyGate, Verdict, terminal_confirm
 from .killswitch import KillSwitch
 
-__all__ = ["SafetyGate", "Verdict", "KillSwitch", "terminal_confirm"]
+__all__ = ["KillSwitch"]

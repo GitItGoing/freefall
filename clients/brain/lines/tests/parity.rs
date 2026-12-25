@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use freefall_lines::commands::{Elements, LineParser, Parsed, parse_line};
-use freefall_lines::draw::{asks_for_secret, strip_links};
+use freefall_lines::draw::strip_links;
 use freefall_lines::keys::{normalize_key, parse_combo};
 use freefall_pycompat::text::repr;
 use serde_json::{Value, json};
@@ -218,16 +218,13 @@ fn key_names_match_python() {
 }
 
 #[test]
-fn secret_asking_and_links_match_python() {
+fn links_in_text_match_python() {
     let f = fixture();
     let mut diffs = vec![];
     let texts = f["texts"].as_array().unwrap();
     for t in texts {
         let s = t[0].as_str().unwrap();
-        if asks_for_secret(s) != (t[1] == 1) {
-            diffs.push(format!("asks_for_secret {s:?}"));
-        }
-        let want = t.get(2).and_then(Value::as_str).unwrap_or(s);
+        let want = t.get(1).and_then(Value::as_str).unwrap_or(s);
         if strip_links(s) != want {
             diffs.push(format!("strip_links {s:?}"));
         }

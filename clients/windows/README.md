@@ -52,7 +52,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Password manager windows (desktop apps) | The visible part blacked out of every frame before JPEG, full screen and Private mode: windows whose app image (QueryFullProcessImageNameW) is 1Password, Bitwarden, KeePassXC, KeePass, Dashlane, LastPass, Proton Pass or CredentialUIBroker, and Explorer's window titled exactly "Credential Manager"; a window above covers it unless it is layered, click-through (WS_EX_LAYERED, WS_EX_TRANSPARENT) or left out of capture (GetWindowDisplayAffinity); the list is read before and after each grab; `--show-password-managers` turns it off | `winlist.rs` (`password_manager_rects`), `win/capture.rs` |
-| Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
+| Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a press on a password field focuses it | `uia.rs` (`reads_value`, `plan_act`) |
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
@@ -75,9 +75,10 @@ any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
 a real desktop yet.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
-ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
-Shift+Delete and checks other combos for risk, and typed text goes through
-the Windows shell deny rules.
+ctrl shortcuts (`cmd` is the Windows key there). What it plans runs as written:
+nothing is filtered or checked first. A question of the model (`pu(question)`)
+comes up in the terminal: type y or n. Without a terminal the model hears at
+once that nobody could be asked, and the rest of that reply does not run.
 
 Coordinates: the client is per-monitor DPI aware (v2), so global points are
 physical pixels and every display reports scale 1. Full-screen capture uses
@@ -164,11 +165,11 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
 
 - **Keys and hosted services.** The brain the client or the Start menu entry
   starts keeps the keys set in the shell (that is where the planner's key
-  lives on Windows), but runs with `serve --only-named-hosted`: the safety
-  check and speech-to-text use a hosted model only when you named one
+  lives on Windows), but runs with `serve --only-named-hosted`: the decision
+  model and speech-to-text use a hosted model only when you named one
   (`decider` / `stt` in the brain's config file, `FREEFALL_DECIDER` /
   `FREEFALL_STT`, or `--decider` / `--stt` to `freefall-brain.cmd`).
-  Otherwise the safety check is the offline `local` checker and push to talk
+  Otherwise the decision model is the offline `local` one and push to talk
   is off, even with `OPENAI_API_KEY` set, and the brain prints a `note:`
   saying so (public #1250). Every run then prints which hosted services the
   brain sends the screen, text or audio to, from its `session.created`, for

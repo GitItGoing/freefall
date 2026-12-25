@@ -9,24 +9,45 @@ models that take images and call tools).
 Freefall drives models with command lines (the brain grammar). When the brain passes
 tools, they are sent as OpenAI function tools, and a streamed tool call comes
 back as one command line (`click 120 340`), so it goes through the same parser
-and safety gate as text.
+as text.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, AsyncIterator, Sequence
 
 from ..commands import quote
 from ..redact import redact_provider_text
 from ._http import sse_json
+from .anthropic import always_may_think
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .openai_compatible import OpenAICompatibleProvider
+from .gemini import default_thinking
+from .openai_compatible import OpenAICompatibleProvider, cached_tokens
+from .openai_responses import THINKING_HEADROOM
+from .openai_responses import default_effort as openai_effort
+
+log = logging.getLogger(__name__)
 
 BASE_URL = "https://ai-gateway.vercel.sh/v1"
 KEY_ENV = "AI_GATEWAY_API_KEY"
 # Tool arguments that already hold a whole command line.
 _LINE_ARGS = ("line", "command")
+
+
+def default_effort(model: str) -> str | None:
+    """The least useful thinking, as each lab's own adapter picks it. Only for
+    models that think anyway: on the others `low` would turn thinking on.
+    None: nothing sent and no room added."""
+    lab, _, name = model.partition("/")
+    if lab == "openai":
+        return openai_effort(name)
+    if lab == "google" and default_thinking(name) == {"thinkingLevel": "low"}:
+        return "low"
+    if lab == "anthropic" and always_may_think(name):
+        return "low"
+    return None
 
 
 def _arg(value: Any) -> str:
@@ -62,6 +83,10 @@ def tool_call_line(name: str, arguments: str, tools: Sequence[ToolSpec] = ()) ->
 class VercelProvider(OpenAICompatibleProvider):
     vendor = "vercel"
 
+    def __init__(self, model: str, api_key: str | None, base_url: str):
+        super().__init__(model, api_key, base_url)
+        self.effort = default_effort(model)  # "" once the model refused it
+
     def headers(self) -> dict[str, str]:
         if not self._key:
             raise ProviderError(f"no Vercel AI Gateway key (set {KEY_ENV})")
@@ -70,7 +95,12 @@ class VercelProvider(OpenAICompatibleProvider):
     def request(
         self, messages: list[Message], images: Sequence[Frame], tools: Sequence[ToolSpec], max_tokens: int
     ) -> dict:
-        p = self.payload(messages, images, max_tokens)
+        p = self.payload(messages, images, max_tokens + (0 if self.effort is None else THINKING_HEADROOM))
+        if self.effort:
+            p["reasoning"] = {"effort": self.effort, "exclude": True}
+        if messages and messages[-1].cache:
+            # The gateway puts the marks where the model's vendor needs them.
+            p["providerOptions"] = {"gateway": {"caching": "auto"}}
         if tools:
             p["tools"] = [
                 {
@@ -86,6 +116,32 @@ class VercelProvider(OpenAICompatibleProvider):
             p["tool_choice"] = "auto"
         return p
 
+    async def _events(self, payload: dict) -> AsyncIterator[dict[str, Any]]:
+        """The reply's events; asked once more without `reasoning` after an
+        HTTP 400, which comes before any of them. The gateway does not say how
+        it words a refused effort, so any 400 counts (as in gemini.py)."""
+        refused = False
+        while True:
+            try:
+                async for ev in sse_json(
+                    f"{self.base_url}/chat/completions",
+                    headers=self.headers(),
+                    payload=payload,
+                    timing=self.timing,
+                    base_url=self.base_url,
+                    model_spec=self.name,
+                ):
+                    if refused and "error" not in ev:
+                        self.effort = ""  # that was it: later turns ask without it
+                    yield ev
+                return
+            except ProviderError as exc:
+                if exc.status != 400 or payload.pop("reasoning", None) is None:
+                    raise
+                log.warning("vercel: %s refused a request with reasoning effort; asking once without it", self.model)
+                refused = True
+                self.timing = StreamTiming()
+
     async def stream(
         self,
         messages: list[Message],
@@ -98,14 +154,7 @@ class VercelProvider(OpenAICompatibleProvider):
             raise ProviderError("no base URL for vercel")
         self.timing = StreamTiming()
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
-        async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
-            headers=self.headers(),
-            payload=self.request(messages, images, tools, max_tokens),
-            timing=self.timing,
-            base_url=self.base_url,
-            model_spec=self.name,
-        ):
+        async for ev in self._events(self.request(messages, images, tools, max_tokens)):
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
@@ -127,6 +176,7 @@ class VercelProvider(OpenAICompatibleProvider):
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+                self.timing.cached_tokens = cached_tokens(usage)
         for _, call in sorted(calls.items()):
             if call["name"]:
                 self.timing.mark_token()

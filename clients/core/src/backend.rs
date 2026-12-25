@@ -1,6 +1,9 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::time::Duration;
+
+use crate::picture::Pixels;
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, ConfirmRequest, DisplayInfo, Mode};
@@ -14,6 +17,29 @@ pub struct Frame {
     /// The process the pixels came from: Some(binding) for a Private-mode
     /// frame built only from that process's windows, None for full screen.
     pub owner: Option<TargetBinding>,
+}
+
+/// The last picture and its JPEG: a screen that did not change is not encoded
+/// again. The picture is the one that is sent, after masking.
+pub struct LastJpeg<P>(Option<(P, Vec<u8>)>);
+
+impl<P> Default for LastJpeg<P> {
+    fn default() -> Self {
+        LastJpeg(None)
+    }
+}
+
+impl<P: PartialEq> LastJpeg<P> {
+    pub fn of(&mut self, picture: P, encode: impl FnOnce(&P) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+        if let Some((last, jpeg)) = &self.0
+            && *last == picture
+        {
+            return Ok(jpeg.clone());
+        }
+        let jpeg = encode(&picture)?;
+        self.0 = Some((picture, jpeg.clone()));
+        Ok(jpeg)
+    }
 }
 
 pub trait Capture {
@@ -39,6 +65,23 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// The same picture before its JPEG, with the same areas blacked out, and
+    /// its owner. None: this backend has only JPEGs, or it does not fit in one
+    /// message; the session then stays with `grab`.
+    fn grab_pixels(
+        &mut self,
+        _display: u32,
+        _plan: &CapturePlan,
+    ) -> Result<Option<(Pixels, Option<TargetBinding>)>, String> {
+        Ok(None)
+    }
+    /// Whether anything was drawn on the screen since the last grab, waiting
+    /// up to `limit` for it (zero: only looks). A hint for when to take the
+    /// next picture: a blinking cursor counts too. None: this backend cannot
+    /// tell, so ask the pictures.
+    fn drawn(&mut self, _limit: Duration) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,41 +96,29 @@ pub trait Accessibility {
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
+    /// Read the tree as `tree` does, without holding up the session, which
+    /// takes it from `finished`. One read at a time. False: this backend can
+    /// not, and the session waits for `tree`.
+    fn start(&mut self, _target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> bool {
+        false
+    }
+    /// The tree of the read that `start` began, once it is there.
+    fn finished(&mut self) -> Option<Result<Vec<AxNode>, String>> {
+        None
+    }
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
-    /// What has the keyboard focus, in drive mode: that one element, never
-    /// its text. An error, also when the desktop does not say, counts as a
-    /// password field, and the brain asks before it types or presses Return.
-    fn focus(&mut self) -> Result<Focus, String> {
-        Err("this client does not read what has the keyboard focus".into())
-    }
 }
 
-/// The element with the keyboard focus.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Focus {
-    /// A password field.
-    pub secure: bool,
-    /// The normalized role and the name of a text field. None for anything
-    /// else (a button, a list): Space or Return would press it, and without
-    /// the dialog around it the safety gate could not tell what that does.
-    pub field: Option<(String, String)>,
-}
-
-/// Asks the user the safety gate's questions (`confirm.request`). The session
-/// has at most one question open and closes it at its deadline. Without a
-/// confirmer the answer is always no.
+/// Asks the user the model's questions (`confirm.request`). The session has at
+/// most one question open and closes it at its deadline. Without a confirmer
+/// the answer is always no.
 pub trait Confirmer {
     /// Show the question. Never waits for the answer.
     fn ask(&mut self, question: &ConfirmRequest) -> Result<(), String>;
     /// The answer to the open question, once there is one.
     fn answer(&mut self) -> Result<Option<bool>, String>;
-    /// Right before the approved command posts: is what the user said yes to
-    /// still what gets the input? An error refuses the command.
-    fn ready(&mut self) -> Result<(), String> {
-        Ok(())
-    }
     /// The question is over (answered elsewhere, stopped, timed out): take it
     /// off the screen; an answer after this counts for nothing.
     fn cancel(&mut self);
@@ -150,4 +181,26 @@ pub struct Backends {
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_picture_that_changed_is_encoded() {
+        let (mut last, mut encoded) = (LastJpeg::default(), 0);
+        let mut of = |picture: &[u8], works: bool| {
+            last.of(picture.to_vec(), |p| {
+                encoded += 1;
+                if works { Ok(p.to_vec()) } else { Err("jpeg".into()) }
+            })
+        };
+        assert_eq!(of(&[1], true), Ok(vec![1]));
+        assert_eq!(of(&[1], true), Ok(vec![1]));
+        assert_eq!(of(&[2], false), Err("jpeg".into()));
+        assert_eq!(of(&[2], true), Ok(vec![2]), "a failed one is not kept");
+        assert_eq!(of(&[1], true), Ok(vec![1]), "back to an older picture");
+        assert_eq!(encoded, 4);
+    }
 }

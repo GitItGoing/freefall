@@ -3,6 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import re
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -10,7 +11,8 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, on_newest, picture_tokens
+from .gemini import FULL_PICTURE_TOKENS, picture_levels
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -18,18 +20,19 @@ OLLAMA_PORT = 11434
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
+# Models that take only one picture.
+ONE_PICTURE = re.compile(r"llama-?3\.2.*vision", re.I)
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-    out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
-    if images:
-        if not out or out[-1]["role"] != "user":
-            out.append({"role": "user", "content": ""})
-        text = out[-1]["content"]
-        parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url()}} for f in images]
-        if text:
-            parts.append({"type": "text", "text": text})
-        out[-1]["content"] = parts
+    out: list[dict] = []
+    for m in on_newest(messages, images):
+        content: str | list[dict] = m.content
+        if m.images:
+            content = [{"type": "image_url", "image_url": {"url": f.data_url()}} for f in m.images]
+            if m.content:
+                content.append({"type": "text", "text": m.content})
+        out.append({"role": m.role, "content": content})
     return {
         "model": model,
         "messages": out,
@@ -38,6 +41,11 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         "temperature": 0.2,
         "stream_options": {"include_usage": True},
     }
+
+
+def cached_tokens(usage: dict) -> int | None:
+    """OpenAI's field, else DeepSeek's own."""
+    return (usage.get("prompt_tokens_details") or {}).get("cached_tokens", usage.get("prompt_cache_hit_tokens"))
 
 
 class OpenAICompatibleProvider:
@@ -68,6 +76,11 @@ class OpenAICompatibleProvider:
         self.base_url = base_url
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
+        # Ollama drops the oldest messages, the full picture first, when a
+        # conversation outgrows its context window, and says nothing.
+        self.supports_history = not is_ollama(self.vendor, base_url) and not ONE_PICTURE.search(model)
+        # These servers have no field for Gemini's picture level.
+        self.picture_tokens = (lambda w, h: FULL_PICTURE_TOKENS) if picture_levels(model) else picture_tokens
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -117,6 +130,7 @@ class OpenAICompatibleProvider:
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+                self.timing.cached_tokens = cached_tokens(usage)
         self.timing.mark_done()
 
 

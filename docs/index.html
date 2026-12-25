@@ -55,8 +55,6 @@
     <h2 id="whats-new">What's new in v0.3.1</h2>
     <p class="muted small">Released 23 Dec 2026, a fix release for v0.3.0. <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.1">Release notes and downloads</a>.</p>
     <ul>
-      <li><b>Logins, signatures and payments always ask.</b> Typing into a password, verification code or card field, and pressing Sign in, Sign, Pay or Buy, ask first, even with confirmations turned off.</li>
-      <li><b>No second send without a yes.</b> Once a message has been sent in a task, another send asks first, even with confirmations turned off.</li>
       <li><b>Password managers blacked out.</b> 1Password, Bitwarden, KeePassXC and the other password manager windows are black in every frame the Mac app and the Windows and Linux (X11) clients send.</li>
       <li><b>Typed text stays out of logs.</b> Logs and task notes keep only how many characters were typed and what kind of text it was.</li>
       <li><b>On-device speech downloads again.</b> Parakeet v3 and Canary 180M Flash download on the Mac again.</li>
@@ -78,7 +76,7 @@
       <li><b>Free.</b> MIT licensed. You pay only your own model API usage, or nothing with a local model. Skydive needs a ChatGPT Pro plan ($100+ a month) or a Business Premium seat.</li>
       <li><b>A voice you can interrupt.</b> Full-duplex Live voice (opt-in) stops when you talk over it, and "stop" stops the work.</li>
       <li><b>Background mode.</b> Acts inside an app without moving your mouse pointer, so you keep working.</li>
-      <li><b>Safety checks in code.</b> A confirmation before sending messages, deleting, buying or paying is enforced on your computer, not left to the model. Quitting an app or closing a window always asks. Press Esc twice to stop everything.</li>
+      <li><b>Nothing in its way.</b> It runs what the model writes: nothing is filtered or checked first, and the only question is one the model asks. Press Esc twice to stop everything.</li>
       <li><b>You know what it sends.</b> Freefall names every hosted service that gets your screen, text or audio, you can limit capture to the one app you pick, and there is no telemetry. <a href="what-leaves-your-computer/">What leaves your computer</a>.</li>
       <li><b>Other agents can drive it.</b> An MCP server lets Claude Code, Codex and Cursor use it.</li>
     </ul>
@@ -96,8 +94,8 @@
     <h2>Read next</h2>
     <ul class="links">
       <li><a href="best-openai-skydive-alternatives/">Best OpenAI Skydive alternatives</a><br><span class="muted small">Verdict, comparison table with Opensky, DeskDive, Open Skydive and OpenDive, and FAQ, dated 17 Dec 2026.</span></li>
-      <li><a href="freefall-vs-openai-skydive/">Freefall vs OpenAI Skydive</a><br><span class="muted small">Models, price, platforms, region limits and safety, side by side.</span></li>
-      <li><a href="freefall-vs-opensky/">Freefall vs Opensky</a><br><span class="muted small">The two open-source OpenAI Skydive alternatives, compared, with stars, releases and safety changes dated 24 Dec 2026.</span></li>
+      <li><a href="freefall-vs-openai-skydive/">Freefall vs OpenAI Skydive</a><br><span class="muted small">Models, price, platforms and region limits, side by side.</span></li>
+      <li><a href="freefall-vs-opensky/">Freefall vs Opensky</a><br><span class="muted small">The two open-source OpenAI Skydive alternatives, compared, with stars, releases and privacy changes dated 24 Dec 2026.</span></li>
       <li><a href="openai-skydive-alternative-windows/">OpenAI Skydive alternative for Windows</a> and <a href="openai-skydive-alternative-linux/">for Linux</a><br><span class="muted small">What runs there today. Freefall v0.3.1 has a Windows installer and a Linux AppImage (preview).</span></li>
       <li><a href="openai-skydive-alternative-france-eu/">OpenAI Skydive alternative in France and the EU</a><br><span class="muted small">No Business Premium seat needed, and data can stay on your computer.</span></li>
       <li><a href="what-leaves-your-computer/">What leaves your computer</a><br><span class="muted small">Frames, audio and accessibility text, per provider.</span></li>
@@ -145,7 +143,7 @@
         "Any model: OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio",
         "Background mode: acts inside an app without moving your mouse pointer",
         "MCP server so Claude Code, Codex and Cursor can drive it",
-        "Confirmation before sending messages, deleting, buying or paying, enforced in code on your computer",
+        "Runs what the model writes: no filters, and the only question is one the model asks",
         "On Windows and Linux, nothing is captured or sent before you agree",
         "Press Esc twice to stop everything",
         "No telemetry"

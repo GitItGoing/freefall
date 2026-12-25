@@ -4,7 +4,7 @@
 
 Owns org.freedesktop.Notifications on the test's private session bus. Every
 call is written to LOG_FILE as one JSON line. What it answers is the word in
-LOG_FILE.answer when a notification comes: allow, deny, close or nothing.
+LOG_FILE.answer when a notification comes: yes, no, close or nothing.
 """
 
 import json
@@ -38,9 +38,9 @@ def main():
         def emit(signal, args):
             conn.emit_signal(None, path, NAME, signal, args)
 
-        if word in ("allow", "deny"):
+        if word in ("yes", "no"):
             emit("ActionInvoked", GLib.Variant("(us)", (number, word)))
-        if word in ("allow", "deny", "close"):
+        if word in ("yes", "no", "close"):
             emit("NotificationClosed", GLib.Variant("(uu)", (number, 2)))
         return False
 

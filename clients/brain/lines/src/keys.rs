@@ -198,6 +198,14 @@ pub fn is_modifier(k: &str) -> bool {
     MODIFIERS.contains(&k)
 }
 
+/// Every name of a modifier key, aliases too, longest first.
+pub fn modifier_names() -> Vec<&'static str> {
+    let mut names = MODIFIERS.to_vec();
+    names.extend(ALIASES.iter().filter(|(_, k)| is_modifier(k)).map(|(a, _)| *a));
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names
+}
+
 /// The canonical key name, or None. `windows_keys`: the brain reads key
 /// names as on Windows, where the literal Delete key is forward delete.
 pub fn normalize_key(name: &str, windows_keys: bool) -> Option<String> {

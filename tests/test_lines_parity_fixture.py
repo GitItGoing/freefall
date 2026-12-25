@@ -13,7 +13,6 @@ it the category the fixture's Python (3.13, the brain the DMG ships) did.
 from __future__ import annotations
 
 import json
-import sys
 import types
 import unicodedata
 from functools import lru_cache
@@ -105,8 +104,7 @@ def test_key_names_are_the_same(monkeypatch):
 
 def test_texts_are_the_same():
     for t in fixture()["texts"]:
-        assert int(draw.asks_for_secret(t[0])) == t[1], t[0]
-        assert draw.strip_links(t[0]) == (t[2] if len(t) > 2 else t[0]), t[0]
+        assert draw.strip_links(t[0]) == t[-1], t[0]
 
 
 def _normalize(v, ch):
@@ -134,10 +132,6 @@ SAMPLE = {
 }
 
 
-def _link_template(template: str) -> bool:
-    return template.startswith('open "') and ("://" in template or "mailto:" in template)
-
-
 def test_code_point_sweeps_are_unchanged(monkeypatch):
     host(monkeypatch, False)
     f = fixture()
@@ -150,10 +144,6 @@ def test_code_point_sweeps_are_unchanged(monkeypatch):
     t = elements_of(SAMPLE)
     for s in f["sweeps"]:
         w = s["width"]
-        # urllib.parse changed within 3.13 (open links): only the generator's
-        # Python reads the link templates as the fixture does.
-        if _link_template(s["template"]) and sys.version_info < (3, 13, 15):
-            continue
         for i, cp in checked:
             idx = 0
             for d in s["code"][i * w : (i + 1) * w]:
@@ -163,7 +153,7 @@ def test_code_point_sweeps_are_unchanged(monkeypatch):
             assert got == s["outs"][idx], (s["template"], hex(cp))
 
 
-# ------------------------------------------------------------------ phase 2b: elements, events, budget
+# ------------------------------------------------------------------ phase 2b: elements, events
 
 
 def _table_out(t) -> dict:
@@ -252,26 +242,6 @@ def test_event_plans_and_mappings_are_the_same(monkeypatch):
         i = case["in"]
         r = getattr(Mapping(*i["m"]), i["op"])(*i["a"])
         assert (None if r is None else list(r)) == case["out"], i
-
-
-def test_draw_budgets_are_the_same():
-    act = fixture()["act"]
-    for case in act["budgets"]:
-        b = draw.DrawBudget(**case["in"]["init"])
-        results = []
-        for op in case["in"]["ops"]:
-            if op[0] == "check":
-                results.append(b.check(c.Command(op[1], dict(op[2]), raw=""), op[3]))
-                continue
-            if op[0] == "release":
-                b.release(c.Command(op[1], dict(op[2]), raw=""))
-            elif op[0] == "dismissed":
-                b.dismissed(op[1])
-            else:
-                getattr(b, op[0])()
-            results.append(None)
-        state = [b.turn_count, b.turn_answers, sorted(b.kept), b.kept_anonymous, b.times]
-        assert {"results": results, "state": state} == case["out"], case["in"]
 
 
 def test_text_cleaning_roles_and_key_codes_are_the_same():

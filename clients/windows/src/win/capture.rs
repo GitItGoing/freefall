@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame};
+use freefall_client_core::backend::{Capture, Frame, LastJpeg};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo, black_out};
 use freefall_client_core::protocol::DisplayInfo;
 use windows::Foundation::TypedEventHandler;
@@ -327,6 +327,7 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    last: LastJpeg<Bgra>,
 }
 
 impl WinCapture {
@@ -351,6 +352,7 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            last: LastJpeg::default(),
         })
     }
 
@@ -405,12 +407,12 @@ impl WinCapture {
         self.streams.get_mut(&hwnd).unwrap().latest(d3d)
     }
 
-    fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
+    fn encode(&mut self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
         let img = frame::fit(img, frame::MAX_EDGE);
         Ok(Frame {
-            jpeg: self.jpeg.encode(&img)?,
             width: img.width,
             height: img.height,
+            jpeg: self.last.of(img, |img| self.jpeg.encode(img))?,
             owner,
         })
     }

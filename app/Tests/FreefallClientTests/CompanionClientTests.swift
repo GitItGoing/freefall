@@ -106,14 +106,14 @@ final class FakeInputs: AudioInputListing {
         var sent: [Envelope] = []
         s.connection.sentTap = { sent.append($0) }
 
-        // 1. Insert asks the brain (which applies the safety gate and mode).
+        // 1. Insert asks the brain (which applies the mode).
         #expect(!s.insertAnswer("  \n"))
         #expect(s.insertAnswer("Meet at 3 pm.\nBring slides."))
         let env = try #require(sent.last)
         #expect(env.type == EventType.answerInsert)
         #expect(env.data["text"]?.string == "Meet at 3 pm. Bring slides.")
 
-        // 2. The brain sends the gated line back as a dry-run command.
+        // 2. The brain sends the line back as a dry-run command.
         var done: [(WireCommand, ExecOutcome)] = []
         s.events.commandDone = { done.append(($0, $1)) }
         let line = try #require(AnswerText.typeLine("Meet at 3 pm.\nBring slides."))

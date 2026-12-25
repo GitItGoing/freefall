@@ -42,7 +42,6 @@ import Testing
         "LabelUpdated": { _ = try JSONDecoder().decode(LabelUpdated.self, from: $0) },
         "CommandsEvent": { _ = try JSONDecoder().decode(CommandsEvent.self, from: $0) },
         "WireCommand": { _ = try JSONDecoder().decode(WireCommand.self, from: $0) },
-        "SafetyEvent": { _ = try JSONDecoder().decode(SafetyEvent.self, from: $0) },
         "ConfirmRequest": { _ = try JSONDecoder().decode(ConfirmRequest.self, from: $0) },
         "InkDraw": { _ = try JSONDecoder().decode(InkDraw.self, from: $0) },
         "SayEvent": { _ = try JSONDecoder().decode(SayEvent.self, from: $0) },

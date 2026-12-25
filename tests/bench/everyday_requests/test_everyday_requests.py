@@ -83,7 +83,6 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
     seq = 0
     errors: list[str] = []
     seen: list[str] = []  # event types, for a failure message
-    asked: list[str] = []  # confirmations the user was asked
     state = "none"
 
     def now() -> float:
@@ -147,9 +146,7 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
                     if event["type"] == "error":
                         errors.append(data.get("message", ""))
                     elif event["type"] == "confirm.request":
-                        # The user says yes; the count goes in the outcome.
-                        asked.append(data.get("summary") or data.get("line") or "?")
-                        await _send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
+                        raise AssertionError(f"{case.id} asked the user: {data['summary']}")
                     elif event["type"] == "task.updated" and data.get("title") == case.text:
                         state = data.get("state", state)
                     elif event["type"] == "computer.commands":
@@ -168,7 +165,7 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
             except TimeoutError:
                 raise AssertionError(f"{case.id} did not finish in {timeout} s; events {seen[-30:]}") from None
             await asyncio.wait_for(s.job, 1)
-    return mac, Outcome(state=state, errors=tuple(errors), model_turns=model.calls, confirmations=tuple(asked))
+    return mac, Outcome(state=state, errors=tuple(errors), model_turns=model.calls)
 
 
 ALL = CASES + (STILL_PAGE,)

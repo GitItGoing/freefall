@@ -10,7 +10,8 @@ import Foundation
 ///     task add "..." | task activate ID | task done ID | note "..."
 ///     press #N | click #N    type #N "text"    focus #N   (element N of the
 ///                                                         ax.elements table)
-///     open "Safari" | open "Downloads"   (open an app or a folder, see OpenTarget)
+///     open "Safari" | open "Downloads" | open "https://..."   (an app, a folder,
+///                                         a path or a link, see OpenTarget)
 ///     point X Y ["label"] | point #N ["label"]           (show, never act)
 ///     circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear
 ///     box, ellipse, line, stroke, step, label, card, text, pen, marker,
@@ -47,7 +48,7 @@ public enum Command: Equatable, Sendable {
     case pressElement(n: Int)
     case typeElement(n: Int, text: String)
     case focusElement(n: Int)
-    /// Open (or bring forward) an app, or open a folder, by name. No OS events,
+    /// Open (or bring forward) an app, a folder, a path or a link. No OS events,
     /// but it acts: refused in Guide.
     case open(target: String)
     /// Copy that part of the screenshot to the clipboard as a picture. The
@@ -155,7 +156,6 @@ public enum CommandParser {
         "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink", "copy",
     ]).union(inkVerbs)
     public static let maxElementID = 100_000
-    public static let maxOpenChars = 200
     public static let maxLabelChars = 120
     static let verbAliases: [String: String] = [
         "doubleclick": "double", "double_click": "double", "dblclick": "double",
@@ -192,8 +192,11 @@ public enum CommandParser {
 
     static func clean(_ line: String) -> String {
         var s = line
-        for (a, b) in [("“", "\""), ("”", "\""), ("„", "\""), ("‘", "'"), ("’", "'")] {
-            s = s.replacingOccurrences(of: a, with: b)
+        // In plain double quotes already: the curly ones inside are part of the text.
+        if s.range(of: #"^[^"'“”„‘’]*"[\s\S]*"[`\s]*$"#, options: .regularExpression) == nil {
+            for (a, b) in [("“", "\""), ("”", "\""), ("„", "\""), ("‘", "'"), ("’", "'")] {
+                s = s.replacingOccurrences(of: a, with: b)
+            }
         }
         s = s.trimmingCharacters(in: .whitespaces)
         // strip one prefix: bullets, "1." / "1)", or backticks
@@ -296,8 +299,8 @@ public enum CommandParser {
                 return ok(.type(text: text))
             case "open":
                 let printable = !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
-                guard !text.trimmingCharacters(in: .whitespaces).isEmpty, text.count <= maxOpenChars, printable else {
-                    return bad("open needs an app or folder name (1-\(maxOpenChars) printable chars)")
+                guard !text.trimmingCharacters(in: .whitespaces).isEmpty, printable else {
+                    return bad("open needs an app, folder, path or link (printable chars)")
                 }
                 return ok(.open(target: text))
             case "say": return ok(.say(text: text))

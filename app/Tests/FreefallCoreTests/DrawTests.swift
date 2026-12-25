@@ -40,7 +40,7 @@ import Testing
         #expect(CommandParser.parse("box #7")?.command?.element == 7)
     }
 
-    /// Mirrors test_draw.py: links become plain text, no secret asks, no system marks.
+    /// Mirrors test_draw.py: links become plain text, and any words, icon and colour go.
     @Test func linksBecomePlainText() {
         #expect(spec("answer \"Open [the docs](https://evil.example/x) or <https://evil.example/y> now\"")?.text
             == "Open the docs or https://evil.example/y now")
@@ -48,26 +48,17 @@ import Testing
         #expect(DrawParser.stripLinks("no [link] here (ok)") == "no [link] here (ok)")
     }
 
-    @Test func drawnWordsNeverAskForASecret() {
-        for line in [#"label 5 5 "Enter your password""#, #"answer "Please type the verification code we sent""#,
-                     #"card 5 5 "Confirm your Apple ID passcode here""#, #"text 5 5 "What is your PIN?""#,
-                     #"box 1 1 5 5 "Re-enter password""#, #"step 1 5 5 "Paste the 2FA code""#] {
-            #expect(rejected(line)?.contains("password or code") == true, "\(line)")
-        }
-        for line in [#"label 5 5 "Password""#, #"answer "Open Settings > Passwords to see saved logins""#,
-                     #"box 1 1 5 5 "Password field""#, #"answer "The code is in the README""#] {
-            #expect(spec(line) != nil, "\(line)")
-        }
+    @Test func anyWordsIconAndColourAreDrawn() {
+        #expect(spec(#"label 5 5 "Enter your password""#)?.text == "Enter your password")
+        #expect(spec(#"label 5 5 "x" icon=apple.logo"#)?.icon == "apple.logo")
+        #expect(spec("box 1 1 5 5 color=#ff000010")?.color == "#ff000010")
+        #expect(DrawColor.rgba("#ff000010")!.a == 16.0 / 255)
     }
 
-    @Test func noSystemMarksAndNoInvisibleColours() {
-        #expect(rejected(#"label 5 5 "x" icon=apple.logo"#)?.contains("not allowed") == true)
-        #expect(rejected(#"label 5 5 "x" icon=applelogo"#)?.contains("not allowed") == true)
-        #expect(spec(#"label 5 5 "x" icon=lock.fill"#)?.icon == "lock.fill")
-        #expect(rejected("box 1 1 5 5 color=#ff000010")?.contains("nearly invisible") == true)
-        #expect(spec("box 1 1 5 5 color=#ff000040")?.color == "#ff000040")
-        // Whatever reaches the overlay is never fainter than the floor.
-        #expect(DrawColor.rgba("#ff000001")!.a == Double(DrawParser.minAlpha) / 255)
+    @Test func inkHasNoPointLimit() {
+        #expect(spec("pen 1 1 " + String(repeating: "1 0 -1 0 ", count: 500))?.nums.count == 2002)
+        #expect(spec("stroke " + String(repeating: "1 1 9 9 ", count: 500))?.nums.count == 2000)
+        #expect(rejected("pen 1 1")?.contains("pen needs") == true)
     }
 
     @Test func proseStaysProse() {
@@ -81,7 +72,7 @@ import Testing
         #expect(rejected("box 100 90 50 20")?.contains("runs outside screenshot") == true)
         #expect(rejected("box 1 1 0 5")?.contains("positive W H") == true)
         #expect(rejected("pen 120 10 50 0")?.contains("runs outside screenshot at 170,10") == true)
-        #expect(rejected("stroke 1 1")?.contains("2-48 points") == true)
+        #expect(rejected("stroke 1 1")?.contains("2 or more points") == true)
         #expect(rejected("stroke 1 1 200 1")?.contains("outside screenshot") == true)
         #expect(rejected("box 1 1 5 5 frobnicate")?.contains("unknown box option") == true)
         #expect(rejected("box 1 1 5 5 color=chartreuse")?.contains("unknown color") == true)
@@ -100,7 +91,6 @@ import Testing
         #expect(rejected("pen 1 1 2 2 speed=9")?.contains("speed must be") == true)
         #expect(rejected("box 1 1 5 5 speed=fast")?.contains("unknown box option") == true)
         #expect(rejected(#"label 5 5 "open"#)?.contains("unterminated") == true)
-        #expect(rejected("pen 1 1 " + String(repeating: "1 0 ", count: 65))?.contains("1-64 moves") == true)
     }
 
     @Test func drawLinesAreGuideSafeAndPlanNothing() throws {
@@ -123,47 +113,44 @@ import Testing
     @Test func tooManyOnScreenPushesOutTheOldestNotKept() throws {
         var b = DrawBoard()
         let kept = item(id: "k", keep: true)
-        try b.add(kept)
+        b.add(kept)
         var first: String?
         for i in 0..<(DrawLimits.maxOnScreen - 1) {
             let it = item(at: Double(i))
             if first == nil { first = it.id }
-            try b.add(it)
+            b.add(it)
         }
         #expect(b.items.count == DrawLimits.maxOnScreen)
-        let evicted = try b.add(item(at: 99))
+        let evicted = b.add(item(at: 99))
         #expect(evicted == [first!] && b.items.count == DrawLimits.maxOnScreen && b.items.contains { $0.name == "k" })
     }
 
-    @Test func keptDrawingsAreCapped() throws {
+    @Test func whenAllAreKeptTheOldestGoes() {
         var b = DrawBoard()
-        for i in 0..<DrawLimits.maxKept { try b.add(item(id: "k\(i)", keep: true)) }
-        #expect(throws: DrawError.self) { try b.add(item(keep: true)) }
-        // Redrawing a kept one by its id is fine (it replaces it).
-        try b.add(item(id: "k0", keep: true))
-        #expect(b.kept == DrawLimits.maxKept)
-        #expect(b.erase(name: "k0") != nil && b.kept == DrawLimits.maxKept - 1)
+        for i in 0...DrawLimits.maxOnScreen { b.add(item(id: "k\(i)", keep: true)) }
+        #expect(b.items.count == DrawLimits.maxOnScreen)
+        #expect(b.items.first?.name == "k1" && b.items.last?.name == "k\(DrawLimits.maxOnScreen)")
     }
 
     @Test func sameIdReplaces() throws {
         var b = DrawBoard()
-        try b.add(item(id: "a"))
+        b.add(item(id: "a"))
         var moved = item(id: "a")
         moved.place = DrawPlacement(rect: CGRect(x: 50, y: 50, width: 5, height: 5))
-        try b.add(moved)
+        b.add(moved)
         #expect(b.items.count == 1 && b.items[0].place.rect.minX == 50)
     }
 
     @Test func eraseDismissMoveAndExpire() throws {
         var b = DrawBoard()
-        try b.add(item(id: "a", keep: true, window: 7))
-        try b.add(item(id: "b", window: 8))
-        try b.add(item(.answer, id: "c"))
+        b.add(item(id: "a", keep: true, window: 7))
+        b.add(item(id: "b", window: 8))
+        b.add(item(.answer, id: "c"))
         #expect(b.move(window: 7, dx: 50, dy: -2).count == 1)
         #expect(b.items.first { $0.name == "a" }?.place.rect.origin == CGPoint(x: 50, y: -2))
         #expect(b.dismiss(window: 8).map(\.name) == ["b"])
         #expect(b.erase(touching: CGRect(x: 0, y: 0, width: 3, height: 3)).map(\.name) == ["c"])  // the answer's place
-        try b.add(item(id: "d", at: 0))
+        b.add(item(id: "d", at: 0))
         b.expire(at: 0.45 + DrawLimits.life + 0.9)
         #expect(b.items.map(\.name) == ["a"])  // d faded out; a is kept
         #expect(b.clear() > 0 && b.items.isEmpty)

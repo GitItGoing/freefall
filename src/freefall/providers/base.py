@@ -12,6 +12,11 @@ Adapter conventions (all providers, including the OpenAI ones):
 - Set `self.timing` (a `StreamTiming`) at the start of every `stream()` call so
   the brain can split transport time from inference time. Optional: the brain
   falls back to first-token time if it is missing.
+- `supports_history = True`: earlier messages go out as they were, each with
+  its own `Message.images`, so the request starts byte for byte like the one
+  before it and the vendor's prompt cache covers that part. Build every
+  message from `on_newest(messages, images)` in one way, old or new. Without
+  it the brain sends one message with a full picture on every step.
 - Use httpx directly. No vendor SDKs.
 - Never log or raise with the API key in the message.
 - An adapter that can see the same text twice (a retried turn, a reconnect
@@ -26,7 +31,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import AsyncIterator, Protocol, Sequence, runtime_checkable
 
 from ..types import Frame, Message, ToolSpec
@@ -63,7 +68,14 @@ class ProviderError(RuntimeError):
     configured keys and token shapes (`freefall.redact`) as a backstop;
     adapters should still never put a key in it."""
 
-    def __init__(self, *args: object, status: int | None = None, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        *args: object,
+        status: int | None = None,
+        retry_after: float | None = None,
+        advice: str | None = None,
+        code: str = "",
+    ) -> None:
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
@@ -71,13 +83,17 @@ class ProviderError(RuntimeError):
         # seconds, when there was one (blip_delay and next_step read them).
         self.status = status
         self.retry_after = retry_after
+        # The vendor's own name for it (Anthropic: "thread_not_found").
+        self.code = code
+        # What the user can do, when the usual words (next_step) do not fit.
+        self.advice = advice
 
 
 # A model blip: the server was busy or failed, or the connection did. Planning
 # the same turn once more usually works (fix for "a single network error ends
 # the task"). Anything else (a refused key, a bad request, a missing model) is
 # not retried.
-BLIP_STATUS = frozenset({429, 500, 502, 503, 504})
+BLIP_STATUS = frozenset({429, 500, 502, 503, 504, 529})  # 529: Anthropic is overloaded
 BLIP_WAIT_S = 1.0
 BLIP_MAX_WAIT_S = 5.0
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
@@ -111,6 +127,12 @@ def _status(e: BaseException) -> int | None:
     return status
 
 
+def refused_request(exc: BaseException) -> bool:
+    """The server would not take the request as it was (too many pictures, too
+    long), so a smaller one may work."""
+    return any(_status(e) in (400, 413, 422) for e in _chain(exc))
+
+
 def _error_response(e: BaseException):
     """The reply behind an httpx raise_for_status() (some deciders use it)."""
     import httpx  # here for the same reason as in _network
@@ -120,9 +142,8 @@ def _error_response(e: BaseException):
 
 def _network(e: BaseException) -> bool:
     # Timeouts (connect, read, write, pool), a refused or failed connection,
-    # and a stream the server dropped part way. Imported here: the safety
-    # gate imports this module, and the parity fixture generators import the
-    # gate with the standard library only.
+    # and a stream the server dropped part way. Imported here: the parity
+    # fixture generators import the brain with the standard library only.
     import httpx
 
     return isinstance(e, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError))
@@ -145,6 +166,8 @@ def blip_delay(exc: BaseException) -> float | None:
 def next_step(exc: BaseException) -> str | None:
     """What the user can do about a failed model call, in one sentence."""
     for e in _chain(exc):
+        if advice := getattr(e, "advice", None):
+            return advice
         status = _status(e)
         if status in (401, 403):
             return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
@@ -171,6 +194,43 @@ def unreadable_reply(exc: BaseException) -> bool:
     return "xml syntax error" in text or "tool call parsing failed" in text
 
 
+def on_newest(messages: Sequence[Message], images: Sequence[Frame]) -> list[Message]:
+    """`messages` with `images` on the newest user message."""
+    out = list(messages)
+    if images:
+        if not out or out[-1].role != "user":
+            out.append(Message("user", ""))
+        out[-1] = replace(out[-1], images=(*out[-1].images, *images))
+    return out
+
+
+@dataclass
+class Kept:
+    """What the vendor still has of a conversation (config send_only_new)."""
+
+    id: str  # of its last reply
+    messages: list[Message]  # up to and with that reply
+    resent: bool = False  # it had lost the conversation just before
+
+    def rest(self, messages: list[Message]) -> list[Message] | None:
+        """The messages it does not have, None if it has anything else."""
+
+        def said(m: Message) -> tuple:
+            return m.role, m.content, m.images  # the cache mark moves along
+
+        n = len(self.messages)
+        if len(messages) > n and all(said(a) == said(b) for a, b in zip(self.messages, messages)):
+            return messages[n:]
+        return None
+
+
+def picture_tokens(width: int, height: int) -> int:
+    """About what a picture costs: one token per 28x28 patch (Claude; OpenAI's
+    patches are 32x32). An adapter whose vendor counts differently has its own
+    `picture_tokens`."""
+    return math.ceil(width / 28) * math.ceil(height / 28)
+
+
 @dataclass
 class StreamTiming:
     """Wall-clock marks (time.monotonic seconds) for one streamed request."""
@@ -179,8 +239,10 @@ class StreamTiming:
     headers_at: float | None = None  # response headers received (transport done)
     first_token_at: float | None = None  # first non-empty text delta
     done_at: float | None = None
-    input_tokens: int | None = None
+    input_tokens: int | None = None  # all of them, cached ones too
+    cached_tokens: int | None = None  # of those, read from the vendor's prompt cache
     output_tokens: int | None = None
+    reply_id: str | None = None  # the vendor's name for this reply
     # The reply stopped at the output token limit (max_tokens): its last
     # line may be cut in the middle, so the loop does not run it.
     truncated: bool = False

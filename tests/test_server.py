@@ -14,15 +14,14 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
 
 from freefall.config import Config
 from freefall.mcp import build
-from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server import Hub
 from freefall.server.session import HEADER, Session
-from freefall.server.dispatch import WireGate, stale
+from freefall.server.dispatch import stale
 from freefall.commands import parse_line
 
 # Use a shortcut that triggers the real platform's confirmation rule.
-# A Mac delete shortcut the gate always asks about; the tests using it run as a
+# A Mac delete shortcut; the tests using it run as a
 # Mac brain (brain_host.as_brain_host), on every runner.
 DELETE = "press cmd+delete"
 
@@ -104,8 +103,6 @@ def test_streaming_and_audio(monkeypatch):
             await ws.send(HEADER.pack(2, 0, 1) + b"\x00\x10\x00\xf0" * 40)
             await send(ws, "input.audio.end")
             await until(ws, "task.updated", title="search")
-            await until(ws, "computer.safety.started")
-            await until(ws, "computer.safety.finished", outcome="allow")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["seq"] == 17 and c["target"] == dict(x=4, y=6, display=7)
             await ack(ws, c)
@@ -137,44 +134,26 @@ def test_nack_stops_pending_and_requires_fresh_frame():
     asyncio.run(run())
 
 
-def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch):
+def test_a_held_modifier_and_a_delete_run_and_ask_nothing(monkeypatch):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
         async with client("background") as (ws, s):
-            # Holding keys is not irreversible: no prompt (a prompt would
-            # stall here until the 3 s timeout).
-            lines = ["hold cmd", "press t", "release cmd"]  # cmd+t: cmd+q would ask (it quits)
+            assert s.capture_mode == "screen"
+            # A question would stall here until the 3 s timeout.
+            lines = ["hold cmd", "press q", "release cmd", DELETE]
             work = asyncio.create_task(s.call("act", lines=lines))
             for line in lines:
                 command = (await until(ws, "computer.commands"))["cmds"][0]
                 assert command["line"] == line
                 await ack(ws, command)
-            assert all("denied" not in r for r in await work)
+            assert await work == [f"{line} (ok)" for line in lines]
             assert not s.held
-            # Deleting still asks, and a no is a no.
-            work = asyncio.create_task(s.call("act", lines=[DELETE]))
-            q = await until(ws, "confirm.request")
-            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
-            assert "denied" in (await work)[-1]
 
     asyncio.run(run())
 
 
-def test_confirmations_off_never_asks():
-    async def run():
-        async with client("background", confirmations=False) as (ws, s):
-            assert s.confirmations is False and s.capture_mode == "screen"
-            work = asyncio.create_task(s.call("act", lines=[DELETE]))
-            command = (await until(ws, "computer.commands"))["cmds"][0]
-            assert command["line"] == DELETE
-            await ack(ws, command)
-            assert (await work) == [f"{DELETE} (ok)"]
-
-    asyncio.run(run())
-
-
-def test_consent_confirmation_and_revocation(monkeypatch):
+def test_consent_a_question_and_revocation(monkeypatch):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
@@ -185,11 +164,11 @@ def test_consent_confirmation_and_revocation(monkeypatch):
             await send(ws, "bad")
             await until(ws, "error")
             await s.call("set_mode", mode="drive")
-            work = asyncio.create_task(s.call("act", lines=[DELETE]))
+            work = asyncio.create_task(s.call("act", lines=["pu(Delete it?)", DELETE]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
-            assert "denied" in (await work)[0]
-            work = asyncio.create_task(s.call("act", lines=[DELETE]))
+            assert (await work) == ["pu(Delete it?) (the user said no)"]
+            work = asyncio.create_task(s.call("act", lines=["pu(Delete it?)", DELETE]))
             await until(ws, "confirm.request")
             await send(ws, "client.state", drive_consent=False)
             with pytest.raises(ValueError):
@@ -200,14 +179,18 @@ def test_consent_confirmation_and_revocation(monkeypatch):
     asyncio.run(run())
 
 
-def test_drive_consent_omitted_from_planner_hints():
+def test_the_planner_gets_the_newest_front_app_and_no_old_client_state():
+    # The state of the start of the run used to stand in every turn: the
+    # pointer never moved and the front app never changed.
     async def run():
         async with client() as (ws, s):
-            await send(ws, "client.state", drive_consent=False, frontmost_app="Notes")
+            await send(ws, "client.state", drive_consent=False, frontmost_app="Notes", pointer={"x": 6, "y": 4})
             await asyncio.sleep(0.05)
-            hints = "\n".join(s.brain(planning=False).hints)
-            assert "drive_consent" not in hints
-            assert "Notes" in hints
+            b = s.brain(planning=False)
+            assert b.hints == [] and b.frontmost_app() == "Notes"
+            await send(ws, "client.state", drive_consent=False, frontmost_app="Mail", pointer={"x": 9, "y": 9})
+            await asyncio.sleep(0.05)
+            assert b.frontmost_app() == "Mail"
 
     asyncio.run(run())
 
@@ -228,44 +211,6 @@ def test_stale_replans(monkeypatch):
             await until(ws, "task.updated", state="done")
 
     asyncio.run(run())
-
-
-def test_wire_gate_honors_risk_check_off_in_dry_run_only():
-    decider = FakeDecider({"risk": 4})
-    s = Session(Config(decider="fake", risk_check="off"))
-    try:
-        s.cmd_id = "c_test"
-        assert s.mode == "dry-run"
-        gate = WireGate(s, decider)
-        assert gate.mode == "off"
-        verdict = asyncio.run(gate.check(parse_line('type "hello"')))
-        assert verdict.action == "allow" and decider.calls == []
-    finally:
-        s.tasks.close()
-
-
-@pytest.mark.parametrize("mode", ["background", "drive"])
-def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
-    # A config file must not turn off the send/delete/pay confirmation when input is real.
-    decider = FakeDecider({"risk": 4})
-    s = Session(Config(decider="fake", risk_check="off"))
-    try:
-        s.cmd_id = "c_test"
-        s.mode = mode
-        gate = WireGate(s, decider)
-        assert gate.mode == "mutating" and gate.live
-        asked = []
-
-        async def confirm(cmd, verdict):
-            asked.append(cmd.raw)
-            return False
-
-        gate.confirm = confirm
-        verdict = asyncio.run(gate.check(parse_line("click 10 10")))
-        assert decider.calls and asked == ["click 10 10"]
-        assert verdict.action == "deny" and "not confirmed" in verdict.reason
-    finally:
-        s.tasks.close()
 
 
 def test_region_freshness():
@@ -360,7 +305,6 @@ def test_sdk_tools():
             assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).isError
             q = dict(name="ok", kind="predicate", instructions="Ready?")
             assert "probability" in (await c.call_tool("freefall_decide", {"questions": [q]})).content[0].text
-            assert "denied" in (await c.call_tool("freefall_act", {"lines": ['type "sudo test"']})).content[0].text
             assert (await c.call_tool("freefall_act", {"lines": ["click 500 500"]})).isError
             result = await c.call_tool("freefall_run_task", {"text": "hello"})
             key = json.loads(result.content[0].text)["task_id"]
@@ -450,7 +394,7 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
-def test_confirmation_approval_and_task_events(monkeypatch):
+def test_a_question_approval_and_task_events(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     # A background task needs a non-scripted planner (fake: runs in dry-run only),
     # so stand one in under a real-looking spec.
@@ -462,13 +406,13 @@ def test_confirmation_approval_and_task_events(monkeypatch):
     async def run():
         async with client("background") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
-            work = asyncio.create_task(s.call("act", lines=[DELETE]))
+            work = asyncio.create_task(s.call("act", lines=["pu(Delete it?)", DELETE]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["mode"] == "background" and c["frame_seq"] == 17
             await ack(ws, c)
-            assert (await work) == [f"{DELETE} (ok)"]
+            assert (await work) == ["pu(Delete it?) (the user said yes)", f"{DELETE} (ok)"]
             task = s.tasks.add("one")
             await send(ws, "task.dismiss", task_id=task.id)
             await until(ws, "task.updated", state="stopped")

@@ -19,7 +19,7 @@
     another page | one more page -> the same scroll again within 15 s, else one page down
 
 A match becomes ordinary command lines. The session runs them through the
-safety gate and its mode (dry-run, background, drive) exactly like lines a
+mode (dry-run, background, drive) exactly like lines a
 model wrote. Anything else, including a phrase that only looks like one of
 these ("open the settings and turn on dark mode", "type a reply to Anna"),
 returns None and goes to the model as before. No model, network or key is
@@ -37,7 +37,7 @@ from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
-from .open_links import instant_link, link_error
+from .open_links import instant_link
 
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120  # one scroll notch: 3 lines of 40 px in screenshot space
@@ -398,8 +398,6 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "type":
         return ["type " + quote(intent.text)]
     if k == "open":
-        if error := link_error(intent.text):
-            raise InstantError(error)
         if len(intent.text) > MAX_LINK_CHARS:
             raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
         return ["open " + quote(intent.text)]

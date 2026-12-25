@@ -4,7 +4,7 @@ The planner hands over one short instruction (`Click the "Apply" button`).
 This client streams the target app's frames and a virtual cursor to a
 dexter-server (local MLX on a Mac, or a GPU box) at the server's control rate,
 asks for a step every few frames, and turns each step into Freefall command
-lines that the caller dispatches through the safety gate and the client.
+lines that the caller dispatches to the client.
 
 Privacy: frames come only from the session ring, which the client fills with
 target-app frames masked to that app's windows. The session never builds a
@@ -199,12 +199,10 @@ class DexterPointer:
 
     # ------------------------------------------------------------ frames
     def _source(self, frame) -> Image.Image:
-        """Decode one ring frame after the guard passed it."""
+        """The pixels of one ring frame after the guard passed it."""
         if self.guard is not None:
             self.guard(frame.jpeg)
-        with Image.open(BytesIO(frame.jpeg), formats=["JPEG"]) as im:
-            im.load()
-            return im.convert("RGB")
+        return frame.picture()
 
     def _encode(self, img: Image.Image, capture: Rect, cursor: tuple[int, int] | None) -> bytes:
         crop = img.crop((capture.x, capture.y, capture.x + capture.w, capture.y + capture.h))
@@ -357,7 +355,7 @@ class DexterPointer:
             return int((time.perf_counter() - t0) * hz)
 
         async def sender() -> None:
-            # In order, one at a time: each line waits for the gate and the client.
+            # In order, one at a time: each line waits for the client.
             while True:
                 line = await queue.get()
                 if line is None or dropped:

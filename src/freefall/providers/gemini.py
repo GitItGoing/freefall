@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, on_newest
 
 
 def default_thinking(model: str) -> dict | None:
@@ -53,19 +54,51 @@ def output_budget(max_tokens: int, thinking: dict | None) -> int:
     return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
 
 
-def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
+# Gemini 3 and 4 count a picture by its level, not by its size: 1120 tokens
+# unless told otherwise, 560 at medium and 280 at low. At 1120 a 1280x800
+# screen has 914 pixels to a token. A piece gets the lowest level that keeps
+# at least that many tokens for its pixels, so it is as sharp as the screen.
+FULL_PICTURE_TOKENS = 1120
+PIXELS_PER_TOKEN = 1280 * 800 / FULL_PICTURE_TOKENS
+PIECE_LEVELS = {280: "MEDIA_RESOLUTION_LOW", 560: "MEDIA_RESOLUTION_MEDIUM", 1120: "MEDIA_RESOLUTION_HIGH"}
+
+
+def picture_levels(model: str) -> bool:
+    """Gemini 3 and later, also behind a router. A name without a number
+    (gemini-helium, gemini-flash-latest) is a new one."""
+    m = re.search(r"gemini-(\d+)?", model)
+    return m is not None and (m.group(1) is None or int(m.group(1)) >= 3)
+
+
+def _level_tokens(width: int, height: int) -> int:
+    pixels = width * height
+    return next((n for n in PIECE_LEVELS if pixels <= n * PIXELS_PER_TOKEN), FULL_PICTURE_TOKENS)
+
+
+def _tile_tokens(width: int, height: int) -> int:
+    """Gemini 2.x: 258 tokens for a small picture, else for each 768x768 tile."""
+    return 258 if max(width, height) <= 384 else 258 * math.ceil(width / 768) * math.ceil(height / 768)
+
+
+def _image_part(f: Frame, levels: bool) -> dict:
+    part: dict = {"inline_data": {"mime_type": f.mime, "data": f.b64()}}
+    if levels and "piece" in f.meta:
+        part["media_resolution"] = {"level": PIECE_LEVELS[_level_tokens(f.width, f.height)]}
+    return part
+
+
+def build_payload(
+    messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None, levels: bool = False
+) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
-    for m in messages:
+    for m in on_newest(messages, images):
         if m.role == "system":
             continue
-        role = "model" if m.role == "assistant" else "user"
-        contents.append({"role": role, "parts": [{"text": m.content}]})
-    if images:
-        if not contents or contents[-1]["role"] != "user":
-            contents.append({"role": "user", "parts": []})
-        parts = [{"inline_data": {"mime_type": f.mime, "data": f.b64()}} for f in images]
-        contents[-1]["parts"] = parts + contents[-1]["parts"]
+        parts = [_image_part(f, levels) for f in m.images]
+        if m.content or not parts:
+            parts.append({"text": m.content})
+        contents.append({"role": "model" if m.role == "assistant" else "user", "parts": parts})
     gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking), "temperature": 0.2}
     if thinking:
         gen["thinkingConfig"] = dict(thinking)
@@ -86,6 +119,7 @@ def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
 
 class GeminiProvider:
     supports_images = True
+    supports_history = True
     supports_audio_in = True  # via inline audio parts; the MVP streams text only
     # Gemini writes points on a 0-1000 grid whatever the prompt asks; the brain
     # converts them to the frame's pixels (commands.grid_to_frame).
@@ -98,7 +132,14 @@ class GeminiProvider:
         self.base_url = base_url
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
+        self.levels = picture_levels(self.model)
+        self.picture_tokens = _level_tokens if self.levels else _tile_tokens
         self.timing = StreamTiming()
+
+    async def headers(self) -> dict[str, str]:
+        if not self._key:
+            raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+        return {"x-goog-api-key": self._key, "content-type": "application/json"}
 
     async def stream(
         self,
@@ -108,12 +149,10 @@ class GeminiProvider:
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
-        if not self._key:
-            raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
+        headers = await self.headers()
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
-        headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
-        payload = build_payload(messages, images, max_tokens, self.thinking)
+        payload = build_payload(messages, images, max_tokens, self.thinking, self.levels)
         retried = False
         while True:
             yielded = False
@@ -130,7 +169,11 @@ class GeminiProvider:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
                         status = err.get("status", "unknown")
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
+                        code = err.get("code")  # the HTTP status it stands for
+                        raise ProviderError(
+                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                            status=code if isinstance(code, int) else None,
+                        )
                     for cand in ev.get("candidates", []):
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")
@@ -147,6 +190,7 @@ class GeminiProvider:
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        self.timing.cached_tokens = usage.get("cachedContentTokenCount")
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True

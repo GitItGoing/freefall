@@ -41,7 +41,7 @@ def cfg(**kw) -> Config:
         ({"pointer": "dexter:ws://127.0.0.1:8770/ws"}, True),
         ({"provider": "openai:gpt-6-luna"}, False),
         ({"provider": "chatgpt:default"}, False),
-        ({"decider": "openai:gpt-6-luna"}, False),  # the safety check gets the newest frame
+        ({"decider": "openai:gpt-6-luna"}, False),  # the decision model gets the newest frame
         ({"decider": "structured:openai:gpt-6-luna"}, False),
         ({"allowed_providers": ["openrouter"]}, False),  # an MCP caller may pick it
         ({"allowed_deciders": ["*"]}, False),

@@ -48,7 +48,6 @@ def args(tmp_path, **kw):
         endpoint="vad",
         stt_ms=10,
         ttft_ms=50,
-        decide_ms=10,
         jitter=0.1,
         exec_ms=5,
         render_ms=20,
@@ -162,39 +161,39 @@ def test_codex_stub_planner_runs_a_task_with_its_start_up_delay(bench, tmp_path,
     monkeypatch.setattr(session, "make_stt", session.make_stt)
     a = args(tmp_path, scenario="search", planner="codex-stub", codex_start_ms=400)
     (run,) = asyncio.run(bench.main_async(a))["search"]
-    assert run["ok"] and run["planner_turns"] == 1, run
+    assert run["ok"] and run["planner_turns"] == 2, run  # the action, then done
     assert run["action_ms"] > run["endpoint_ms"]
 
 
-def test_a_busy_screen_counts_frames_and_skips_uploads_the_table_answers(bench, tmp_path, monkeypatch):
+def test_a_busy_screen_sends_the_model_one_frame_per_turn(bench, tmp_path, monkeypatch):
     """--busy-screen: the banner changes the screen while the planner writes.
-    Frames to the model are counted, the element table answers the stale-plan
-    check, and the counting is undone afterwards."""
+    None of those frames goes to a model, and the counting is undone afterwards."""
     monkeypatch.setattr(os, "environ", os.environ.copy())
-    from freefall.decide.fake import FakeDecider
     from freefall.providers.fake import FakeProvider
     from freefall.server import dispatch, session
 
     monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set(dispatch.SCRIPTED_VENDORS))
     monkeypatch.setattr(session, "make_stt", session.make_stt)
-    stream, decide = FakeProvider.stream, FakeDecider.decide
+    stream = FakeProvider.stream
     a = args(tmp_path, scenario="answer", busy_screen=True, busy_ms=60, ttft_ms=600)
     r = asyncio.run(bench.main_async(a))["answer"][0]
     assert r["ok"], r
-    assert r["planner_frames"] >= 1 and r["model_frames"] == r["planner_frames"] + r["decider_frames"]
-    assert r["replans_skipped"] >= 1, r
-    assert FakeProvider.stream is stream and FakeDecider.decide is decide
+    assert r["model_frames"] == r["planner_turns"] == 1, r
+    assert FakeProvider.stream is stream
 
 
 def test_every_result_file_says_it_is_a_simulator_run_with_a_stub_model(bench):
-    fake = bench.run_label(dict(planner="fake", ttft_ms=1200, decide_ms=400, stt_ms=300))
+    fake = bench.run_label(dict(planner="fake", ttft_ms=1200, stt_ms=300))
     assert fake["kind"] == "simulator" and fake["not_a_real_model_run"] is True
     assert (fake["model"], fake["planner"], fake["stub_delay_ms"]) == ("stub", "fake:scripted", 1200.0)
-    assert (fake["stub_decider_ms"], fake["stub_stt_ms"]) == (400.0, 300.0)
+    assert fake["stub_stt_ms"] == 300.0 and "stub_decider_ms" not in fake
     assert "not the speed of any model" in fake["measures"]
     # Files recorded before --planner existed ran the scripted stand-in.
-    assert bench.run_label(dict(ttft_ms=1200, decide_ms=400, stt_ms=300)) == fake
-    codex = bench.run_label(dict(planner="codex-stub", ttft_ms=1200, decide_ms=400, stt_ms=300))
+    assert bench.run_label(dict(ttft_ms=1200, stt_ms=300)) == fake
+    # Files recorded while a decision model still checked every line say so.
+    old = bench.run_label(dict(ttft_ms=1200, decide_ms=400, stt_ms=300))
+    assert old["stub_decider_ms"] == 400.0 and "safety decider" in old["measures"]
+    codex = bench.run_label(dict(planner="codex-stub", ttft_ms=1200, stt_ms=300))
     assert (codex["model"], codex["planner"], codex["stub_delay_ms"]) == ("stub", "codex-stub", 0.0)
     replay = bench.run_label(dict(replay=True, ttft_ms=1200))
     assert (replay["kind"], replay["model"], replay["stub_delay_ms"]) == ("simulator", "none", None)

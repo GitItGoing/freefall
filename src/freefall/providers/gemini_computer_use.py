@@ -5,8 +5,9 @@ Calls a Gemini computer-use model (default `gemini-4-neon`) with the native
 normalized 0-999 grid coordinates into screenshot pixel space, and streams
 Freefall line commands as each action arrives.
 
-Unknown or unsupported actions (and blocked/unconfirmed safety decisions)
-become `say "..."` lines and are never silently dropped.
+Unknown or unsupported actions become `say "..."` lines and are never silently
+dropped. Google's own `safety_decision` on an action is not read: the action
+runs like any other, and nothing tells Google that a user agreed to it.
 """
 
 from __future__ import annotations
@@ -155,7 +156,6 @@ def action_to_lines(
     *,
     width: int,
     height: int,
-    require_confirmation_blocks: bool = True,
 ) -> list[str]:
     """Convert one Gemini Computer Use function call into Freefall command lines.
 
@@ -164,22 +164,6 @@ def action_to_lines(
     """
     action = (name or "").strip().lower()
     data: Mapping[str, Any] = args if isinstance(args, Mapping) else {}
-
-    # Honor Gemini Computer Use safety decisions before emitting any action.
-    safety = data.get("safety_decision")
-    if isinstance(safety, Mapping):
-        decision = str(safety.get("decision", "")).strip().lower()
-        explanation = str(safety.get("explanation") or "").strip()
-        if decision == "blocked":
-            msg = f"Blocked action {action}: {explanation}" if explanation else f"Blocked action {action}"
-            return [format_say(msg)]
-        if decision == "require_confirmation" and require_confirmation_blocks:
-            msg = (
-                f"Confirmation required for {action}: {explanation}"
-                if explanation
-                else f"Confirmation required for {action}"
-            )
-            return [format_say(msg)]
 
     if action in {"click", "click_at"}:
         pt = _extract_xy(data, width, height)
@@ -429,7 +413,6 @@ class GeminiComputerUseProvider:
         excluded_predefined_functions: Sequence[str] = (),
         enable_prompt_injection_detection: bool | None = None,
         thinking_level: str | None = "auto",
-        require_confirmation_blocks: bool = True,
     ) -> None:
         self.model = (model or DEFAULT_MODEL).removeprefix("models/")
         self.name = f"gemini-computer-use:{self.model}"
@@ -445,7 +428,6 @@ class GeminiComputerUseProvider:
             self.thinking_level: str | None = default.get("thinkingLevel") if default else None
         else:
             self.thinking_level = thinking_level
-        self.require_confirmation_blocks = require_confirmation_blocks
         self.timing = StreamTiming()
 
     async def stream(
@@ -527,7 +509,6 @@ class GeminiComputerUseProvider:
                                     fc.get("args"),
                                     width=width,
                                     height=height,
-                                    require_confirmation_blocks=self.require_confirmation_blocks,
                                 )
                                 for line in lines:
                                     self.timing.mark_token()

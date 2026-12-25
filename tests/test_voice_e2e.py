@@ -250,7 +250,7 @@ def test_spoken_request_reaches_the_planner_and_the_fixture(lang, offline, whisp
         assert created["voice_local"] is True
         assert c.of("task.updated")[0]["title"] == RECORDED[f"{lang}_open_type"]
         assert c.of("task.updated")[0]["origin"] == "user"
-        assert planner.calls[0]["messages"][1].content.startswith(f"Task: {RECORDED[f'{lang}_open_type']}")
+        assert planner.calls[0]["messages"][-1].content.startswith(f"Task: {RECORDED[f'{lang}_open_type']}")
         assert c.lines == [FIRST, 'type "hello"', 'say "I typed hello"', 'done "typed hello"']
         assert [s["text"] for s in c.of("say")] == ["I typed hello"]
         assert c.of("error") == []

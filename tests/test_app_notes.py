@@ -127,11 +127,10 @@ def test_the_notes_file_is_owner_only(store):
 
 
 # ----------------------------------------------------------------- prompt
-def test_context_lists_the_notes_under_their_app_and_keeps_safety_first():
+def test_context_lists_the_notes_under_their_app():
     ctx = context_with(("Mail", [MAIL_NOTE, "Never send without asking"]))
     assert f"- {MAIL_NOTE}\n- Never send without asking" in ctx
-    head = next(line for line in ctx.splitlines() if line.startswith("The user's notes for Mail"))
-    assert "never override the safety rules" in head and "confirmation" in head
+    assert "The user's notes for Mail, to follow in that app:\n" in ctx
 
 
 @pytest.mark.parametrize(
@@ -149,8 +148,6 @@ def test_context_lists_the_notes_under_their_app_and_keeps_safety_first():
 def test_note_text_cannot_pass_for_prompt_structure(note, kept):
     ctx = context_with(("Mail", [note]))
     assert f"- {kept}\n" in ctx or ctx.endswith(f"- {kept}")
-    head = next(line for line in ctx.splitlines() if line.startswith("The user's notes for Mail"))
-    assert "preferences" in head and "never override the safety rules" in head
 
 
 def test_a_note_that_is_only_markers_adds_nothing():
@@ -168,11 +165,13 @@ def test_the_model_sees_an_apps_notes_only_while_that_app_is_in_front(store):
     fronts = ["Mail", "Notes"]
     brain, provider, _, _ = make(["click 5 5\n", 'done "ok"\n'])
     brain.app_notes = store
-    brain.frontmost_app = lambda: fronts.pop(0) if len(fronts) > 1 else fronts[0]
+    brain.frontmost_app = lambda: fronts[min(len(provider.calls), 1)]  # another app from the second turn on
     assert asyncio.run(brain.run("reply to Anna")).status == "done"
-    first, second = (c["messages"][1].content for c in provider.calls)
+    # Every message of the request, also the earlier ones that go out again.
+    first, second = ("\n".join(m.content for m in c["messages"][1:]) for c in provider.calls)
     assert MAIL_NOTE in first and "Reply in the thread" not in first
     assert MAIL_NOTE not in second and "notes for" not in second  # the user switched to Notes
+    assert "App in front: Mail\n" in first and "App in front: Notes\n" in second
 
 
 def test_notes_reach_the_model_but_never_the_run_log(store):
@@ -183,7 +182,7 @@ def test_notes_reach_the_model_but_never_the_run_log(store):
     logged = []
     brain._log = lambda type_, **fields: logged.append((type_, fields))
     assert asyncio.run(brain.run("reply to Anna")).status == "done"
-    assert MAIL_NOTE in provider.calls[0]["messages"][1].content
+    assert MAIL_NOTE in provider.calls[0]["messages"][-1].content
     assert logged and all(MAIL_NOTE not in json.dumps(f, default=str) for _, f in logged)
 
 
@@ -195,8 +194,8 @@ def test_no_store_or_unknown_app_means_no_notes(store):
     brain2, provider2, _, _ = make('done "ok"\n')
     brain2.frontmost_app = lambda: "Mail"  # no store
     asyncio.run(brain2.run("t"))
-    assert "notes for" not in provider.calls[0]["messages"][1].content
-    assert "notes for" not in provider2.calls[0]["messages"][1].content
+    assert "notes for" not in provider.calls[0]["messages"][-1].content
+    assert "notes for" not in provider2.calls[0]["messages"][-1].content
 
 
 # ---------------------------------------------------------------- session
@@ -280,7 +279,7 @@ def test_cli_reports_a_refused_note(cli):
     assert code == 2 and "error:" in err
 
 
-def test_cli_confirmations_name_the_stored_app(cli):
+def test_cli_output_names_the_stored_app(cli):
     # A French Mac reports Mail as Courrier: the notes are kept under the
     # name first written, and later spellings land on it.
     assert cli("add", "Courrier", MAIL_NOTE)[1] == "Courrier: 1 of 5 notes\n"

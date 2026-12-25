@@ -103,6 +103,13 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
     # Vercel AI Gateway keys
     (re.compile(r"\bvck_[A-Za-z0-9_\-]{16,}"), MARK),
+    # Amazon Bedrock API keys, long-term and short-term
+    (re.compile(r"\b(?:ABSK|bedrock-api-key-)[A-Za-z0-9+/=_\-]{16,}"), MARK),
+    # An AWS session token in the signed headers AWS repeats when a signature
+    # does not match ("x-amz-security-token:<token>")
+    (re.compile(r"(x-amz-security-token\"?\s*:\s*\"?)[^\s\"',;&}]{6,}", re.I), r"\1" + MARK),
+    # Google Cloud access tokens
+    (re.compile(r"\bya29\.[A-Za-z0-9._\-]{16,}"), MARK),
     # Google API keys
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
@@ -116,17 +123,23 @@ def remember_env(name: str) -> None:
         _extra_envs.add(name)
 
 
-def _secret_env_names() -> set[str]:
+def key_env_names() -> set[str]:
+    """The variables Freefall reads keys from, those chosen with --key-env too."""
     from .config import DEFAULT_KEY_ENVS
 
-    names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
+    return {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
+
+
+def _secret_env_names() -> set[str]:
+    names = key_env_names()
     names |= {k for k in os.environ if k.upper().endswith(_SECRET_SUFFIXES)}
     return names
 
 
 def configured_secrets() -> list[str]:
     """Values of every key env var that is set, longest first."""
-    values = {os.environ.get(n, "") for n in _secret_env_names()}
+    values = {os.environ.get(n, "").strip() for n in _secret_env_names()}  # as Config.api_key sends them
+    values |= {repr(v)[1:-1] for v in values}  # as httpx quotes one with a line break in it
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 

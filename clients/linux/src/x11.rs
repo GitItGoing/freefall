@@ -7,26 +7,35 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame, Input, Opened};
+use freefall_client_core::backend::{Capture, Frame, Input, LastJpeg, Opened};
+use freefall_client_core::picture::Pixels;
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo, black_out};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::cookie::Cookie;
+use x11rb::errors::ConnectionError;
 use x11rb::protocol::Event;
 use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState, Window,
+    self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, GetPropertyReply, ImageFormat,
+    ImageOrder, MapState, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+use x11rb::x11_utils::TryParse;
 
+use crate::drawn::Drawn;
 use crate::drive::{DriveOs, Driver};
 use crate::input::{self, Op};
 use crate::keysyms::{self, KeyMap};
@@ -41,6 +50,41 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("x11: {err}")
 }
 
+type Asked<'c, R> = Vec<Option<Cookie<'c, RustConnection, R>>>;
+
+/// Send one question for each of `items`, without waiting. [`answers`] then
+/// reads them all, so a hundred windows cost one wait and not a hundred.
+fn ask<'c, T, R>(
+    items: &[T],
+    question: impl Fn(&T) -> Result<Cookie<'c, RustConnection, R>, ConnectionError>,
+) -> Asked<'c, R> {
+    items.iter().map(|i| question(i).ok()).collect()
+}
+
+/// The answers in the order asked. None: the window is gone.
+fn answers<R: TryParse>(asked: Asked<'_, R>) -> Vec<Option<R>> {
+    asked.into_iter().map(|c| c?.reply().ok()).collect()
+}
+
+/// A property's 32-bit values; none when it is not there.
+fn words(r: Option<&GetPropertyReply>) -> Vec<u32> {
+    r.and_then(|r| r.value32()).map(|v| v.collect()).unwrap_or_default()
+}
+
+fn text(r: Option<&GetPropertyReply>) -> String {
+    r.map(|r| String::from_utf8_lossy(&r.value).into_owned())
+        .unwrap_or_default()
+}
+
+/// The names in a WM_CLASS property: the instance and the class.
+fn class_names(r: Option<&GetPropertyReply>) -> Vec<String> {
+    r.map_or(&[][..], |r| &r.value)
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
 struct Atoms {
     client_list_stacking: u32,
     client_list: u32,
@@ -48,9 +92,39 @@ struct Atoms {
     wm_state: u32,
     wm_state_hidden: u32,
     active_window: u32,
-    net_wm_name: u32,
     net_wm_ping: u32,
     wm_protocols: u32,
+}
+
+/// Memory the X server writes pictures into (MIT-SHM), so they do not have
+/// to come through the connection.
+struct Shared {
+    segment: u32,
+    memory: File,
+    size: u32,
+    /// Whether the last picture came through it.
+    used: bool,
+}
+
+impl Shared {
+    /// The picture of `size` bytes in it. A few rows at a time, so that they
+    /// are still in the processor's cache when their pixels are taken: less
+    /// than half the time of reading it all first.
+    fn rgb(&self, size: u32, w: u32, h: u32, stride: usize, f: PixelFormat) -> Option<Vec<u8>> {
+        const ROWS: u32 = 16;
+        if (size as usize) < stride * h as usize {
+            return None;
+        }
+        let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+        let mut band = vec![0; stride * ROWS.min(h) as usize];
+        for y in (0..h).step_by(ROWS as usize) {
+            let rows = ROWS.min(h - y);
+            let band = &mut band[..stride * rows as usize];
+            self.memory.read_exact_at(band, y as u64 * stride as u64).ok()?;
+            pixels::add_rgb(&mut rgb, band, w, rows, stride, f).ok()?;
+        }
+        Some(rgb)
+    }
 }
 
 /// One X connection with what every backend needs from it.
@@ -59,11 +133,19 @@ pub struct X11 {
     screen: usize,
     root: Window,
     atoms: Atoms,
+    /// None: nothing read yet. Some(None): this server can not share memory
+    /// (another computer's, an old one).
+    shared: RefCell<Option<Option<Shared>>>,
 }
 
 impl X11 {
     pub fn connect() -> Result<X11, String> {
-        let (conn, screen) = RustConnection::connect(None).map_err(e)?;
+        X11::connect_to(None)
+    }
+
+    /// `display`: None is the one that $DISPLAY names.
+    pub fn connect_to(display: Option<&str>) -> Result<X11, String> {
+        let (conn, screen) = RustConnection::connect(display).map_err(e)?;
         let root = conn.setup().roots[screen].root;
         let atom = |name: &[u8]| -> Result<u32, String> {
             Ok(conn.intern_atom(false, name).map_err(e)?.reply().map_err(e)?.atom)
@@ -75,7 +157,6 @@ impl X11 {
             wm_state: atom(b"_NET_WM_STATE")?,
             wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
             active_window: atom(b"_NET_ACTIVE_WINDOW")?,
-            net_wm_name: atom(b"_NET_WM_NAME")?,
             net_wm_ping: atom(b"_NET_WM_PING")?,
             wm_protocols: atom(b"WM_PROTOCOLS")?,
         };
@@ -84,62 +165,88 @@ impl X11 {
             screen,
             root,
             atoms,
+            shared: RefCell::new(None),
         })
     }
 
     fn prop32(&self, w: Window, prop: u32, kind: impl Into<u32>, max: u32) -> Vec<u32> {
-        self.conn
-            .get_property(false, w, prop, kind.into(), 0, max)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32().map(|v| v.collect()))
-            .unwrap_or_default()
+        let asked = self.conn.get_property(false, w, prop, kind.into(), 0, max);
+        words(asked.ok().and_then(|c| c.reply().ok()).as_ref())
     }
 
     /// Top-level ancestor (child of the root) of `w`.
-    fn frame_of(&self, mut w: Window) -> Option<Window> {
-        for _ in 0..32 {
-            let tree = self.conn.query_tree(w).ok()?.reply().ok()?;
-            if tree.parent == self.root || tree.parent == x11rb::NONE {
-                return Some(w);
-            }
-            w = tree.parent;
-        }
-        None
+    fn frame_of(&self, w: Window) -> Option<Window> {
+        self.frames_of(&[w])[0]
     }
 
-    fn describe(&self, id: Window) -> Option<X11Window> {
-        let attrs = self.conn.get_window_attributes(id).ok()?.reply().ok()?;
-        let geo = self.conn.get_geometry(id).ok()?.reply().ok()?;
-        let at = self
-            .conn
-            .translate_coordinates(id, self.root, 0, 0)
-            .ok()?
-            .reply()
-            .ok()?;
-        let frame = self.frame_of(id)?;
-        let offset = if frame == id {
-            [0, 0]
-        } else {
-            let o = self.conn.translate_coordinates(id, frame, 0, 0).ok()?.reply().ok()?;
-            [o.dst_x as i32, o.dst_y as i32]
-        };
-        let pid = self
-            .prop32(id, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
-            .first()
-            .copied();
-        let hidden = self
-            .prop32(id, self.atoms.wm_state, AtomEnum::ATOM, 64)
-            .contains(&self.atoms.wm_state_hidden);
-        Some(X11Window {
-            id,
-            frame,
-            pid,
-            rect: [at.dst_x as i32, at.dst_y as i32, geo.width as i32, geo.height as i32],
-            offset,
-            viewable: attrs.map_state == MapState::VIEWABLE,
-            hidden,
-        })
+    /// [`Self::frame_of`] for many windows: one wait per level of the tree.
+    fn frames_of(&self, windows: &[Window]) -> Vec<Option<Window>> {
+        let mut found = vec![None; windows.len()];
+        let mut climbing: Vec<(usize, Window)> = windows.iter().copied().enumerate().collect();
+        for _ in 0..32 {
+            if climbing.is_empty() {
+                break;
+            }
+            let trees = answers(ask(&climbing, |(_, w)| self.conn.query_tree(*w)));
+            let mut next = Vec::new();
+            for ((i, w), tree) in climbing.into_iter().zip(trees) {
+                match tree.map(|t| t.parent) {
+                    Some(p) if p == self.root || p == x11rb::NONE => found[i] = Some(w),
+                    Some(p) => next.push((i, p)),
+                    None => {} // the window is gone
+                }
+            }
+            climbing = next;
+        }
+        found
+    }
+
+    /// What there is to know about each window; one that is gone is left out.
+    /// `extras`: windows that count only as an override-redirect one.
+    fn describe(&self, ids: &[Window], extras: &[Window]) -> Vec<X11Window> {
+        let c = &self.conn;
+        let prop = |id: Window, prop: u32, kind: AtomEnum, max: u32| c.get_property(false, id, prop, kind, 0, max);
+        let attrs = ask(ids, |id| c.get_window_attributes(*id));
+        let geos = ask(ids, |id| c.get_geometry(*id));
+        let ats = ask(ids, |id| c.translate_coordinates(*id, self.root, 0, 0));
+        let pids = ask(ids, |id| prop(*id, self.atoms.wm_pid, AtomEnum::CARDINAL, 1));
+        let states = ask(ids, |id| prop(*id, self.atoms.wm_state, AtomEnum::ATOM, 64));
+        let (attrs, geos, ats) = (answers(attrs), answers(geos), answers(ats));
+        let (pids, states) = (answers(pids), answers(states));
+        let mut out = Vec::new();
+        for (i, id) in ids.iter().copied().enumerate() {
+            let (Some(attrs), Some(geo), Some(at)) = (&attrs[i], &geos[i], &ats[i]) else {
+                continue;
+            };
+            let pid = words(pids[i].as_ref()).first().copied();
+            if pid.is_none() || (extras.contains(&id) && !attrs.override_redirect) {
+                continue;
+            }
+            out.push(X11Window {
+                id,
+                frame: id,
+                pid,
+                rect: [at.dst_x as i32, at.dst_y as i32, geo.width as i32, geo.height as i32],
+                offset: [0, 0],
+                viewable: attrs.map_state == MapState::VIEWABLE,
+                hidden: words(states[i].as_ref()).contains(&self.atoms.wm_state_hidden),
+            });
+        }
+        let ids: Vec<Window> = out.iter().map(|w| w.id).collect();
+        let frames = self.frames_of(&ids);
+        let inside = ask(&out.iter().zip(&frames).collect::<Vec<_>>(), |(w, frame)| {
+            c.translate_coordinates(w.id, frame.unwrap_or(w.id), 0, 0)
+        });
+        out.into_iter()
+            .zip(frames)
+            .zip(answers(inside))
+            .filter_map(|((mut w, frame), at)| {
+                let at = at?;
+                w.frame = frame?;
+                w.offset = [at.dst_x as i32, at.dst_y as i32];
+                Some(w)
+            })
+            .collect()
     }
 
     /// Managed windows bottom to top (`_NET_CLIENT_LIST_STACKING`, else
@@ -147,41 +254,28 @@ impl X11 {
     /// tooltips) that carry a pid. Without a window manager: the root's
     /// mapped children that carry a pid.
     pub fn list(&self) -> Vec<X11Window> {
-        let mut ids = self.prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096);
+        self.stacked().0
+    }
+
+    /// [`Self::list`], and the `_NET_CLIENT_LIST_STACKING` it was made from.
+    fn stacked(&self) -> (Vec<X11Window>, Vec<Window>) {
+        let tree = self.conn.query_tree(self.root);
+        let stacking = self.prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096);
+        let mut ids = stacking.clone();
         if ids.is_empty() {
             ids = self.prop32(self.root, self.atoms.client_list, AtomEnum::WINDOW, 4096);
         }
-        let managed = !ids.is_empty();
-        let children = self
-            .conn
-            .query_tree(self.root)
+        let managed: HashSet<Window> = ids.iter().copied().collect();
+        let listed = ids.len();
+        let children = tree
             .ok()
             .and_then(|c| c.reply().ok())
             .map(|t| t.children)
             .unwrap_or_default();
-        let mut seen: HashSet<Window> = ids.iter().copied().collect();
-        for c in children {
-            if seen.contains(&c) {
-                continue;
-            }
-            let extra = if managed {
-                self.conn
-                    .get_window_attributes(c)
-                    .ok()
-                    .and_then(|a| a.reply().ok())
-                    .is_some_and(|a| a.override_redirect)
-            } else {
-                true
-            };
-            if extra {
-                ids.push(c);
-                seen.insert(c);
-            }
-        }
-        ids.into_iter()
-            .filter_map(|id| self.describe(id))
-            .filter(|w| w.pid.is_some())
-            .collect()
+        ids.extend(children.into_iter().filter(|c| !managed.contains(c)));
+        // Without a window manager every window counts, not only menus.
+        let extras = if listed == 0 { &[] } else { &ids[listed..] };
+        (self.describe(&ids, extras), stacking)
     }
 
     /// Monitors from RandR, primary first; the whole screen without RandR.
@@ -241,16 +335,77 @@ impl X11 {
 
     /// One rectangle of a drawable as RGB.
     fn image(&self, drawable: u32, visual: u32, x: i16, y: i16, w: u16, h: u16) -> Result<Vec<u8>, String> {
+        let layout = |depth: u8, own: u32| -> Result<(PixelFormat, usize), String> {
+            let f = self.format(depth, if own != x11rb::NONE { own } else { visual })?;
+            let stride = pixels::x11_stride(w as u32, f.bits_per_pixel, self.scanline_pad(depth));
+            Ok((f, stride))
+        };
+        let mut shared = self.shared.borrow_mut();
+        let size = (u32::from(w) * u32::from(h)).saturating_mul(4);
+        let small = |s: &Shared| s.size < size;
+        if shared.as_ref().is_none_or(|s| s.as_ref().is_some_and(small)) {
+            if let Some(Some(old)) = shared.take() {
+                let _ = self.conn.shm_detach(old.segment);
+            }
+            *shared = Some(self.share(size));
+        }
+        if let Some(Some(s)) = shared.as_mut() {
+            s.used = false;
+            if let Some((depth, own, size)) = self.shared_image(s, drawable, x, y, w, h) {
+                let (f, stride) = layout(depth, own)?;
+                if let Some(rgb) = s.rgb(size, w as u32, h as u32, stride, f) {
+                    s.used = true;
+                    return Ok(rgb);
+                }
+            }
+        }
         let r = self
             .conn
             .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, w, h, !0)
             .map_err(e)?
             .reply()
             .map_err(e)?;
-        let visual = if r.visual != x11rb::NONE { r.visual } else { visual };
-        let f = self.format(r.depth, visual)?;
-        let stride = pixels::x11_stride(w as u32, f.bits_per_pixel, self.scanline_pad(r.depth));
+        let (f, stride) = layout(r.depth, r.visual)?;
         pixels::to_rgb(&r.data, w as u32, h as u32, stride, f)
+    }
+
+    /// Memory for pictures of up to `size` bytes. Ours is handed to the server
+    /// and not asked from it: a connection that carries no file handles
+    /// (`ssh -X`) then answers with an error, where x11rb panics on a reply
+    /// without its handle.
+    fn share(&self, size: u32) -> Option<Shared> {
+        let segment = self.conn.generate_id().ok()?;
+        let path = format!("/dev/shm/freefall-{}-{segment}", std::process::id());
+        let mut new = File::options();
+        let memory = new
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .ok()?;
+        std::fs::remove_file(&path).ok()?; // it lives on in the two handles
+        // Written once, so that a full /dev/shm is an error here and not a
+        // black picture later.
+        let data = vec![0; size as usize];
+        memory.write_all_at(&data, 0).ok()?;
+        let handle = memory.try_clone().ok()?;
+        self.conn.shm_attach_fd(segment, handle, false).ok()?.check().ok()?;
+        Some(Shared {
+            segment,
+            memory,
+            size,
+            used: false,
+        })
+    }
+
+    /// The rectangle in `s.memory`: its depth, visual and bytes. None: ask for
+    /// it over the connection, which also says what is wrong.
+    fn shared_image(&self, s: &Shared, drawable: u32, x: i16, y: i16, w: u16, h: u16) -> Option<(u8, u32, u32)> {
+        let format = u8::from(ImageFormat::Z_PIXMAP);
+        let asked = self.conn.shm_get_image(drawable, x, y, w, h, !0, format, s.segment, 0);
+        let r = asked.ok()?.reply().ok()?;
+        Some((r.depth, r.visual, r.size))
     }
 
     /// The keyboard as it is now: the keys, the active layout and Caps Lock.
@@ -346,7 +501,8 @@ impl X11 {
             self.conn.change_window_attributes(self.root, &on_root).map_err(e)?;
             Ok(())
         };
-        listen(EventMask::SUBSTRUCTURE_NOTIFY)?;
+        // GTK answers to the first, Qt 5 to the second.
+        listen(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY)?;
         let data = [self.atoms.net_wm_ping, id, window, 0, 0];
         let question = xproto::ClientMessageEvent::new(32, window, self.atoms.wm_protocols, data);
         self.conn
@@ -392,11 +548,6 @@ impl X11 {
         let pid = self.list().into_iter().rev().find(|x| x.frame == frame)?.pid?;
         let start_time = ProcProbe.start_time(pid)?;
         Some(TargetBinding { pid, start_time })
-    }
-
-    /// The process of the window with the keyboard, for reading its focus.
-    pub fn active_app(&self) -> Option<TargetBinding> {
-        self.owner_of(self.active()?)
     }
 
     /// Ask the window manager to give `w` the keyboard (without one, take it).
@@ -481,51 +632,22 @@ impl X11 {
 
     /// WM_CLASS: the window's instance and class name.
     fn classes(&self, id: Window) -> Vec<String> {
-        let value = self
-            .conn
+        class_names(answers(ask(&[id], |id| self.ask_class(*id)))[0].as_ref())
+    }
+
+    fn ask_class(&self, id: Window) -> Result<Cookie<'_, RustConnection, GetPropertyReply>, ConnectionError> {
+        self.conn
             .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.value)
-            .unwrap_or_default();
-        value
-            .split(|b| *b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect()
+    }
+
+    fn ask_title(&self, id: Window) -> Result<Cookie<'_, RustConnection, GetPropertyReply>, ConnectionError> {
+        self.conn
+            .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)
     }
 
     /// WM_NAME, the title most toolkits also set (any type, read as text).
     pub fn title(&self, id: Window) -> String {
-        self.conn
-            .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
-            .unwrap_or_default()
-    }
-
-    /// The title as the user sees it, for a question to them: _NET_WM_NAME
-    /// (UTF-8), then WM_NAME, which is Latin-1 when its type says STRING.
-    pub fn shown_title(&self, id: Window) -> String {
-        let named = self
-            .conn
-            .get_property(false, id, self.atoms.net_wm_name, AtomEnum::ANY, 0, 256)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .filter(|r| !r.value.is_empty());
-        if let Some(r) = named {
-            return String::from_utf8_lossy(&r.value).into_owned();
-        }
-        self.conn
-            .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| match r.type_ == u32::from(AtomEnum::STRING) {
-                true => r.value.iter().map(|b| char::from(*b)).collect(),
-                false => String::from_utf8_lossy(&r.value).into_owned(),
-            })
-            .unwrap_or_default()
+        text(answers(ask(&[id], |id| self.ask_title(*id)))[0].as_ref())
     }
 
     /// The visible parts of password manager windows
@@ -533,20 +655,22 @@ impl X11 {
     /// when the window manager manages it (not a popup or an overlay) and
     /// its depth is not 32 bits (a 32-bit window may be translucent).
     pub fn password_manager_windows(&self) -> Vec<[f64; 4]> {
-        let managed: HashSet<Window> = self
-            .prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096)
-            .into_iter()
-            .collect();
+        let (windows, managed) = self.stacked();
+        let classes = ask(&windows, |w| self.ask_class(w.id));
+        let titles = ask(&windows, |w| self.ask_title(w.id));
+        let frames = ask(&windows, |w| self.conn.get_geometry(w.frame));
+        let (classes, titles, frames) = (answers(classes), answers(titles), answers(frames));
+        let at: HashMap<Window, usize> = windows.iter().enumerate().map(|(i, w)| (w.id, i)).collect();
+        let names = |w: &X11Window| {
+            let mut names = w.pid.map(crate::proc::names).unwrap_or_default();
+            names.extend(class_names(classes[at[&w.id]].as_ref()));
+            names
+        };
         let covers = |w: &X11Window| {
-            let depth = self
-                .conn
-                .get_geometry(w.frame)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|g| g.depth);
+            let depth = frames[at[&w.id]].as_ref().map(|g| g.depth);
             (managed.is_empty() || managed.contains(&w.id)) && depth.is_some_and(|d| d < 32)
         };
-        windows::password_manager_rects(&self.list(), &|w| self.app_names(w), &|id| self.title(id), &covers)
+        windows::password_manager_rects(&windows, &names, &|id| text(titles[at[&id]].as_ref()), &covers)
     }
 }
 
@@ -567,6 +691,9 @@ pub struct X11Capture {
     /// Which redirected frames hold only their app's own pixels.
     paint: RefCell<PaintTracker>,
     private_ok: bool,
+    /// Made when `drawn` is first asked. The inner None: not on this server.
+    drawn: Option<Option<Drawn>>,
+    last: LastJpeg<Canvas>,
 }
 
 impl X11Capture {
@@ -606,6 +733,8 @@ impl X11Capture {
             redirected: RefCell::new(HashMap::new()),
             paint: RefCell::new(PaintTracker::default()),
             private_ok,
+            drawn: None,
+            last: LastJpeg::default(),
         })
     }
 
@@ -823,6 +952,23 @@ impl X11Capture {
 }
 
 impl X11Capture {
+    /// Whether the last picture came through shared memory.
+    pub fn shares_memory(&self) -> bool {
+        matches!(&*self.x.shared.borrow(), Some(Some(s)) if s.used)
+    }
+
+    /// The frame before its JPEG: password manager windows are black in it.
+    fn picture(&mut self, display: u32, plan: &CapturePlan) -> Result<(Canvas, Option<TargetBinding>), String> {
+        if let Some(Some(drawn)) = &self.drawn {
+            drawn.reset();
+        }
+        let (mut canvas, owner) = self.grab_canvas(display, plan)?;
+        // Before scaling.
+        let hide = plan.hidden_after_grab(|| self.x.password_manager_windows());
+        black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
+        Ok((canvas.fit_width(pixels::frame_width()), owner))
+    }
+
     /// The frame before scaling and JPEG, with the owner it reports.
     pub fn grab_canvas(&mut self, display: u32, plan: &CapturePlan) -> Result<(Canvas, Option<TargetBinding>), String> {
         let bounds = self.display_bounds(display).ok_or("unknown display")?;
@@ -886,22 +1032,38 @@ impl Capture for X11Capture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let (mut canvas, owner) = self.grab_canvas(display, plan)?;
-        // Password manager windows, before scaling and JPEG.
-        let hide = plan.hidden_after_grab(|| self.x.password_manager_windows());
-        black_out(&mut canvas.rgb, canvas.width, canvas.height, 3, plan.region, &hide);
-        let canvas = canvas.fit_width(pixels::frame_width());
+        let (canvas, owner) = self.picture(display, plan)?;
         Ok(Frame {
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,
+            jpeg: self.last.of(canvas, |c| c.jpeg(pixels::JPEG_QUALITY))?,
             owner,
         })
+    }
+
+    fn grab_pixels(
+        &mut self,
+        display: u32,
+        plan: &CapturePlan,
+    ) -> Result<Option<(Pixels, Option<TargetBinding>)>, String> {
+        let (canvas, owner) = self.picture(display, plan)?;
+        Ok(canvas.pixels().map(|p| (p, owner)))
+    }
+
+    fn drawn(&mut self, limit: Duration) -> Option<bool> {
+        self.drawn
+            .get_or_insert_with(|| Drawn::watch(None))
+            .as_ref()?
+            .wait(limit)
     }
 }
 
 // ------------------------------------------------------------------ drive-mode input
 
+/// The pause between typed characters. At 2 ms the text is still exact, but a
+/// web page draws it so late that the next picture misses the last letters.
+/// The portal keeps the usual pause: it is not measured.
+const TYPE_GAP: Duration = Duration::from_millis(4);
 /// How long apps get to read a changed keyboard map before a key of it is
 /// sent, and the last such key before the map changes back.
 const MAP_SETTLE: Duration = Duration::from_millis(80);
@@ -1187,6 +1349,10 @@ impl DriveOs for XTest {
 
     fn user_input(&self) -> u64 {
         self.count.get()
+    }
+
+    fn type_gap(&self) -> Duration {
+        TYPE_GAP
     }
 
     fn pointer(&mut self) -> Result<(f64, f64), String> {

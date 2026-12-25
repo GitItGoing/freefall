@@ -1,4 +1,4 @@
-"""Session-only routine lookup and gated replay. The client owns its local files."""
+"""Session-only routine lookup and replay. The client owns its local files."""
 
 from __future__ import annotations
 
@@ -107,11 +107,10 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
         await brain._dispatch(cmd, timing, frame)
         error = timing.extra.get("error")
         if timing.extra.get("skipped"):
-            # A stop or interrupt landed while the line waited for the gate or
-            # the send: it was never sent, so the replay neither moves on nor
+            # A stop or interrupt landed before the send: it was never sent, so the replay neither moves on nor
             # counts it as done.
             return RunResult("stopped")
-        if brain.killswitch.stopped or timing.extra.get("verdict") not in ("allow", "confirm"):
+        if brain.killswitch.stopped or timing.extra.get("refused"):
             return RunResult("stopped", "routine action refused")
         if error and _halted(session, brain):
             return RunResult("stopped")

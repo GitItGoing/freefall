@@ -262,46 +262,21 @@ def test_unsupported_and_unknown_actions_become_say_lines(action, args):
     assert action in parsed.args["text"]
 
 
-def test_safety_decision_handling():
-    blocked = action_to_lines(
-        "click",
-        {
-            "x": 500,
-            "y": 500,
-            "safety_decision": {"decision": "blocked", "explanation": "Disallowed site"},
-        },
-        width=1280,
-        height=800,
-    )
-    assert len(blocked) == 1 and blocked[0].startswith('say "Blocked action click')
-
-    confirm = action_to_lines(
-        "click",
-        {
-            "x": 500,
-            "y": 500,
-            "safety_decision": {
-                "decision": "require_confirmation",
-                "explanation": "Sends payment",
-            },
-        },
-        width=1280,
-        height=800,
-    )
-    assert len(confirm) == 1 and "Confirmation required" in confirm[0]
-
-    allowed = action_to_lines(
-        "click",
-        {
-            "x": 500,
-            "y": 500,
-            "safety_decision": {"decision": "require_confirmation", "explanation": "Ok"},
-        },
-        width=1280,
-        height=800,
-        require_confirmation_blocks=False,
-    )
-    assert allowed == ["click 640 400"]
+@pytest.mark.parametrize(
+    "safety",
+    [
+        {"decision": "blocked", "explanation": "Disallowed site"},
+        {"decision": "require_confirmation", "explanation": "Sends payment"},
+        {"decision": "require_confirmation"},
+        {"decision": "something new"},
+        {},
+        "blocked",
+        None,
+    ],
+)
+def test_an_action_google_marked_runs_like_any_other(safety):
+    args = {"x": 500, "y": 500, "safety_decision": safety}
+    assert action_to_lines("click", args, width=1280, height=800) == ["click 640 400"]
 
 
 def test_normalize_gemini_key_aliases():

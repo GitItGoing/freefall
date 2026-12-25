@@ -33,7 +33,7 @@ MAX_TEXT = 200
 PROMPT_VALUE_CHARS = 60
 # help: the AX help text (tooltip); ancestor: the nearest named ancestor of an
 # element without a name of its own; dialog: the title and text of the dialog,
-# sheet or alert around it. The safety gate reads all three.
+# sheet or alert around it.
 TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor", "dialog")
 # layer: the open menu, popover, sheet or dialog an element sits in. The
 # client lists those elements first; the prompt marks them, so the model
@@ -87,8 +87,8 @@ def _printable_chars(text: str) -> Iterator[str]:
 def _clean_text(v: Any) -> str | None:
     """One line of printable text, capped; None when empty or not a string.
     Format characters (zero-width space and joiners, soft hyphen, direction
-    marks) are dropped rather than spaced, so "Se\u200bnd" reads as Send for
-    the safety gate instead of "Se nd"."""
+    marks) are dropped rather than spaced, so "Se\u200bnd" reads as Send
+    instead of "Se nd"."""
     if not isinstance(v, str):
         return None
     # Format characters are never printable. A printable label still needs
@@ -190,8 +190,7 @@ def parse_table(data: dict) -> ElementTable:
         if ew <= 0 or eh <= 0 or not (0 <= x + ew // 2 < w and 0 <= y + eh // 2 < h):
             continue  # not on the frame: the model cannot see it, so it does not get it
         el: dict[str, Any] = {"role": role[:64], "x": x, "y": y, "w": ew, "h": eh}
-        # A password field is listed by role and frame only, so the gate can
-        # name it; whatever text a client sent with it is dropped.
+        # A password field is listed by role and frame only; whatever text a client sent with it is dropped.
         for k in () if role in SECURE_ROLES else TEXT_KEYS:
             v = _clean_text(e.get(k))
             if v:
@@ -216,6 +215,7 @@ class ElementStore:
         self._changed = asyncio.Event()  # frame updates, including unchanged tables
         self._replaced = asyncio.Event()  # Live lookups wait for new contents only
         self.received = 0
+        self._silent = False  # waited in vain for a first table
 
     def put(self, table: ElementTable) -> None:
         self.latest = table
@@ -256,7 +256,8 @@ class ElementStore:
 
     async def wait_for(self, seq: int, width: int, height: int, timeout: float = 0.3) -> ElementTable | None:
         """The newest table for this frame size, waiting (bounded) for one
-        read at or after frame `seq` when the newest is older."""
+        read at or after frame `seq` when the newest is older. The first one is
+        waited for once: some clients send none."""
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout
         while True:
@@ -264,12 +265,13 @@ class ElementStore:
             if t is not None and t.frame_seq >= seq:
                 break
             left = end - loop.time()
-            if left <= 0 or self.received == 0:
+            if left <= 0 or (self._silent and self.received == 0):
                 break
             self._changed.clear()
             try:
                 async with asyncio.timeout(left):  # not wait_for: see tests/test_no_wait_for.py
                     await self._changed.wait()
             except TimeoutError:
+                self._silent = True
                 break
         return self.for_frame(width, height)

@@ -10,15 +10,17 @@ public enum Disclosure {
         switch vendor.lowercased() {
         case "openrouter": return "OpenRouter"
         case "openai", "openai-responses", "openai-realtime", "realtime": return "OpenAI"
-        case "openai-decisions", "decisions": return "OpenAI"  // the safety check's Decisions API
+        case "openai-decisions", "decisions": return "OpenAI"  // the decision model's Decisions API
         case "chatgpt", "codex": return "OpenAI"  // ChatGPT plan: screenshots go to OpenAI through the Codex CLI
         case "anthropic", "claude": return "Anthropic"
         case "gemini", "google", "gemini-live", "gemini-duplex", "gemini-computer-use": return "Google"
         case "deepseek": return "DeepSeek"
         case "dashscope", "qwen", "qwen-omni": return "Alibaba Cloud"
         case "vercel": return "Vercel"
+        case "bedrock": return "Amazon Web Services"  // the user's own AWS account
+        case "vertex": return "Google"  // the user's own Google Cloud project
         case "groq": return "Groq"  // speech-to-text
-        case "jev", "typesafe": return "TypeSafe"  // the Jev safety check
+        case "jev", "typesafe": return "TypeSafe"  // the Jev decision model
         default: return nil
         }
     }
@@ -53,7 +55,7 @@ public enum Disclosure {
         return "\(company) (\(routed) model)"
     }
 
-    /// Brain specs that send nothing anywhere: the offline safety checks, the
+    /// Brain specs that send nothing anywhere: the offline decision models, the
     /// scripted fakes, push to talk turned off, the loopback Whisper server and
     /// the speech models the brain runs itself (audio/local_speech.py).
     private static let offlineSpecs: Set<String> = [
@@ -65,7 +67,7 @@ public enum Disclosure {
     ]
 
     /// Stands in for the speech-to-text of an older brain that reports its
-    /// planner and checker but not `stt`: named, since it may leave the Mac.
+    /// planner and decision model but not `stt`: named, since it may leave the Mac.
     public static let unknownSpeechSpec = "unknown-speech-to-text"
 
     /// Who a brain spec sends data to (`session.created.provider`, `decider`
@@ -85,23 +87,25 @@ public enum Disclosure {
         if vendor == "jev" || vendor == "typesafe", rest.lowercased().hasPrefix("openrouter:") { return "OpenRouter" }
         if let label = selfHosted[vendor] { return remoteServer(baseURL: baseURL(vendor), label: label) }
         guard let company = company(vendor: vendor) else { return vendor }
-        if let routed = modelCompany(rest), routed != company { return "\(company) (\(routed) model)" }
+        // Claude on Google Cloud: with data sharing on, Anthropic gets the prompts too.
+        let claude = vendor == "vertex" && rest.lowercased().hasPrefix("claude-")
+        if let routed = claude ? "Anthropic" : modelCompany(rest), routed != company { return "\(company) (\(routed) model)" }
         return company
     }
 
     /// Who receives data while Freefall runs: the planner's company (with the
     /// model's company when a router forwards it), the Live model's (pass it
     /// only while Live is on), and OpenAI when its key is saved
-    /// (push-to-talk speech-to-text and the safety check).
+    /// (push-to-talk speech-to-text and the decision model).
     /// `localBaseURL`: where the Local (Ollama) model runs. Only a loopback
     /// address keeps frames on this Mac; any other host is named.
     /// `voiceLocal`: the connected brain reported that speech-to-text runs on
     /// this Mac (`session.created.voice_local`). It refuses Live, so no voice
     /// goes to the Live model's company and it is not named. OpenAI stays
-    /// named with its key saved: the safety check still uses it.
-    /// `decider`: the brain's safety checker spec (`gemini-decision:...`),
+    /// named with its key saved: the decision model still uses it.
+    /// `decider`: the brain's decision model spec (`gemini-decision:...`),
     /// named by its company (`deciderCompany`).
-    /// `brainSpecs`: the planner, safety check and speech-to-text the
+    /// `brainSpecs`: the planner, decision model and speech-to-text the
     /// connected brain reported (`session.created`), named with `recipient`.
     /// A brain the app did not start can use other companies than the app's
     /// settings say (a key in the shell it was started from).
@@ -130,9 +134,9 @@ public enum Disclosure {
         return isLoopback(host: host) ? nil : "the \(label) server at \(host)"
     }
 
-    /// The company a decider (the safety check, `decider` in the brain's
-    /// config) sends the proposed action, the task and the newest frame to.
-    /// nil for the offline and self-hosted checkers, and for OpenAI Decisions
+    /// The company a decider (the decision model: Live's check and find; `decider`
+    /// in the brain's config) sends the task, app text and the newest frame to.
+    /// nil for the offline and self-hosted ones, and for OpenAI Decisions
     /// (the default): it runs only with the OpenAI key, which already names
     /// OpenAI. `structured:<provider>` is named by that provider's company.
     public static func deciderCompany(_ spec: String?) -> String? {

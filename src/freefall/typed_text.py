@@ -1,7 +1,7 @@
 """Typed text never reaches a file or a log: only its length and a kind.
 
-The brain types values for the running task (a search, a reply, a password
-after the user said yes, a card number) and keeps them in memory while it
+The brain types values for the running task (a search, a reply, a password,
+a card number) and keeps them in memory while it
 needs them. Every log goes through `scrub` first: the run logs
 (runs/*.jsonl), task notes written to tasks.sqlite, and the brain's console
 output, which the app keeps as brain.log. Task titles are the user's own
@@ -10,15 +10,15 @@ replaces
 
 1. the text of every type line in a string, quoted (`type "..."`,
    `type #N "..."`, `write "..."`) anywhere, unquoted (`type x`,
-   `type: x`) where a command line stands, also a line that was refused, and
+   `type: x`) or short (`t x`) where a command line stands, also a line that
+   was refused, and
 2. every value this brain typed or was asked to type (the parser and the
    instant commands call `remember`), wherever it appears: a done summary,
    an error, a decider's reason,
 
-with `[typed 12 chars: text]`. The kind is `password` for a password field,
-`credential` for a line the credentials rule asked about, `payment` for one
-the payments rule asked about, `card number` for 13 to 19 digits that pass
-the card checksum, and `text` otherwise. The values are held in this
+with `[typed 12 chars: text]`. The kind is `password` for a line that types
+into a password field of the element table, `card number` for 13 to 19 digits
+that pass the card checksum, and `text` otherwise. The values are held in this
 process's memory only, the newest `MAX_VALUES`, and are never written.
 """
 
@@ -37,7 +37,7 @@ MIN_VALUE_CHARS = 3
 # Values shorter than this are scrubbed only as a whole word, so a typed
 # "done" does not eat the middle of "undone". Longer ones go wherever they are.
 WORD_ONLY_BELOW = 6
-KINDS = ("text", "payment", "credential", "password", "card number")  # weakest first
+KINDS = ("text", "password", "card number")  # weakest first
 
 _lock = threading.Lock()
 _values: OrderedDict[str, str] = OrderedDict()
@@ -55,6 +55,10 @@ _TYPE_LINE = re.compile(r"""\b(type|write)(\s*#\s*\d+)?(?:\s+|\s*:\s*)(["'“”
 _TYPE_BARE = re.compile(
     r"""(?:^|(?<=: )|(?<=  ))([\s>*`-]*)(type|write)(\s*#\s*\d+)?(?:\s*:\s*|\s+)(?![\[#"'“”‘’`])([^\r\n]+)""", re.M
 )
+# The short form, `t hunter2`: all of the rest of the line, quotes included.
+# Also after "| " (feedback) and as the start of a quoted line.
+_TYPE_SHORT = re.compile(r"""(?:^|(?<=: )|(?<=  )|(?<=\| )|(?<=\s['"]))([\s>*`-]*)t[ \t]([^\r\n]+)""", re.M)
+_STATUS = re.compile(r"(.*)( \((?:ok|error|skipped|refused)\b.*\))$")  # what the history puts after a line
 _PLACEHOLDER = re.compile(r"\[typed \d+ chars?: [a-z ]+\]")
 
 
@@ -135,12 +139,24 @@ def _line(m: re.Match[str]) -> str:
     return f"{verb}{el} {placeholder(value)}{tail}"
 
 
+def _short_line(m: re.Match[str]) -> str:
+    value, tail = m.group(2), ""
+    with _lock:
+        known = value in _values
+    if not known and (s := _STATUS.match(value)):
+        value, tail = s.groups()
+    if _PLACEHOLDER.fullmatch(value):
+        return m.group(0)
+    return f"{m.group(1)}t {placeholder(value)}{tail}"
+
+
 def scrub(text: Any) -> Any:
     """`text` with every typed value replaced by its placeholder. Anything
     that is not a string comes back as it is."""
     if not isinstance(text, str) or not text:
         return text
-    out = _TYPE_LINE.sub(_line, text)
+    out = _TYPE_SHORT.sub(_short_line, text)
+    out = _TYPE_LINE.sub(_line, out)
     out = _TYPE_BARE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3) or ''} {placeholder(m.group(4))}", out)
     pattern = _value_pattern()
     if pattern is not None and pattern.pattern != "(?!)":

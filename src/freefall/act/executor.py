@@ -38,7 +38,6 @@ class ExecResult:
     posted_client_t: float | None = None
     injected: bool = False
     error: str | None = None
-    opened_app: str | None = None
     # What an `open` opened, as the client reports it: app | folder | url | draft.
     opened_kind: str | None = None
 

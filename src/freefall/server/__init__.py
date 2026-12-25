@@ -10,6 +10,7 @@ import asyncio
 import functools
 import hashlib
 import hmac
+import ipaddress
 import itertools
 import json
 import logging
@@ -88,13 +89,18 @@ def _task_id_start() -> int:
     return _PROCESS_TASK_BASE + next(_HUB_TASK_BLOCKS) * _TASK_ID_BLOCK + 1
 
 
+def _same_computer(address) -> bool:
+    """A Unix socket, whose address is not a tuple, or this computer's own IP."""
+    return not isinstance(address, tuple) or ipaddress.ip_address(address[0]).is_loopback
+
+
 class Hub:
     def __init__(self, cfg, owner_token=None):
         self.cfg = cfg
         self.sessions = set()
         # A session that proves this token in session.create is the app that
-        # started the brain: it may set the user's settings (Drive,
-        # confirmations, the Live provider). A brain started with a token
+        # started the brain: it may set the user's settings (Drive, the
+        # Live provider). A brain started with a token
         # serves that app only; a brain started by hand (no token) serves any
         # local client, and those can only make settings stricter.
         self._owner_token = owner_token
@@ -151,6 +157,7 @@ class Hub:
                 return
             s.owner = proof is not None
             s.owner_proof = proof
+            s.same_computer = _same_computer(ws.remote_address)
             await s.create(first["data"])
             self.sessions.add(s)
             async for msg in ws:

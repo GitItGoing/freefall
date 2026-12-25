@@ -113,36 +113,6 @@ def test_a_malformed_hold_rejects_the_whole_report():
     asyncio.run(run())
 
 
-def test_done_is_not_judged_from_a_frame_held_back():
-    async def run():
-        async with client("background") as (ws, s):
-            await state(ws, frames_held=HELD, frames_held_since=1.0)
-            b = s.brain(planning=True)
-            b.cfg.frames_held_max_s = 0.2
-            b.task = "save the note"
-            assert await b._early_done() is None
-            assert await b._verify_done("saved") is None
-
-    asyncio.run(run())
-
-
-def test_a_done_check_that_times_out_while_held_names_the_hold():
-    from test_brain import make
-
-    brain, _, _, _ = make('done "saved"\n', max_turns=1, frames_held_max_s=0.2, verify_done=True, dry_run=False)
-    checks = []
-
-    def held():
-        # Frames flow while the turn plans; the hold begins before the done check.
-        checks.append(1)
-        return None if len(checks) == 1 else (HELD, brain.clock.now())
-
-    brain.frames_held = held
-    result = asyncio.run(brain.run("save the note"))
-    assert result.status == "unverified" and result.verified_p is None
-    assert HELD in result.error and "not checked" in result.error
-
-
 def test_an_instant_command_waits_for_a_frame_from_after_the_hold():
     async def run():
         async with client("background") as (ws, s):

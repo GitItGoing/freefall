@@ -19,6 +19,15 @@ validates against the schema; binary frames carry media with a 13-byte header
   limits and user controls. The macOS client implements it; Windows and Linux
   are marked TODO there and do not send the `draw` capability yet.
 
+Frames: a client sends each picture as a JPEG (media kind 1). One that has the
+capability `frames.pixels` and got `pixels: true` in `session.created` (the
+brain runs on the same computer) sends pixels instead (kind 4): only the areas
+that changed since the frame whose seq it names, or all of it. After an `error`
+with the code `bad_event` it sends the next one whole. With the capability
+`frames.settle` it sends one soon after every line that can change the screen
+and then one every 40 ms or so for a short time, unchanged ones too, and an
+`ax.elements` for the newest: `unchanged` while the picture stays the same.
+
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.
 
@@ -57,8 +66,12 @@ on one side and not here fails the tests.
   brain (`client.state.frontmost_app` is the target's name or null).
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
-- Drawings never post input and are never drawn over a password field.
-- A client without UI denies every `confirm.request`.
+- Drawings never post input.
+- `confirm.request` is a question the model asked with `pu(<text>)`. The client
+  shows the text word for word with Yes and No and answers with `confirm.reply`.
+  A client that can not ask replies at once with `approved` and `answered` false.
+- `open "<text>"` hands an app, folder, path or link to the system opener as
+  one argument, never through a shell.
 - The brain listens on loopback only unless the user opts into a remote brain.
 
 ## Saved routines
@@ -80,8 +93,8 @@ element, when known, is only a hint for the planner.
 The user can type or say `run <name>` in the same target app. An explicit Run
 button sets `input.text.append.routine_only` to reject a missing routine
 instead of treating the stale name as a new request. A unique,
-enabled target in the current table goes through normal safety checks,
-confirmation and client acknowledgment. An unresolved step passes the
-original request and progress to the configured planner. A denial, a stop
+enabled target in the current table is pressed after the client acknowledged
+the step before it. An unresolved step passes the
+original request and progress to the configured planner. A stop
 or an uncertain acknowledgment ends the run. Guide never acts. Clients
 without this capability keep the ordinary task flow.

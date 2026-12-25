@@ -1,9 +1,7 @@
 """The client's OS, from `platform` in session.create: macos, windows, linux.
 
 It decides which keyboard the planner writes for (ctrl shortcuts on Windows
-and Linux, where `cmd` is the Windows or Super key), which key combos the
-safety gate treats as deleting or as plain navigation, and which shell text
-it denies. A client that names no platform gets the brain's own OS.
+and Linux, where `cmd` is the Windows or Super key). A client that names no platform gets the brain's own OS.
 """
 
 from __future__ import annotations

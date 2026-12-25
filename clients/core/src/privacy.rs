@@ -7,8 +7,8 @@
 //! no window means no frame (never a fallback to the full display).
 //!
 //! Accessibility reads are always limited to the bound target: element tables
-//! never hold another process's elements, and secure (password) fields and
-//! everything under them are never listed. The OS crates normalize roles
+//! never hold another process's elements, and a secure (password) field is
+//! listed by role and frame only, with nothing under it. The OS crates normalize roles
 //! (UI Automation control types, AT-SPI roles) before calling in here.
 
 use crate::protocol::{AxElement, DisplayInfo};
@@ -368,16 +368,12 @@ pub struct AxNode {
     /// Password or other protected text: listed by role (`SECURE_ROLE`) and
     /// frame only, never a name or value, and nothing under it is listed.
     pub secure: bool,
-    /// It has keyboard focus (UIA HasKeyboardFocus or the target's focus
-    /// window, AT-SPI STATE_FOCUSED). Read so the client knows when typing
-    /// would land in a password field; never sent.
-    pub focused: bool,
     pub owner: Option<TargetBinding>,
     pub rect: [i64; 4],
     /// A dialog, sheet or alert (AT-SPI dialog, alert or file chooser; a UI
     /// Automation dialog or modal window). Its title and text become the
-    /// `dialog` of every element under it, as on macOS: the gate reads an OK
-    /// button under "Delete Report 12? This cannot be undone." as a delete.
+    /// `dialog` of every element under it, as on macOS: an OK button says
+    /// which question it answers.
     pub dialog: bool,
     pub children: Vec<AxNode>,
 }
@@ -426,16 +422,9 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
 }
 
 pub const MAX_ELEMENTS: usize = 150;
-/// The role of a password field in the element table. The brain reads it as
-/// a text field that always asks (credentials) and keeps no text with it.
+/// The role of a password field in the element table. The brain keeps
+/// no text with it.
 pub const SECURE_ROLE: &str = "password";
-/// The error of a line that would type into a password field without the
-/// user's yes on that line (`WireCommand::confirmed`). Nothing is typed.
-pub const SECURE_FIELD: &str = "secure_field";
-/// The error of an element line on a password row in Background mode: it
-/// would focus the field and bring the app to the front. A click into the
-/// field (Background keys follow it) and then a confirmed `type` work.
-pub const SECURE_BACKGROUND_FOCUS: &str = "background_focus: a password field is focused before typing, which would steal the foreground in Background mode; click it, then type";
 const CONTROLS: [&str; 13] = [
     "button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox", "slider", "document",
     "terminal",
@@ -447,8 +436,7 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// 150 (`truncated` when more). Nodes of other processes and their subtrees,
 /// everything under a password field, and nodes whose centre is outside the
 /// frame are dropped. A password field itself is listed by role
-/// (`SECURE_ROLE`) and frame only, so the brain's gate can tell that a click
-/// or typing lands in one; its name and value never leave.
+/// (`SECURE_ROLE`) and frame only; its name and value never leave.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
     type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
     let mut found: Found = Vec::new();
@@ -523,24 +511,6 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         })
         .collect();
     (table, truncated)
-}
-
-/// Whether typing would land in a password field of the bound target: one
-/// that has keyboard focus, or the one under `clicked` (the last click, in
-/// the frame pixels the tree was read in). Only roles, frames and focus are
-/// read; other processes' nodes are skipped.
-pub fn types_into_secure(roots: &[AxNode], binding: TargetBinding, clicked: Option<(i64, i64)>) -> bool {
-    fn walk(n: &AxNode, binding: TargetBinding, clicked: Option<(i64, i64)>) -> bool {
-        if n.owner != Some(binding) {
-            return false;
-        }
-        if n.secure {
-            let [x, y, w, h] = n.rect;
-            return n.focused || clicked.is_some_and(|(cx, cy)| cx >= x && cy >= y && cx < x + w && cy < y + h);
-        }
-        n.children.iter().any(|c| walk(c, binding, clicked))
-    }
-    roots.iter().any(|r| walk(r, binding, clicked))
 }
 
 /// `client.state.frontmost_app`: the target's name when it is frontmost, else
@@ -784,37 +754,6 @@ mod tests {
         let mut long = node("window", &"x".repeat(500), APP, [0, 0, 400, 300]);
         long.dialog = true;
         assert_eq!(dialog_text(&long, APP).chars().count(), DIALOG_LIMIT);
-    }
-
-    #[test]
-    fn typing_lands_in_a_password_field_when_it_has_focus_or_was_clicked() {
-        let mut window = node("window", "Sign in", APP, [0, 0, 400, 300]);
-        let mut password = node("field", "Password", APP, [10, 50, 200, 20]);
-        password.secure = true;
-        let mut foreign = node("field", "Other", OTHER, [10, 200, 200, 20]);
-        foreign.secure = true;
-        foreign.focused = true;
-        let mut user = node("field", "User", APP, [10, 20, 200, 20]);
-        user.focused = true;
-        window.children = vec![user, password, foreign];
-        let roots = [window];
-        assert!(!types_into_secure(&roots, APP, None), "a focused plain field");
-        assert!(
-            types_into_secure(&roots, APP, Some((20, 55))),
-            "clicked into the password field"
-        );
-        assert!(
-            !types_into_secure(&roots, APP, Some((20, 25))),
-            "clicked into the user field"
-        );
-        assert!(
-            !types_into_secure(&roots, APP, Some((20, 205))),
-            "another app's field is never read"
-        );
-        let mut focused = roots.clone();
-        focused[0].children[1].focused = true;
-        assert!(types_into_secure(&focused, APP, None), "the password field has focus");
-        assert!(types_into_secure(&focused, APP, Some((20, 25))));
     }
 
     #[test]

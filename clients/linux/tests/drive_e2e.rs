@@ -9,24 +9,27 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, Confirmer, Input};
+use freefall_client_core::backend::{Confirmer, Input};
 use freefall_client_core::lines;
 use freefall_client_core::plan::{Mapping, plan};
 use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
 use freefall_client_core::protocol::{ConfirmRequest, Mode};
+use freefall_client_core::question::Questions;
 use freefall_client_core::safety::{UserEvent, UserEventKind};
-use freefall_linux::atspi_dbus::DbusSource;
-use freefall_linux::ax::FocusOnly;
-use freefall_linux::confirm::{Desktop, Notifications, X11Windows};
+use freefall_linux::confirm::{Desktop, X11Windows};
 use freefall_linux::drive;
 use freefall_linux::monitor::{ChannelMonitor, Posted, Signal};
 use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, XTestInput};
 use serde_json::Value;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{
+    AtomEnum, ConnectionExt as _, EventMask, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, PropMode, WindowClass,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -165,15 +168,11 @@ fn drive_end_to_end() {
     // No window manager here: give the window the keyboard ourselves.
     let window = x.list().into_iter().rev().find(|w| w.pid == Some(target.pid)).unwrap();
     x.activate(window.id).unwrap();
-    assert_eq!(x.active_app(), Some(target));
+    assert!(x.active().is_some());
 
     let (monitor, user) = ChannelMonitor::new();
     let keyboard = x.key_map().unwrap();
     let mut input = XTestInput::new(X11::connect().unwrap(), monitor.input_count(), Posted::default()).unwrap();
-    let mut focus = FocusOnly::new(DbusSource::connect(), {
-        let x = X11::connect().unwrap();
-        Box::new(move || x.active_app().map(|a| Some(a.pid)))
-    });
 
     // 1. A click, and text no single layout has.
     click(&mut input, app.middle("button"));
@@ -223,9 +222,38 @@ fn drive_end_to_end() {
     let error = post(&mut input, &line, None).unwrap_err();
     signal("-CONT");
     assert!(error.contains("does not respond"), "{error}");
-    let on = focus.focus().unwrap();
-    assert_eq!(on.field, Some(("field".into(), "Name".into())));
-    assert!(!on.secure);
+    // Qt 5 answers with another event mask than GTK. It is not taken for hung.
+    let (qt, screen) = x11rb::connect(None).unwrap();
+    let root = qt.setup().roots[screen].root;
+    let atom = |name: &[u8]| qt.intern_atom(false, name).unwrap().reply().unwrap().atom;
+    let (protocols, ping) = (atom(b"WM_PROTOCOLS"), atom(b"_NET_WM_PING"));
+    let own = qt.generate_id().unwrap();
+    let (kind, plain) = (WindowClass::INPUT_OUTPUT, Default::default());
+    qt.create_window(0, own, root, 0, 0, 50, 50, 0, kind, 0, &plain)
+        .unwrap();
+    qt.change_property32(PropMode::REPLACE, own, protocols, AtomEnum::ATOM, &[ping])
+        .unwrap();
+    qt.map_window(own).unwrap().check().unwrap();
+    x.activate(own).unwrap();
+    let done = AtomicBool::new(false);
+    let typed = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                while let Some(Event::ClientMessage(mut m)) = qt.poll_for_event().unwrap() {
+                    m.window = root;
+                    let mask = EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT;
+                    qt.send_event(false, root, mask, m).unwrap().check().unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let typed = post(&mut input, &line, None);
+        done.store(true, Ordering::Relaxed);
+        typed
+    });
+    assert_eq!(typed, Ok(()));
+    drop(qt);
+    x.activate(window.id).unwrap();
 
     // 2. Other layouts and Caps Lock: the same text.
     let (conn, _) = x11rb::connect(None).unwrap();
@@ -316,11 +344,12 @@ fn drive_end_to_end() {
     let v = app.wait("the stop", |v| downs(v) == 2);
     assert_eq!(mouse(&v).last().unwrap()[1], ax - 100, "let go where it began: {v}");
 
-    // 6. The password field: seen as one, by its role alone, without its name.
+    // 6. A password field takes keys like any other.
+    let chars = app.read()["password_chars"].as_u64().unwrap();
     click(&mut input, app.middle("password"));
     app.wait("the password focus", |v| v["focus"] == "Password");
-    let on = focus.focus().unwrap();
-    assert!(on.secure && on.field.is_none());
+    go(&mut input, "type \"x9\"");
+    app.wait("the password", |v| v["password_chars"] == chars + 2);
 
     // 7. Private mode: only on that app's windows, only while it is in front.
     let other = freefall_linux::proc::ProcProbe
@@ -340,62 +369,55 @@ fn drive_end_to_end() {
     post(&mut input, &on_button, Some(target)).unwrap();
     app.wait("the click in Private mode", |v| v["pressed"] == 2);
 
-    // 8. The question: a notification that names the window, as the user
-    //    reads its title.
-    let own = X11::connect().unwrap();
-    let id = conn.generate_id().unwrap();
-    let root = conn.setup().roots[0].root;
-    let class = x11rb::protocol::xproto::WindowClass::INPUT_ONLY;
-    conn.create_window(0, id, root, 0, 0, 1, 1, 0, class, 0, &Default::default())
-        .unwrap();
-    let set = |name: u32, kind: u32, value: &[u8]| {
-        conn.change_property8(x11rb::protocol::xproto::PropMode::REPLACE, id, name, kind, value)
-            .unwrap()
-            .check()
-            .unwrap();
-    };
-    let atom = |name: &str| conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
-    assert_eq!(own.shown_title(id), "");
-    set(39, 31, b"Caf\xe9"); // WM_NAME, STRING
-    assert_eq!(own.shown_title(id), "Café");
-    set(atom("_NET_WM_NAME"), atom("UTF8_STRING"), "Письмо · Mail".as_bytes());
-    assert_eq!(own.shown_title(id), "Письмо · Mail");
+    // 8. The question: a notification with exactly its text, Yes and No. The
+    //    answer gives the keyboard back to the window that had it.
+    clear(&mut input);
+    const QUESTION: &str = "Delete <b>3</b> (old) \"reports\" & go on?";
+    let front = x.active();
     let service = start("notify_fixture.py", &[], scratch().join("notify.log"));
     let answers = scratch().join("notify.log.answer");
     let ask = |word: &str| {
         std::fs::write(&answers, word).unwrap();
-        let mut n = Notifications::new(
+        let mut n = Questions::new(
             Box::new(Desktop::connect().unwrap()),
-            Box::new(X11Windows(X11::connect().unwrap())),
+            Some(Box::new(X11Windows(X11::connect().unwrap()))),
         );
         n.ask(&ConfirmRequest {
             confirm_id: "k".into(),
-            cmd_id: Some("c".into()),
-            summary: "press return <b>now</b>".into(),
+            cmd_id: None,
+            summary: QUESTION.into(),
             countdown_s: 60.0,
         })
         .unwrap();
+        // As when the user clicks the notification: the window loses it.
+        conn.set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_ne!(x.active(), front);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if let Some(yes) = n.answer().unwrap() {
-                return Some((yes, n.ready()));
+                return Some((yes, x.active() == front));
             }
             std::thread::sleep(Duration::from_millis(30));
         }
         None
     };
-    assert_eq!(ask("allow"), Some((true, Ok(()))));
-    assert_eq!(ask("deny").map(|a| a.0), Some(false));
-    assert_eq!(ask("close").map(|a| a.0), Some(false));
+    assert_eq!(ask("yes"), Some((true, true)));
+    go(&mut input, "type \"y\"");
+    app.wait("a key right after the yes", |v| v["name"] == "y");
+    assert_eq!(ask("no"), Some((false, true)));
+    assert_eq!(ask("close"), Some((false, true)));
     assert_eq!(ask("nothing"), None);
+    x.activate(front.unwrap()).unwrap();
     let log = std::fs::read_to_string(&service.status).unwrap();
     let shown: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let body = shown[0]["body"].as_str().unwrap();
-    assert!(
-        body.starts_with("press return &lt;b&gt;now&lt;/b&gt;\nIn window: "),
-        "{body}"
+    assert_eq!(
+        shown[0]["body"],
+        "Delete &lt;b&gt;3&lt;/b&gt; (old) \"reports\" &amp; go on?"
     );
-    assert!(body.ends_with("Freefall Fixture freefall-drive"), "{body}");
+    assert_eq!(shown[0]["actions"], serde_json::json!(["yes", "Yes", "no", "No"]));
     assert_eq!(shown[0]["urgency"], 2);
     assert_eq!(
         shown.last().unwrap()["closed"],

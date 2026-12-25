@@ -29,7 +29,6 @@ from freefall.config import Config
 from freefall.decide.fake import FakeDecider
 from freefall.providers import get_provider
 from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import Frame
 from brain_host import as_brain_host
@@ -52,7 +51,7 @@ def one(text, w, h, space=NORM1000):
 def test_grid_points_land_on_the_fixture_in_the_app_crop():
     field = one("click 414 384 left\n", 872, 576)
     assert (field.args["x"], field.args["y"]) == (361, 221)
-    assert field.raw == "click 361 221 left"  # what the gate, logs and client see
+    assert field.raw == "click 361 221 left"  # what the logs and client see
     assert field.source == "click 414 384 left"  # what the model wrote
     button = one("click 858 384 left\n", 872, 576)
     assert (button.args["x"], button.args["y"]) == (748, 221)
@@ -206,7 +205,8 @@ def test_qwen_coordinate_space_follows_the_model(spec, space):
 
 def test_prompt_names_the_grid_only_for_grid_models():
     assert "0-1000 grid" in system_prompt(NORM1000)
-    assert "pixels in the attached screenshot" in system_prompt(PIXELS)
+    assert "X Y are pixels in the screenshot" in system_prompt(PIXELS)
+    assert "pixels" not in system_prompt(NORM1000)
     assert "0-1000 grid" not in system_prompt(PIXELS)
 
 
@@ -216,8 +216,8 @@ def test_prompt_uses_menus_by_keyboard_and_its_keys_parse(monkeypatch):
 
     monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform="darwin"))
     for space in (PIXELS, NORM1000):
-        assert "never by clicking the menu bar" in system_prompt(space)
-    for line in ("press cmd+shift+/", "press cmd+,", "press down", "press return"):
+        assert "not by the menu bar; p cmdshift/ searches them" in system_prompt(space)
+    for line in ("p cmdshift/", "p cmds", "p cmdspace", "p return"):
         assert isinstance(parse_line(line), Command), line
 
 
@@ -228,14 +228,13 @@ def run_brain(w, h, scripts):
     ring.push(Frame(b"\xff\xd8jpeg", w, h, clock.now()))
     provider = FakeProvider(script=scripts, chunk=5)
     provider.coordinate_space = NORM1000  # a grid model
-    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    decider = FakeDecider()
     ks = KillSwitch()
     brain = Brain(
         provider=provider,
         decider=decider,
         ring=ring,
         executor=Executor(DryRunBackend(), clock, ks),
-        gate=SafetyGate(decider, platform="macos"),
         clock=clock,
         killswitch=ks,
         config=BrainConfig(max_turns=2),
@@ -249,12 +248,14 @@ def run_brain(w, h, scripts):
     [
         (872, 576, "click 414 384 left", "click 361 221 left"),  # app crop
         (1280, 831, "click 809 786 left", "click 1035 653 left"),  # full display
+        (1280, 831, "c 809 786", "click 1035 653 left"),
+        (1280, 831, "c 809 786 2", "double 1035 653"),
     ],
 )
 def test_brain_executes_grid_lines_in_frame_pixels(w, h, line, expected):
     brain, provider, result = run_brain(w, h, [f"{line}\n", 'done "ok"\n'])
     assert result.timings[0].command == expected
     # The model gets the grid back, in its own words, never the pixels.
-    ctx2 = provider.calls[1]["messages"][1].content
+    ctx2 = provider.calls[1]["messages"][-1].content
     assert f"{line} (ok, simulated)" in ctx2 and expected not in ctx2
     assert "0-1000 grid" in provider.calls[0]["messages"][0].content

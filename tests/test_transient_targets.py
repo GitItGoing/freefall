@@ -2,16 +2,9 @@
 keeps the client's `layer`, marks it in the prompt and prefers it over a
 control with the same name behind it."""
 
-import asyncio
-
 from freefall.brain.prompt import system_prompt
-from freefall.commands import parse_line
-from freefall.decide.fake import FakeDecider
 from freefall.elements import parse_table
 from freefall.live.resolve import match_ax
-from freefall.safety.gate import SafetyGate
-
-from brain_host import as_brain_host
 
 
 def _table(elements):
@@ -64,32 +57,3 @@ def test_a_better_match_behind_still_wins_over_a_weaker_one_on_top():
 def test_the_prompts_say_what_is_on_top_comes_first():
     assert "(in open menu)" in system_prompt("pixels", elements=True)
     assert "(in open popover)" in system_prompt("pixels", elements=True, guide=True)
-
-
-# A popover in a "Delete account?" dialog window: the client seeds its walk
-# with the dialog text (Swift: aPopoverInADialogWindowKeepsTheDialogText),
-# and the gate asks before its OK as it would for the dialog's own OK.
-RISKY = "Delete account? This cannot be undone."
-
-
-def _verdict(monkeypatch, **extra):
-    el = {"n": 1, "role": "AXButton", "title": "OK", "layer": "popover", "x": 300, "y": 400, "w": 80, "h": 20, **extra}
-    t = _table([el])
-    as_brain_host(monkeypatch, "macos")
-
-    async def go():
-        gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
-        return await gate.check(parse_line("press #1", elements=t), None, "Task: x")
-
-    return t.get(1), asyncio.run(go())
-
-
-def test_ok_in_a_popover_of_a_delete_dialog_asks(monkeypatch):
-    el, v = _verdict(monkeypatch, dialog=RISKY)
-    assert el["dialog"] == RISKY and el["layer"] == "popover"
-    assert v.action == "confirm" and "in dialog" in v.reason
-
-
-def test_ok_in_a_popover_without_a_dialog_runs(monkeypatch):
-    el, v = _verdict(monkeypatch)
-    assert "dialog" not in el and v.action != "confirm"

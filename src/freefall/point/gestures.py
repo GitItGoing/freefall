@@ -6,7 +6,7 @@ scroll level. The model picks one gesture per step (move, hold, click, double
 click, right click, scroll up, scroll down); `classify` reads it back from the
 rows. `Lane` turns gestures into ordinary Freefall lines (`move`, `click`,
 `double`, `click X Y right`, `scroll`, `drag`), so they go through the same
-safety gate, modes and client executor as any planner line.
+modes and client executor as any planner line.
 
 A hold is never sent as a raw button press. It is remembered and sent as one
 `drag X1 Y1 X2 Y2` when Dexter lets go (or a `click` when it did not move), so

@@ -4,7 +4,7 @@
 In Background mode `open "Safari"` opens the app without bringing it to the
 front: that is the mode's promise to the user. A model that reads the screen
 sees the old app still in front, and nothing told it why, so it opened the
-app again until the repeat guard stopped the run. Now the next turn says the
+app again and again. Now the next turn says the
 app is open behind the window in front and keys go to it.
 """
 
@@ -114,7 +114,7 @@ def test_background_open_says_the_app_stays_behind_and_keys_go_to_it(monkeypatch
     assert 'open "Safari" ran. In Background mode the app opens but stays behind the window in front' in told[1]
     assert NOTE in told[1] and "Do not open it again" in told[1]
     # The mode hint no longer promises that open switches apps.
-    assert "never comes to the front" in told[0] and "switch apps with open" not in told[0]
+    assert "stays behind the window in front" in told[0] and "switch apps with open" not in told[0]
 
 
 @pytest.mark.parametrize(

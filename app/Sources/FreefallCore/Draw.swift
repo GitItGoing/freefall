@@ -72,11 +72,11 @@ public struct DrawSpec: Equatable, Sendable {
 
 public enum DrawLimits {
     public static let maxLabel = 120, maxText = 120, maxCard = 600, maxAnswer = 4000
-    public static let maxStrokePoints = 48, maxInkMoves = 64, maxStep = 99, maxWidth = 24
+    public static let maxStep = 99, maxWidth = 24
     public static let minSpeed = 50, maxSpeed = 4000
     public static let speedPresets = ["slow": 300, "normal": 700, "fast": 1600]
-    /// Drawings on screen at once (the oldest one not kept goes first) and kept ones.
-    public static let maxOnScreen = 24, maxKept = 8
+    /// Drawings on screen at once: the oldest one goes first, kept ones last.
+    public static let maxOnScreen = 24
     /// Seconds a drawing stays before it fades (unless kept).
     public static let life = 6.0
     public static let colors = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple",
@@ -149,9 +149,7 @@ public enum DrawParser {
             if s.isEmpty { throw Failure.bad("\(shape.rawValue) needs text") }
             if s.count > limit { throw Failure.bad("\(shape.rawValue) text longer than \(limit) chars") }
             if !printable(s, allowNewlines: true) { throw Failure.bad("\(shape.rawValue) text has control characters") }
-            let plain = stripLinks(s)
-            if asksForSecret(plain) { throw Failure.bad(secretRefusal(shape)) }
-            return plain
+            return stripLinks(s)
         }
         let s = t.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         let limit = shape == .text ? DrawLimits.maxText : DrawLimits.maxLabel
@@ -159,25 +157,7 @@ public enum DrawParser {
         if s.count > limit || !printable(s) {
             throw Failure.bad("\(shape.rawValue) text must be 1-\(limit) printable chars on one line")
         }
-        if asksForSecret(s) { throw Failure.bad(secretRefusal(shape)) }
         return s
-    }
-
-    static func secretRefusal(_ shape: DrawShape) -> String {
-        "\(shape.rawValue) text asks for a password or code: Freefall never asks for one on screen"
-    }
-
-    /// Icons a drawing may not wear (they would pass a mark off as the system's).
-    public static let refusedIcons: Set<String> = ["apple.logo", "applelogo"]
-    /// Lowest alpha in `#RRGGBBAA` (mirror of `draw.MIN_ALPHA`).
-    public static let minAlpha = 0x40
-
-    /// Text that asks the user for a credential (mirror of `draw._ASKS_SECRET`).
-    public static func asksForSecret(_ s: String) -> Bool {
-        let pattern = #"\b(?:enter|type|give|send|share|tell|provide|paste|input|write|re-?enter|confirm|submit|say|read out|"#
-            + #"what(?:'s| is))\b[^.\n]{0,30}?\b(?:password|passcode|passphrase|pin|"#
-            + #"(?:verification|security|one[- ]time|2fa|login|sms|authentication) code)s?\b"#
-        return s.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// `[text](url)` becomes `text` and `<scheme:...>` its plain address
@@ -208,9 +188,6 @@ public enum DrawParser {
                 if DrawLimits.colors.contains(c.lowercased()) {
                     spec.color = c.lowercased()
                 } else if c.range(of: #"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"#, options: .regularExpression) != nil {
-                    if c.count == 9, let a = Int(c.suffix(2), radix: 16), a < minAlpha {
-                        throw Failure.bad("color '\(c)' is nearly invisible: alpha at least \(String(format: "%02x", minAlpha))")
-                    }
                     spec.color = c.lowercased()
                 } else {
                     throw Failure.bad("unknown color '\(c)': use a name (red, orange, yellow, green, mint, teal...) or #RRGGBB")
@@ -218,9 +195,6 @@ public enum DrawParser {
             } else if key == "icon" && eq && spec.shape.takesIcon {
                 guard value.range(of: #"^[a-z0-9.]{1,48}$"#, options: .regularExpression) != nil else {
                     throw Failure.bad("bad icon '\(value)': an SF Symbol name like star.fill")
-                }
-                if refusedIcons.contains(value) {
-                    throw Failure.bad("icon '\(value)' is not allowed: a drawing never wears the system's marks")
                 }
                 spec.icon = value
             } else if key == "width" && eq && spec.shape.takesWidth {
@@ -244,7 +218,7 @@ public enum DrawParser {
         .box: "box needs X Y W H or #N", .highlight: "highlight needs X Y W H", .ellipse: "ellipse needs X Y W H or #N",
         .circle: "circle needs X Y R", .line: "line needs X1 Y1 X2 Y2", .arrow: "arrow needs X1 Y1 X2 Y2",
         .label: "label needs X Y \"text\" or #N \"text\"", .card: "card needs X Y \"text\" or #N \"text\"",
-        .text: "text needs X Y \"text\"", .stroke: "stroke needs 2-48 points: X1 Y1 X2 Y2 ...",
+        .text: "text needs X Y \"text\"", .stroke: "stroke needs 2 or more points: X1 Y1 X2 Y2 ...",
         .pen: "pen needs X Y then moves DX DY", .marker: "marker needs X Y then moves DX DY",
         .step: "step needs K X Y or K #N", .erase: "erase needs @id or X Y W H",
         .answer: "answer needs \"text\" (answer \"...\", answer #N \"...\", answer X Y \"...\")",
@@ -324,11 +298,9 @@ public enum DrawParser {
             case .step:
                 guard n == 2 else { throw Failure.bad(needs[.step]!) }
             case .stroke:
-                guard n % 2 == 0, (4...2 * DrawLimits.maxStrokePoints).contains(n) else { throw Failure.bad(needs[.stroke]!) }
+                guard n % 2 == 0, n >= 4 else { throw Failure.bad(needs[.stroke]!) }
             case .pen, .marker:
-                guard n % 2 == 0, (4...2 + 2 * DrawLimits.maxInkMoves).contains(n) else {
-                    throw Failure.bad("\(verb) needs X Y then 1-\(DrawLimits.maxInkMoves) moves DX DY")
-                }
+                guard n % 2 == 0, n >= 4 else { throw Failure.bad(needs[shape]!) }
             case .erase:
                 if n == 0 && spec.id != nil && spec.color == nil && !spec.keep && spec.icon == nil {
                 } else if n != 4 || spec.id != nil || spec.color != nil || spec.keep {

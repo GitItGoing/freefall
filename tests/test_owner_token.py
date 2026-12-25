@@ -1,4 +1,4 @@
-"""Drive consent, confirmations and the Live provider are the brain's own
+"""Drive consent and the Live provider are the brain's own
 settings (public #958). Only the app that started the brain, which presents
 the owner token it handed the brain, may loosen them; any other client (freefall
 connect, the Rust clients, a remote client) can only make them stricter."""
@@ -104,14 +104,13 @@ def test_mcp_control_still_reaches_the_apps_session(monkeypatch):
 
 
 @pytest.mark.parametrize("token", [None])
-def test_another_client_cannot_turn_confirmations_off_or_allow_drive(token):
+def test_another_client_cannot_allow_drive(token):
     """On a brain started by hand any local client may connect, but only to
     make the brain's own settings stricter."""
 
     async def run():
-        async with client("background", owner_token=token, drive_consent=True, confirmations=False) as (ws, s):
+        async with client("background", owner_token=token, drive_consent=True) as (ws, s):
             assert not s.owner
-            assert s.confirmations is True
             assert s.consent is False
             with pytest.raises(ValueError):
                 s.validate_mode("drive")
@@ -135,9 +134,8 @@ def test_another_client_asking_for_drive_at_session_create_is_refused():
 
 def test_the_app_that_started_the_brain_sets_the_users_settings():
     async def run():
-        async with client("background", drive_consent=True, confirmations=False) as (ws, s):
+        async with client("background", drive_consent=True) as (ws, s):
             assert s.owner
-            assert s.confirmations is False
             assert s.consent is True
             s.validate_mode("drive")
             await send(ws, "client.state", drive_consent=False)  # the user turned it off
@@ -149,10 +147,10 @@ def test_the_app_that_started_the_brain_sets_the_users_settings():
 
 def test_any_client_may_make_a_session_stricter():
     async def run():
-        s = Session(Config(confirmations=False, drive_allowed=True))
+        s = Session(Config(drive_allowed=True))
         try:
-            await s.create({"modes": ["dry-run", "drive"], "confirmations": True, "drive_consent": False})
-            assert s.confirmations is True and s.consent is False
+            await s.create({"modes": ["dry-run", "drive"], "drive_consent": False})
+            assert s.consent is False
         finally:
             await s.close()
 
@@ -163,27 +161,14 @@ def test_drive_allowed_in_the_brains_config_lets_other_clients_ask_for_drive():
     async def run():
         s = Session(Config(drive_allowed=True))
         try:
-            await s.create({"modes": ["dry-run", "drive"], "drive_consent": True, "confirmations": False})
+            await s.create({"modes": ["dry-run", "drive"], "drive_consent": True})
             assert s.consent is True
-            assert s.confirmations is True  # confirmations stay the brain's: on
         finally:
             await s.close()
         s = Session(Config())  # drive_allowed is off by default
         try:
             await s.create({"modes": ["dry-run", "drive"], "drive_consent": True})
             assert s.consent is False
-        finally:
-            await s.close()
-
-    asyncio.run(run())
-
-
-def test_the_brains_own_confirmations_off_applies_to_every_client():
-    async def run():
-        s = Session(Config(confirmations=False))
-        try:
-            await s.create({"modes": ["dry-run"]})
-            assert s.confirmations is False
         finally:
             await s.close()
 

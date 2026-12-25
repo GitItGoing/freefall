@@ -31,9 +31,6 @@ def planner(s, first="click 10 10", limit=5.0, asked=None):
                 yield piece
 
     b = s.brain(planning=True, model=Model(script=[first + "\n", 'click 10 10\ndone "ok"\n'], first_token_s=0.2))
-    b.cfg.verify_done = False
-    b.cfg.early_done_threshold = None
-    b.cfg.replan_check = False
     b.cfg.frames_held_max_s = limit
     return b
 
@@ -66,16 +63,12 @@ async def refuse_first(ws, line, error):
 
 @pytest.mark.parametrize("line", ["click 10 10", 'type "one\\ttwo"', 'type "one\\ntwo"'])
 def test_a_click_where_another_window_is_in_front_is_told_to_the_model(line):
-    """Its first half may have gone out, so the next turn waits for a picture from after the refusal.
-    The gate asks before a text with a Tab or a Return in it; the user says yes."""
+    """Its first half may have gone out, so the next turn waits for a picture from after the refusal."""
 
     async def run():
         async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
             asked = []
             work = asyncio.create_task(planner(s, line, asked=asked).run("press the button"))
-            if line.startswith("type"):
-                q = await until(ws, "confirm.request")
-                await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
             await answer(ws, (await until(ws, "computer.commands"))["cmds"][0], "off_target_window")
             await asyncio.sleep(0.4)
             assert len(asked) == 1 and not work.done()
@@ -118,8 +111,8 @@ def test_no_new_picture_after_a_refused_click_ends_the_task():
     asyncio.run(run())
 
 
-def test_a_click_that_ran_after_a_refusal_is_a_plain_repeat_again():
-    """Refused, then taken, then written once more on a still screen: that last one is skipped, no refusal."""
+def test_a_click_that_ran_after_a_refusal_may_run_again():
+    """Refused, then taken, then written once more on a still screen: it goes out every time."""
 
     async def run():
         async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
@@ -130,12 +123,15 @@ def test_a_click_that_ran_after_a_refusal_is_a_plain_repeat_again():
             await refuse_first(ws, "click 10 10", "off_target_window")
             await asyncio.sleep(0.1)
             await picture(ws, 18)
-            await answer(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await picture(ws, 19)
+            for seq in (19, 20):
+                click = (await until(ws, "computer.commands"))["cmds"][0]
+                assert click["line"] == "click 10 10"
+                await answer(ws, click)
+                await picture(ws, seq)
             last = (await until(ws, "computer.commands"))["cmds"][0]
             assert last["line"] == 'done "ok"'
             await answer(ws, last)
-            assert (await asyncio.wait_for(work, 12)).summary != "command failed or denied"
+            assert (await asyncio.wait_for(work, 12)).status == "done"
 
     asyncio.run(run())
 
@@ -186,17 +182,6 @@ def test_the_client_refuses_a_click_while_the_window_is_away(refusal):
     asyncio.run(run())
 
 
-def test_a_window_that_is_back_is_not_named_in_the_next_task():
-    async def run():
-        async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
-            await state(ws, frames_held=AWAY, frames_held_since=1.0)
-            assert s.state["frames_held"] == AWAY
-            await clear(ws, s)
-            assert not {"frames_held", "frames_held_since"} & s.state.keys()
-
-    asyncio.run(run())
-
-
 def test_a_window_that_stays_away_ends_the_task_with_the_reason():
     async def run():
         async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
@@ -208,10 +193,9 @@ def test_a_window_that_stays_away_ends_the_task_with_the_reason():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("error, tries", [("off_target_window", 2), ("element_disabled", 3)])
-def test_a_press_the_app_never_took_does_not_end_as_done(error, tries):
-    """The model writes the press and done in one turn, every turn. A greyed-out button is tried a third
-    time, since nothing ran; a click that may have half run is not. Either way the task stops there."""
+@pytest.mark.parametrize("error", ["off_target_window", "element_disabled"])
+def test_a_press_the_app_never_took_does_not_end_as_done(error):
+    """The model writes the press and done in one turn, every turn: the third refusal in a row stops the task."""
 
     async def run():
         async with client("background", target_app="FixtureApp", platform="windows") as (ws, s):
@@ -230,7 +214,7 @@ def test_a_press_the_app_never_took_does_not_end_as_done(error, tries):
                 seq += 1
                 await asyncio.sleep(0.05)
                 await picture(ws, seq)
-            assert sent == tries and work.result().status == "stopped", (sent, work.result())
+            assert sent == 3 and work.result().status == "stopped", (sent, work.result())
 
     asyncio.run(run())
 

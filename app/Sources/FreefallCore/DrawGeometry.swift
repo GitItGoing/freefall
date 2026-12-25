@@ -225,8 +225,7 @@ public enum DrawColor {
         if let v = names[s] { return comps(v, a: 1) }
         guard s.hasPrefix("#"), s.count == 7 || s.count == 9, let v = UInt64(s.dropFirst(), radix: 16) else { return nil }
         if s.count == 7 { return comps(UInt32(v), a: 1) }
-        // Never fainter than the parser's floor, whatever reached the overlay.
-        return comps(UInt32(v >> 8), a: Double(max(Int(v & 0xFF), DrawParser.minAlpha)) / 255)
+        return comps(UInt32(v >> 8), a: Double(v & 0xFF) / 255)
     }
 
     static func comps(_ v: UInt32, a: Double) -> (r: Double, g: Double, b: Double, a: Double) {
@@ -305,36 +304,23 @@ public struct DrawItem: Identifiable, Equatable, Sendable {
     public func gone(at t: Double) -> Bool { t > until + Self.fadeOut }
 }
 
-public enum DrawError: Error, Equatable {
-    case limit(String)
-}
-
 public struct DrawBoard: Equatable, Sendable {
     public private(set) var items: [DrawItem] = []
     public var maxOnScreen = DrawLimits.maxOnScreen
-    public var maxKept = DrawLimits.maxKept
 
     public init() {}
 
-    public var kept: Int { items.filter(\.keep).count }
-
     /// Add (or replace the drawing with the same @id). Returns the ids of
-    /// drawings it pushed out (the oldest ones not kept).
+    /// drawings it pushed out: the oldest ones, kept ones last.
     @discardableResult
-    public mutating func add(_ item: DrawItem) throws -> [String] {
+    public mutating func add(_ item: DrawItem) -> [String] {
         if let name = item.name, let i = items.firstIndex(where: { $0.name == name }) {
-            let wasKept = items[i].keep
-            if item.keep && !wasKept && kept >= maxKept { throw DrawError.limit("draw_limit: at most \(maxKept) kept drawings") }
             items[i] = item
             return []
         }
-        if item.keep && kept >= maxKept { throw DrawError.limit("draw_limit: at most \(maxKept) kept drawings; erase some first") }
         var evicted: [String] = []
         while items.count >= maxOnScreen {
-            guard let i = items.firstIndex(where: { !$0.keep }) else {
-                throw DrawError.limit("draw_limit: \(maxOnScreen) drawings on screen; clear first")
-            }
-            evicted.append(items.remove(at: i).id)
+            evicted.append(items.remove(at: items.firstIndex { !$0.keep } ?? 0).id)
         }
         items.append(item)
         return evicted

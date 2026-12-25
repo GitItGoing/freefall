@@ -30,12 +30,6 @@ pub fn is_printable_char(c: char) -> bool {
     in_ranges(PRINTABLE_RANGES, c)
 }
 
-/// A non-ASCII character whose NFKC form holds `/`, `?`, `#`, `@` or `:`:
-/// what makes `urllib.parse.urlsplit` refuse a non-ASCII netloc.
-pub fn nfkc_has_url_delimiter(c: char) -> bool {
-    in_ranges(crate::pyclass::NFKC_URL_DELIMS, c)
-}
-
 /// `unicodedata.category(c) == "Cf"`: a format character (zero-width
 /// space and joiners, soft hyphen, direction marks).
 pub fn is_format_char(c: char) -> bool {
@@ -65,11 +59,6 @@ pub fn strip(s: &str) -> &str {
 /// `s.lstrip()`.
 pub fn lstrip(s: &str) -> &str {
     s.trim_start_matches(is_space)
-}
-
-/// `s.rstrip()`.
-pub fn rstrip(s: &str) -> &str {
-    s.trim_end_matches(is_space)
 }
 
 /// `s.split()`: runs of Python whitespace, no empty parts.

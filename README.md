@@ -20,7 +20,9 @@
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
-Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
+Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice and starts acting while you are still talking.
+
+> **Freefall runs what the model writes.** Nothing is filtered, checked or asked about first. The only question you get is one the model asks with `pu(question)`. **Esc twice** stops everything. See [Safety](#safety).
 
 ## Install
 
@@ -126,18 +128,14 @@ text provider and defaults for the others. To test just one model, use
 
 ## How it works
 
-<p align="center">
-  <img src="assets/freefall-feature-how-it-works.png" alt="How Freefall works: the screen stream and voice feed a planner model that writes one command per line, a fast decision model answers quick questions, each line passes a safety gate and goes to the executor on your Mac, and fresh frames flow back. Esc twice stops everything; touching the mouse or keyboard pauses it.">
-</p>
-
 ```mermaid
 flowchart LR
     S[Screen stream<br/>change-gated, timestamped] --> P
-    V[Voice<br/>partial transcripts] --> D
-    D{Decision model<br/>for me? done? risky?} --> P
-    P[Planner model<br/>one command per line] -->|each line as it is written| G
-    D --> G
-    G[Safety gate<br/>rules, risk, confirmation] --> E[Executor<br/>mouse and keyboard]
+    V[Voice<br/>partial transcripts] --> P
+    P[Planner model<br/>one command per line] -->|each line as it is written| E
+    P -.->|"pu(question)"| Q[You: Yes or No]
+    Q -.-> P
+    E[Executor<br/>mouse and keyboard]
     E --> M[Your Mac]
     M -->|fresh frames| S
     U[You: Esc twice,<br/>mouse or keyboard] -.->|stop or pause| E
@@ -164,15 +162,15 @@ flowchart LR
 - **Voice in.** Live microphone or a WAV file. Partial transcripts are checked while you speak, and the agent starts as soon as the request is complete.
 - **Voice that stays on your Mac.** `--stt whisper-local` (Settings > Voice > "Voice stays on this Mac") turns speech into text on a local Whisper server on 127.0.0.1; other hosts, redirects and proxies are refused. See [Voice that stays on your Mac](#voice-that-stays-on-your-mac).
 - **Speak your language.** `--stt-language es` (or fr, de, pt-BR, ar, hi, zh, ja, ko, ru ...) goes to speech-to-text and tells the planner how to read you; commands stay English.
-- **Instant commands, no model.** "Scroll down", "next tab", "zoom in", "press cmd+t", "click", "type hello", "open Safari", and "again" or "a little more" after a scroll run in about a millisecond with no model call and no key, through the same safety gate and mode as everything else. Anything else goes to the model. See [Command grammar](#command-grammar).
+- **Instant commands, no model.** "Scroll down", "next tab", "zoom in", "press cmd+t", "click", "type hello", "open Safari", and "again" or "a little more" after a scroll run in about a millisecond with no model call and no key, in the same mode as everything else. Anything else goes to the model. See [Command grammar](#command-grammar).
 - **Commands run as they stream.** The planner writes one command per line (`click`, `type`, `press`, `drag`, `scroll`, ...) and each line runs the moment it is complete.
-- **Fast decision model.** Bounded questions (is this speech for me, is the step done, is this action risky, is the plan stale) go to a typed decision backend: OpenAI Decisions, structured output from any provider, TypeSafe, or an offline heuristic.
+- **Fast decision model.** A few bounded questions go to a typed decision backend: is this speech for me (`run --voice`), which item do "this" and "that" mean, and Live mode's `check` and `find`. It never judges what the planner does, and never overrules its `done`. Backends: OpenAI Decisions, structured output from any provider, TypeSafe, or an offline heuristic.
 - **Realtime and computer-use models.** OpenAI Realtime, Gemini Live and Gemini Computer Use are supported providers.
 - **Live mode (preview).** An always-on voice and screen session: one realtime model hears you, watches the screen and acts through tools while you talk. See [Live mode](#live-mode-preview).
 - **Six clocks.** Every action logs observation, transport, inference, dispatch, app response and feedback time to local JSONL. `freefall replay` prints the table; `freefall bench` measures capture and provider latency.
-- **MCP server.** `freefall mcp` lets other agents (Claude Code, Codex, Cursor) watch the screen, start tasks and send commands through the same safety gate. See [Use it from other agents](#use-it-from-other-agents-mcp).
-- **Brain server.** `freefall serve` runs the planner, decision model, safety gate and task list behind a local WebSocket. The macOS app streams frames and audio to it.
-- **Out of your way.** The app acts in Background mode by default and asks only before sending, deleting, paying or entering a password. Esc twice stops everything. The command line stays dry-run unless you pass `--live`. See [Safety](#safety).
+- **MCP server.** `freefall mcp` lets other agents (Claude Code, Codex, Cursor) watch the screen, start tasks and send commands. See [Use it from other agents](#use-it-from-other-agents-mcp).
+- **Brain server.** `freefall serve` runs the planner, decision model and task list behind a local WebSocket. The macOS app streams frames and audio to it.
+- **Out of your way.** The app acts in Background mode by default and never stops to ask on its own: it runs what the model writes, and only the model can ask you something, with `pu(question)`. Esc twice stops everything. The command line stays dry-run unless you pass `--live`. See [Safety](#safety).
 
 ## Command line
 
@@ -200,7 +198,7 @@ freefall run --dry-run --text "search for Jev in the browser" \
   --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt-6-luna
 ```
 
-When the dry run looks right, go live. Freefall asks you to confirm first. Press **Esc twice** within one second to stop everything; touching the mouse or keyboard pauses the agent.
+When the dry run looks right, go live. Freefall asks once, at the start, that you mean it (`--yes-live` skips that) and then runs what the model writes. If the model asks you something with `pu(question)`, answer `y` or `n` in the terminal. Press **Esc twice** within one second to stop everything; touching the mouse or keyboard pauses the agent.
 
 ```bash
 freefall run --live --text "search for Jev in the browser" \
@@ -234,7 +232,7 @@ freefall doctor --stt whisper-local --stt-language es   # does the local server 
 
 Use a multilingual model (not `.en`) for other languages, and `-l auto` (the server's own default is English). Another port: `FREEFALL_WHISPER_LOCAL_BASE_URL=http://127.0.0.1:PORT/v1`. `--stt-language` takes an ISO 639-1 code (`es`, `fr`, `de`, `pt-BR`, `ar`, `hi`, `zh`, `ja`, `ko`, `ru` ...).
 
-Per-app notes are instructions the model follows in one app only. They are sent with a request only while that app is the target app or in front, never for other apps, and they never turn confirmations off. Up to 10 apps, 5 notes each; stored in `~/.freefall/app-notes.json`. In the app: Settings > Privacy > Notes for one app, which lists the apps that are running under the names your Mac gives them (so on a French Mac, Mail is Courrier). Set `app_notes = false` in the config to never send them:
+Per-app notes are instructions the model follows in one app only. They are sent with a request only while that app is the target app or in front, never for other apps. Up to 10 apps, 5 notes each; stored in `~/.freefall/app-notes.json`. In the app: Settings > Privacy > Notes for one app, which lists the apps that are running under the names your Mac gives them (so on a French Mac, Mail is Courrier). Set `app_notes = false` in the config to never send them:
 
 ```bash
 freefall notes add Mail "Sign emails with 'Best, Sam'"
@@ -246,8 +244,8 @@ freefall notes remove Mail                                             # or: fre
 
 Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
 
-- **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
-- **Same safety.** Every action goes through the same gate as the rest of Freefall: confirmation for sends, deletes, payments and credentials, the Dry-run, Background and Drive modes, and Esc twice. Raw coordinates are only accepted near something `find` returned.
+- **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model a yes/no question about the screen, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
+- **Same rules.** Live runs what its model writes, like the rest of Freefall: nothing is filtered or checked, only `pu(question)` asks you something, the modes apply, and Esc twice stops everything. It points at things by description or by what `find` returned; raw coordinates are only accepted near those.
 - **Privacy.** Live streams your voice and the whole screen to the Live model while it is on. In Private mode only the app you pick is captured and read: accessibility lookups read that app only and anything outside its windows is masked out of the frames. Password field values are never read in either mode.
 - **Providers.** `live_provider` in `freefall.toml`: `gemini-live:<model>` (default) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
 
@@ -319,13 +317,9 @@ If screen capture cannot start, the overlay says why. Check Screen Recording for
 | Drive | Uses the real mouse and keyboard, like a person. Needs "Allow Drive mode" in Settings. | moves | you take over: the command stops and held keys and buttons are released |
 | Guide | Answers "how do I...?" out loud, then flies the companion to the right spot with a label and can circle, highlight or draw an arrow. Never clicks or types: the app refuses every acting command in this mode. | never moves | nothing: you are meant to follow along |
 
-In Drive and Dry-run, moving the mouse or typing can interrupt a request while the model is still planning. Use the confirmation prompt normally when Freefall asks for approval.
+In Drive and Dry-run, moving the mouse or typing can interrupt a request while the model is still planning. Answering a question of the model does not count as taking over.
 
-In every mode, **Esc twice** within one second stops everything. Actions that need your confirmation show a countdown pill with Cancel and Now:
-
-<p align="center">
-  <img src="assets/freefall-app-confirm-light.png" alt="A confirmation pill over a Directory window: Press Search in 30 seconds, with Cancel and Now buttons, while the paused Freefall companion waits on the Search button." width="600">
-</p>
+In every mode, **Esc twice** within one second stops everything. When the model asks you something with `pu(question)`, the companion shows the question word for word with Yes and No, and the lines after it wait. Yes runs them. No, or no answer within 60 seconds, skips the rest of that reply and tells the model.
 
 The companion shows what Freefall is doing at a glance:
 
@@ -381,7 +375,7 @@ Tools:
 | `freefall_observe` | Latest screen frame plus label, mode and tasks |
 | `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id |
 | `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
-| `freefall_act` | Send command lines, validated and passed through the safety gate |
+| `freefall_act` | Run command lines as written, in the current mode; `pu(question)` asks the user |
 | `freefall_decide` | Ask the decision model typed questions about the current frame |
 | `freefall_point` | Hand one mouse step (`Click the "Apply" button`) to the optional pointer lane |
 | `freefall_stop` | Stop the planner and cancel pending commands |
@@ -401,10 +395,36 @@ Run `freefall serve` with the app connected and the MCP server drives the app th
 | `gemini-computer-use:<model>` | Gemini Computer Use, actions converted to commands |
 | `openrouter:<model id>` | any model on OpenRouter, e.g. `openrouter:anthropic/claude-haiku-5.5` |
 | `deepseek:<model>` | DeepSeek Chat Completions, streamed with thinking off, e.g. `deepseek:deepseek-flash` (`deepseek-v4-pro` cannot read images) |
+| `bedrock:<model ID>` | Amazon Bedrock in your own AWS account, e.g. `bedrock:global.anthropic.claude-opus-5-6` (below) |
+| `vertex:<model ID>` | Claude or Gemini in your own Google Cloud project, e.g. `vertex:claude-opus-5-6` (below) |
 | `ollama:<model>`, `lmstudio:<model>`, `vllm:<model>`, `openai-compatible:<model>` | local or self-hosted servers |
 | `chatgpt:` or `chatgpt:<model>` | your ChatGPT plan, no API key: runs the Codex CLI you installed and signed in with (`codex login`), locked down (no shell, apps, web search or MCP servers, read-only, ephemeral) to one tool that returns command lines. In the app: Settings > Models > Use my ChatGPT plan |
 
-Decision models (`--decider`): `openai:gpt-6-luna` (OpenAI Decisions API), `structured:<provider string>` (JSON answers from any provider above), `jev` (TypeSafe), `jev:openrouter:typesafe/jev-1.14` (Jev through OpenRouter's Decisions API, same OpenRouter key as the planner), `nemotron` (NVIDIA Nemotron 3.5 Decision 8B on your own vLLM or SGLang server, no key, text only: frames are not sent, the safety gate keeps its offline check as a floor, a malformed or empty reply asks instead of running, and Live mode's `check` tool and MCP `decide` do not work; `FREEFALL_NEMOTRON_BASE_URL`, default `http://127.0.0.1:8000/v1`), `local` (offline heuristics, used when no key is set).
+### Amazon Bedrock and Google Vertex AI
+
+These run in your own cloud account, with the sign-in you already have. Freefall reads it when it calls the model and never writes it to disk.
+
+| | Bedrock | Vertex AI |
+|---|---|---|
+| Sign in | `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key), or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or AWS CLI version 2 (`aws sso login`, `AWS_PROFILE`) | `gcloud auth application-default login`, or a service account file in `GOOGLE_APPLICATION_CREDENTIALS` |
+| Where | `AWS_REGION`, else your AWS profile's region | `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION` (`global` by default, `us`, `eu` or a region) |
+| Models | any that takes images through Bedrock's Converse API, by model ID, inference profile ID or ARN | Claude and Gemini |
+
+Check it with one tiny request:
+
+```bash
+AWS_REGION=us-east-1 freefall doctor --ping --ping-spec bedrock:global.anthropic.claude-opus-5-6
+GOOGLE_CLOUD_PROJECT=my-project freefall doctor --ping --ping-spec vertex:claude-opus-5-6
+```
+
+- On Bedrock, new Claude models need the `global.` or `us.` ID. The plain `anthropic.` one is refused.
+- An `application-inference-profile` ARN does not say which model it runs. If that is Nova or Qwen3-VL, set `coordinate_space = "norm1000"` in `~/.config/freefall/config.toml`, or clicks land in the wrong place.
+- Google serves Claude models newer than Sonnet 4.6 on `global`, `us` and `eu` only, not in single regions.
+- Claude Opus 5.6 needs 30-day data retention: set the data retention mode to `aws_review` on Bedrock, or turn on data sharing on Vertex AI, which gives Anthropic access to your prompts, and those include screenshots. Accounts approved for zero data retention do not need either. Freefall changes no cloud settings.
+- The decision model is separate: with `OPENAI_API_KEY` set, its questions still go to OpenAI: whether speech is for Freefall (`run --voice`), what "this" and "that" in a task mean (with the screen), Live's `check` and `find`, and MCP `decide`. `--decider local` keeps them on your computer.
+- These are for the command line and the Windows and Linux apps. Freefall.app's Settings do not list them.
+
+Decision models (`--decider`): `openai:gpt-6-luna` (OpenAI Decisions API), `structured:<provider string>` (JSON answers from any provider above), `jev` (TypeSafe), `jev:openrouter:typesafe/jev-1.14` (Jev through OpenRouter's Decisions API, same OpenRouter key as the planner), `nemotron` (NVIDIA Nemotron 3.5 Decision 8B on your own vLLM or SGLang server, no key, text only: frames are not sent, a malformed or empty reply counts as no answer, and Live mode's `check` tool and MCP `decide` do not work; `FREEFALL_NEMOTRON_BASE_URL`, default `http://127.0.0.1:8000/v1`), `local` (offline heuristics, used when no key is set).
 
 With `run --voice`, Freefall keeps listening if speech-to-text fails or the decision model cannot tell whether you were addressing it. While waiting for the first request, it reports each kind of failure once and points you to `--stt` or `--decider`.
 
@@ -425,14 +445,14 @@ To remove a downloaded model, run `freefall speech-model remove <model>`, for ex
 
 Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, ...) at call time and never written to disk. Use another variable name with `--key-env anthropic=MY_CLAUDE_KEY`. See `.env.example`.
 
-Pointer lane (optional): with `FREEFALL_POINTER=dexter` and `FREEFALL_DEXTER_URL=ws://host:port/ws` pointing at a running Dexter-1 server, the planner can write `point "Click the \"Apply\" button"` and a small pointer model finds the target. The clicks, scrolls and drags it returns go through the same safety gate and modes. It only sees frames of the one app the client targets. On an M1 Pro (MLX) a step takes about 0.95 s; a 4090-class GPU is built for about 0.13 s. `freefall doctor` checks the connection. The instruction text and the app's frames go to that server: for a remote one use `wss://` or an SSH tunnel and set `DEXTER_SERVER_KEY` (server) and `FREEFALL_DEXTER_KEY` (Freefall); `ws://` to another host is refused unless `FREEFALL_DEXTER_ALLOW_CLEARTEXT=1`.
+Pointer lane (optional): with `FREEFALL_POINTER=dexter` and `FREEFALL_DEXTER_URL=ws://host:port/ws` pointing at a running Dexter-1 server, the planner can write `point "Click the \"Apply\" button"` and a small pointer model finds the target. The clicks, scrolls and drags it returns run in the same mode as every other line. It only sees frames of the one app the client targets. On an M1 Pro (MLX) a step takes about 0.95 s; a 4090-class GPU is built for about 0.13 s. `freefall doctor` checks the connection. The instruction text and the app's frames go to that server: for a remote one use `wss://` or an SSH tunnel and set `DEXTER_SERVER_KEY` (server) and `FREEFALL_DEXTER_KEY` (Freefall); `ws://` to another host is refused unless `FREEFALL_DEXTER_ALLOW_CLEARTEXT=1`.
 
 ## Why it feels fast
 
 - **Continuous screen, not screenshot turns.** Frames stream in as the screen changes, so the planner always sees a recent picture without waiting for a capture step.
 - **Commands dispatched line by line.** The first click runs while the model is still writing the second line.
-- **Quick judgments on a decision model.** Yes/no and pick-one questions go to a model built for them instead of the planner. On one screenshot, five typed judgments took 736 ms on the OpenAI Decisions API versus 2,619 ms to first text on the Responses API (single run, not a benchmark).
-- **Risk checks overlap with streaming.** Each command is assessed as soon as its line arrives, so safety does not wait for the whole reply.
+- **Nothing in between.** No rule, second model or question sits between the line the planner writes and the action.
+- **Quick judgments on a decision model.** The few yes/no and pick-one questions (is this speech for me, which item is "this") go to a model built for them instead of the planner. On one screenshot, five typed judgments took 736 ms on the OpenAI Decisions API versus 2,619 ms to first text on the Responses API (single run, not a benchmark).
 
 ### Latency
 
@@ -442,9 +462,9 @@ From releasing the talk keys to the first acknowledged action, 20 runs each on a
 |---|---:|---:|
 | Instant command ("scroll down"), no model | 23 ms p50, 27 ms p95 | 24 ms p50, 33 ms p95 |
 | Type into a field (element command) | 46 ms p50, 56 ms p95 | 1,232 ms p50, 1,408 ms p95 |
-| Click a pixel (waits for the safety decision) | 45 ms p50, 49 ms p95 | 1,678 ms p50, 1,816 ms p95 |
+| Click a pixel (these runs still waited for a safety decision) | 45 ms p50, 49 ms p95 | 1,678 ms p50, 1,816 ms p95 |
 
-The model adds its time to first token: 1.2 s median for Gemini 3.1 Flash Lite through OpenRouter in our live runs. A pixel click also waits for one safety decision, about 0.4 s median on the OpenAI Decisions API; typing one plain line into an ordinary text field is checked locally instead, in microseconds. Speech to text is not included: add the time of the speech model you pick. Live mode (Gemini Live by default) hears, sees and answers in one session and is not in these numbers. Raw runs and the full tables: [BENCHMARKS.md](BENCHMARKS.md), "Push to talk".
+The model adds its time to first token: 1.2 s median for Gemini 3.1 Flash Lite through OpenRouter in our live runs. In these runs (17 Dec 2026) a pixel click also waited for one safety decision, about 0.4 s median on the OpenAI Decisions API. Freefall no longer asks for that decision; the click row has not been measured again. Speech to text is not included: add the time of the speech model you pick. Live mode (Gemini Live by default) hears, sees and answers in one session and is not in these numbers. Raw runs and the full tables: [BENCHMARKS.md](BENCHMARKS.md), "Push to talk".
 
 Measured from the end of speech to feedback, the first action and the first answer: [BENCHMARKS.md](BENCHMARKS.md). The benchmark runs offline with no model or network (`make bench-speed`), and the page is rendered from the committed raw runs.
 
@@ -465,22 +485,35 @@ Details for other products as of December 2026.
 
 ## Command grammar
 
+The planner is taught a short form, one command per line. Everything after `t ` is typed exactly as written, up to the end of the line: no quotes, no escapes.
+
+```
+c X Y               c X Y r (right)     c X Y m (middle)    c X Y 2 (double)    c #N (element N)
+t TEXT              p return            p ctrls             p ctrlshiftt        p ctrl+s
+m X Y               d X Y X Y           s X Y DX DY         h KEY   u KEY       h mouse   u mouse
+o NAME              w MS                i X Y W H           n TEXT              say TEXT
+pu(QUESTION)        done SUMMARY
+```
+
+`c` is click, `t` type, `p` press, `m` move, `d` drag, `s` scroll, `h` hold, `u` release, `o` open, `w` wait, `i` inspect (zoom in) and `n` note. Short names count only in lowercase. The brain turns each short line into the long form below, which is what the clients receive; models may write the long form too:
+
 ```
 move X Y            click X Y [left|right|middle] [xN]     double X Y
 drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
 press KEY[+KEY]     hold KEY | release KEY                  wait MS
 hold mouse [left|right|middle] | release mouse
 inspect X Y W H     say "short spoken reply"                done "summary"
+pu(question)                                                (asks you a yes/no question and waits for the answer)
 task add "..." | task activate ID | task done ID | note "..."
 point "Click the \"Apply\" button"   (pointer lane, when configured)
 press #N            type #N "text"      focus #N             (accessibility element N)
 open "Safari"       open "Downloads"                        (open an app or a folder)
-open "https://example.com"   open "mailto:hello@example.com"  (Mac app, web page or mail draft)
+open "~/report.pdf" open "https://example.com"              (a file by its path, or a link of any kind)
 point X Y ["label"] | point #N ["label"]                     (Guide mode: show, never act)
 circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the overlay)
 ```
 
-**Instant commands.** These requests skip the model: the brain matches them first and sends the lines above through the same safety gate and mode.
+**Instant commands.** These requests skip the model: the brain matches them first and sends the lines above in the same mode.
 
 | Say or type | Runs |
 |---|---|
@@ -492,12 +525,14 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 | type hello, type "see you at 5, ok" | `type "..."` (quote text that reads like a task) |
 | open Safari, open the Downloads folder | `open "..."`: Background opens without taking focus, Drive brings it forward, Dry-run only checks the name |
 | open example.com, open github.com/trending | The Mac app adds `https://` to a bare domain with a real top-level domain and opens it in the default browser. One spoken full stop is dropped ("Open Amazon.com."); an app name such as "Open Notes." still opens the app. Private mode requires the shared browser. |
-| open mailto:hello@example.com?subject=Hello%20there | Start a draft in the default mail app. Only `subject` and `body` are supported. Private mode refuses mail drafts. |
+| open mailto:hello@example.com?subject=Hello%20there | Start a draft in the default mail app. In Private mode only web links open, in the shared browser. |
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
 
 On macOS, `open` can use an app's localized display name even when the Mac uses a different language. After trying filenames and running apps, Freefall checks names and bundle identifiers in the usual Applications folders. A translated name never wins over another app's filename, bundle identifier or Info.plist name. If several installed apps match at the same level, nothing opens: use the exact filename or the bundle identifier. In Private mode, `open` still opens only the shared app, whichever of its names you use.
 
 Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, each turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
+
+The model gets one full screenshot, then only the pieces of the screen that changed, so it reads less on each step and the vendor's prompt cache covers the rest. A large change, another window size, display or app, a user takeover, or a failed or cut reply starts again with a full screenshot. To send a full screenshot on every step, set `pictures = "full"` at the top level of `~/.config/freefall/config.toml` or `FREEFALL_PICTURES=full`. Ollama, ChatGPT sign-in, the computer-use and live models, and models that take one picture always get full screenshots.
 
 For models that use a 0–1000 grid, Guide scales each point of a pen or marker stroke to the screenshot. It clips the bounds of boxes, highlights, ellipses and eraser marks to the frame. If both ends of a line or arrow land on one pixel, Guide rejects it.
 
@@ -515,22 +550,24 @@ The Windows and Linux previews do the same in the terminal. A run with `--text` 
 
 | Who gets it | What | How often |
 |---|---|---|
-| Your model (OpenRouter, OpenAI, Anthropic, Google, DeepSeek) | Newest frame, task, accessibility text, your notes for the app in use | Once per planning turn |
+| Your model (OpenRouter, OpenAI, Anthropic, Google, DeepSeek, Vercel, Amazon Web Services for `bedrock:`, Google Cloud for `vertex:`, and Anthropic too for Claude there with data sharing on) | Newest frame, task, accessibility text, your notes for the app in use | Once per planning turn |
 | Live model (Google by default, or OpenAI) | Voice and screen | While Live is on: about 1 frame a second while you talk |
 | DeepSeek, if it is your model, no OpenAI key is saved and no speech model on this Mac is selected | Push-to-talk audio | Per push to talk |
-| OpenAI, if its key is saved | Push-to-talk audio, unless a speech model on this Mac is selected; the action and frame for the safety check | Per push to talk; per click or typed text |
+| OpenAI, if its key is saved | Push-to-talk audio, unless a speech model on this Mac is selected; as the decision model in Live mode, the newest frame for `check` and the names and values of the app's items for `find` | Per push to talk; when the Live model uses `check` or `find` |
+
+By default every step sends the whole conversation again. With `send_only_new = ["openai", "anthropic"]` in `~/.config/freefall/config.toml` a step sends those two only what is new, which saves most of the upload time. They then hold the conversation, with its screenshots, in memory between steps: OpenAI until the connection closes, 55 seconds after the last step, and Anthropic for up to 1 hour after the last step, also for an account with zero data retention. This is not tried with a real account yet.
 
 A local model keeps it all on your Mac. Settings > Privacy switches between the whole screen and Private mode.
 
 ## Safety
 
-Freefall acts for you and stays out of your way, and you can always stop it:
+**Freefall runs what the model writes.** No rule, word list or second model looks at it first, and nothing asks you on its own: not for shell commands, passwords, sign-ins, signatures, payments, sending, closing, deleting, repeating or opening links. Anything the model can do with your mouse and keyboard, it can do to your files, accounts and money. Use a model you trust, on a computer and in accounts where a mistake is acceptable.
 
-- **Background by default in the app.** It acts in your apps while your pointer stays put. Dry-run (plans, posts nothing) and Drive (real mouse and keyboard, its own opt-in in Settings) are one click away. The command line stays dry-run unless you pass `--live` and confirm. The Linux client's `--mode drive` asks for a typed yes on every run.
-- **Asks only before what you cannot undo.** Sending a message or email, deleting, purchases and payments, and entering credentials ask first, and so do quitting an app and closing a window or tab. Settings > Safety turns these confirmations off; logins, signatures and payments still always ask, and so do the keyboard shortcuts that quit an app or close a window or tab (Cmd+Q and Cmd+W; on Windows and Linux Alt+F4, Ctrl+F4, Ctrl+W and Ctrl+Q; on Linux also Ctrl+Alt+Delete and Ctrl+Alt+Backspace, which end the session). The always-ask rule for logins, signatures and payments shipped in v0.3.1 (23 Dec 2026).
+- **The only question is the model's.** When it writes `pu(question)`, you see the question word for word with Yes and No, and the lines after it wait. Yes runs them. No, or no answer within 60 seconds, skips the rest of that reply, and the model is told. The Mac app asks next to the companion, the Linux client with a desktop notification (or in its terminal when the desktop has none with buttons), the Windows client and `freefall run` in the terminal. Where nobody can be asked (no terminal, or `freefall-client` without `--overlay`), the model hears that at once, and the rest of that reply does not run.
+- **Background by default in the app.** It acts in your apps while your pointer stays put. Dry-run (plans, posts nothing) and Drive (real mouse and keyboard, its own opt-in in Settings) are one click away. The command line stays dry-run unless you pass `--live` and type `live` at the start. The Linux client's `--mode drive` asks for a typed yes at the start of every run. After that, nothing asks.
 - **Esc twice stops everything.** Press it twice within one second; held keys are released. `--live` refuses to start if it cannot listen for this.
 - **Your input wins.** In the CLI and in the app's Drive and Dry-run modes, moving the mouse or typing stops the agent. In Background mode you keep working in other apps while it acts, and Esc twice still stops it. With a gamepad, head pointer or other assistive pointer, set Settings > Safety > Pointer tolerance to Assistive: pointer drift no longer counts as taking over, while a deliberate move, a click or a key still does. **On Linux Wayland, using the mouse or keyboard does not stop Drive mode**, because no program can see them there: use the stop shortcut or `freefall stop`.
-- **Passwords stay out.** Password and secure field values are never read or sent. The Mac app and the Windows and Linux X11 clients black out the visible part of password manager desktop apps (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, Keychain Access and the system password windows) in the frames they send, unless you turn that off. Browser extension popups and Linux Wayland are not covered.
+- **Passwords stay out.** The values of password fields are never read, though the model may type into one. The Mac app and the Windows and Linux X11 clients black out the visible part of password manager desktop apps (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, Keychain Access and the system password windows) in the frames they send, unless you turn that off. Browser extension popups and Linux Wayland are not covered.
 - **Typed text is not logged.** What Freefall types (a password, a card number, a reply) stays in memory for the running task; every log and history file keeps only its length and a kind, such as `[typed 12 chars: password]`.
 - **No telemetry.** Timing logs stay on your machine under `runs/`. Frames go only to the model providers you choose; use a local model if that is not acceptable.
 - **MCP stays local.** HTTP binds to `127.0.0.1` and requires a bearer token. Anyone with the token can use the same brain and see screen images. Share it only with trusted clients.
@@ -575,9 +612,9 @@ Replace the example URL with your gateway URL; for a gateway on another host, us
 
 ## Contributing
 
-Pull requests are welcome. Tests run offline with no network and no real input. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the rules that keep this safe to run on people's machines.
+Pull requests are welcome. Tests run offline with no network and no real input. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the rules.
 
-**How we review contributions.** Every change is reviewed by the maintainer before it lands. Since 15 December 2026, outside pull requests are not merged as they are: we port the change into our own tree with its tests, name the pull request in the commit and add its author as a co-author. Nothing lands unless `make ci` passes (every test offline, secret scan, dependency audit, workflow policy). The safety gate still asks before sends, deletes, purchases, payments and credentials, and no answer means no. Details in [CONTRIBUTING.md](CONTRIBUTING.md#how-we-review-contributions).
+**How we review contributions.** Every change is reviewed by the maintainer before it lands. Since 15 December 2026, outside pull requests are not merged as they are: we port the change into our own tree with its tests, name the pull request in the commit and add its author as a co-author. Nothing lands unless `make ci` passes (every test offline, secret scan, dependency audit, workflow policy). Details in [CONTRIBUTING.md](CONTRIBUTING.md#how-we-review-contributions).
 
 ```bash
 make test                     # Python tests, then Swift tests (CI runs the same on macOS)

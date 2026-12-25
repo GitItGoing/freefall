@@ -1,14 +1,14 @@
 """public #1250: every hosted service the brain sends to is disclosed.
 
 A brain started by hand, with a hosted planner and an OpenAI key in its
-shell, uses OpenAI for the safety check and speech-to-text. The app named
+shell, uses OpenAI for the decision model and speech-to-text. The app named
 only its own settings, so it never said OpenAI. Now:
 
 - session.created reports the speech-to-text spec next to the planner and
-  the safety check, so the app (and the Windows and Linux clients) can name
+  the decision model, so the app (and the Windows and Linux clients) can name
   every company the brain sends screen, text or audio to;
 - `serve --only-named-hosted` (the Windows client's bundled brain, which
-  keeps the shell's keys) uses a hosted safety check or speech-to-text only
+  keeps the shell's keys) uses a hosted decision model or speech-to-text only
   when the user named one;
 - a brain the app started says "paste it in Settings > Models" for a missing
   key: a variable never reaches it.
@@ -69,7 +69,7 @@ def test_only_named_hosted_keeps_unnamed_jobs_on_this_computer(env, capsys):
     assert (cfg.provider, cfg.decider, cfg.stt) == (PLANNER, "local", "off")
     out = capsys.readouterr().out
     assert (
-        f"note: this brain sends data only to hosted services you named, so the safety check uses the offline 'local' checker instead of {HOSTED_DECIDER}"
+        f"note: this brain sends data only to hosted services you named, so the decision model is the offline 'local' one instead of {HOSTED_DECIDER}"
         in out
     )
     assert f"push to talk does not send your voice to {HOSTED_STT}" in out

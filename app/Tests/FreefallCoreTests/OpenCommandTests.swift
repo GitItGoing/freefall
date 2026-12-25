@@ -9,6 +9,8 @@ import Testing
         #expect(CommandParser.parse("open \"Safari\"")?.command == .open(target: "Safari"))
         #expect(CommandParser.parse("open \"~/Projects\"")?.command == .open(target: "~/Projects"))
         #expect(CommandParser.parse("open \"\"")?.command == nil)
+        let long = "http://localhost:3000/d/abc?from=now-6h&q=" + String(repeating: "x", count: 3000)
+        #expect(CommandParser.parse("open \"\(long)\"")?.command == .open(target: long))
         #expect(CommandParser.parse("Open the app and click Send") == nil)  // prose
         let c = Command.open(target: "Safari")
         #expect(c.verb == "open" && c.isMutating && c.point == nil)
@@ -24,8 +26,10 @@ import Testing
         "/System/Applications/Utilities": ["Terminal.app"],
     ]
 
+    let files: Set<String> = ["/Homes/me/report.pdf", "/Applications/Safari.app", "/Homes/me/-n.txt"]
+
     func resolve(_ name: String) -> OpenTarget? {
-        OpenTarget.resolve(name, home: home, isFolder: { folders.contains($0) }, list: { apps[$0] ?? [] })
+        OpenTarget.resolve(name, home: home, isFolder: { folders.contains($0) }, exists: { files.contains($0) }, list: { apps[$0] ?? [] })
     }
 
     @Test func resolvesFoldersAndApps() {
@@ -42,11 +46,25 @@ import Testing
         #expect(resolve("Notes") == .app(path: "/System/Applications/Notes.app"))  // never Notes.txt
     }
 
-    @Test func refusesFilesMissingThingsAndTraversal() {
+    @Test func resolvesPathsToFilesAndApps() {
+        #expect(resolve("~/report.pdf") == .link(url: URL(fileURLWithPath: "/Homes/me/report.pdf"), browser: nil))
+        #expect(resolve("~/-n.txt") == .link(url: URL(fileURLWithPath: "/Homes/me/-n.txt"), browser: nil))
+        #expect(resolve("/Applications/Safari.app") == .app(path: "/Applications/Safari.app"))
+    }
+
+    @Test func readsAnyLink() {
+        for link in ["https://example.com/a?b=c#d", "file:///tmp/a.txt", "x-apple.systempreferences:com.apple.preference"] {
+            #expect(OpenTarget.linkURL(link)?.absoluteString == link)
+        }
+        #expect(OpenTarget.linkURL("https://example.com/a b")?.absoluteString == "https://example.com/a%20b")
+        for name in ["Safari", "Halo: Reach", "/tmp/a:b", "~/a:b", ""] { #expect(OpenTarget.linkURL(name) == nil, "\(name)") }
+    }
+
+    @Test func missingThingsAreNotFound() {
         #expect(resolve("Nonexistent") == nil)
         #expect(resolve("") == nil)
         #expect(resolve("~/Projects/../../../etc") == nil)  // standardized, not a known folder
-        #expect(resolve("/etc/passwd") == nil)  // only plain folders, never files
+        #expect(resolve("/etc/passwd") == nil)
         #expect(resolve("~/Downloads/../Desktop") == .folder(path: "/Homes/me/Desktop"))
         #expect(resolve("Utilities/Terminal") == nil)  // app names have no slash
         #expect(resolve("~someone") == nil)

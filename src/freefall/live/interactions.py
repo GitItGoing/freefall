@@ -97,13 +97,10 @@ def fit_frame(frame: Frame, max_edge: int = MAX_EDGE) -> bytes:
     """The frame's JPEG, scaled down when its longest edge passes `max_edge`."""
     if max(frame.width, frame.height) <= max_edge:
         return frame.jpeg
-    from PIL import Image
-
-    with Image.open(BytesIO(frame.jpeg)) as im:
-        im = im.convert("RGB")
-        im.thumbnail((max_edge, max_edge))
-        buf = BytesIO()
-        im.save(buf, "JPEG", quality=80)
+    im = frame.picture().copy()
+    im.thumbnail((max_edge, max_edge))
+    buf = BytesIO()
+    im.save(buf, "JPEG", quality=80)
     return buf.getvalue()
 
 

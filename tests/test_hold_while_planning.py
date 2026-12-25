@@ -52,9 +52,6 @@ async def run_task(ws, s, model, monkeypatch, **cfg):
 
     def quick(*args, **kw):
         b = brain(*args, **kw)
-        b.cfg.verify_done = False
-        b.cfg.early_done_threshold = None
-        b.cfg.replan_check = False
         b.cfg.app_response_timeout_s = 0.05
         for k, v in cfg.items():
             setattr(b.cfg, k, v)

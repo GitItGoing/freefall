@@ -168,7 +168,7 @@ def posted(backend):
 
 
 def test_the_planner_posts_only_the_reply_not_the_draft():
-    brain, provider, backend, _ = make([DRAFTED, 'done "saved"\n'], verify_done=False)
+    brain, provider, backend, _ = make([DRAFTED, 'done "saved"\n'])
     result = asyncio.run(brain.run("save the document as notes.txt"))
     # Ctrl+S once, from the reply. Nothing typed, no Return, and the drafted
     # done did not end the task: the model got its next turn.
@@ -186,10 +186,10 @@ def test_the_planner_never_presses_the_key_the_model_decided_against():
 
 def test_the_planner_tells_the_model_its_reply_ended_inside_the_thinking():
     cut = "<think>\nThe user wants the file saved. The shortcut is Ctrl+S.\npress ctrl+s\nThen the name"
-    brain, provider, backend, _ = make([cut, 'done "nothing to do"\n'], verify_done=False)
+    brain, provider, backend, _ = make([cut, 'done "nothing to do"\n'])
     asyncio.run(brain.run("save the document"))
     assert posted(backend) == []
-    feedback = provider.calls[1]["messages"][1].content
+    feedback = provider.calls[1]["messages"][-1].content
     assert f"rejected {THINK_OPEN!r}: the reply ended inside this thinking block" in feedback
     assert "no valid command lines" in feedback
 
@@ -208,7 +208,7 @@ def test_the_planner_tells_the_model_its_reply_ended_inside_the_thinking():
     ],
 )
 def test_a_draft_done_in_the_thinking_never_ends_the_task(reply):
-    brain, provider, backend, _ = make([reply] * 3, verify_done=False)
+    brain, provider, backend, _ = make([reply] * 3)
     result = asyncio.run(brain.run("save the document"))
     assert posted(backend) == [] and result.timings == []
     assert result.status != "done" and len(provider.calls) == 3

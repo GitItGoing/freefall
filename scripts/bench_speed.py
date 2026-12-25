@@ -8,9 +8,8 @@ No microphone, no screen, no model, no network. Each run plays a spoken
 request from tests/fixtures/voice-bench (committed WAVs made with macOS
 `say`) through the brain's real wire: the
 binary PCM path a client mic uses, then `input.audio.end`. The brain is the
-real Hub, Session, Brain and safety gate in this process. The speech-to-text,
-the planner (fake:scripted) and the decider (fake) are stand-ins with fixed,
-seeded latencies, and the client is a simulated FixtureApp (a search
+real Hub, Session and Brain in this process. The speech-to-text and the
+planner (fake:scripted) are stand-ins with fixed, seeded latencies, and the client is a simulated FixtureApp (a search
 field, a Search button and a result label, rendered with PIL), so every number
 is a property of Freefall's own pipeline under those stated latencies, not of
 any model or Mac.
@@ -20,7 +19,7 @@ Clocks, all on the client, measured from the end of speech (the last voiced
 
   endpoint     the client said the utterance ended (input.audio.end)
   feedback     the first thing the overlay can show for this request: a
-               status label, a pointer target, ink, a confirmation or a
+               status label, a pointer target, ink, a question or a
                written answer
   pointer      the first feedback that shows where an action will land (a
                target the overlay can fly to, or ink)
@@ -70,35 +69,25 @@ ACTS = {"click", "double", "right", "type", "press", "scroll", "drag", "focus", 
 W, H = 872, 576
 BANNER = (0, H - 96, W, H)  # --busy-screen: an animated banner, not in the accessibility table
 
-# Frames handed to a model in this process (the planner, and the decider for
-# risk, completion and stale-plan questions): what a cloud model would be
-# sent. Counted where the fake model, the fake decider and Codex take their
-# images (count_model_frames), so the brain itself is unchanged.
-MODEL_FRAMES = {"planner": 0, "decider": 0}
+# Frames handed to the planner in this process: what a cloud model would be
+# sent. Counted where the fake model and Codex take their images
+# (count_model_frames), so the brain itself is unchanged.
+MODEL_FRAMES = {"planner": 0}
 
 
 def count_model_frames():
     """Count images at the model calls of this process; returns the undo."""
-    from freefall.decide.fake import FakeDecider
     from freefall.providers.chatgpt import ChatGPTProvider
     from freefall.providers.fake import FakeProvider
 
     saved = [(FakeProvider, "stream", FakeProvider.stream), (ChatGPTProvider, "stream", ChatGPTProvider.stream)]
-    saved.append((FakeDecider, "decide", FakeDecider.decide))
-    for cls, _, orig in saved[:2]:
+    for cls, _, orig in saved:
 
         def stream(self, messages, *, images=(), _orig=orig, **kw):
             MODEL_FRAMES["planner"] += len(images)
             return _orig(self, messages, images=images, **kw)
 
         cls.stream = stream
-    orig_decide = FakeDecider.decide
-
-    async def decide(self, questions, *, images=(), **kw):
-        MODEL_FRAMES["decider"] += len(images)
-        return await orig_decide(self, questions, images=images, **kw)
-
-    FakeDecider.decide = decide
 
     def undo() -> None:
         for cls, name, orig in saved:
@@ -527,10 +516,6 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
                         mark("feedback")
                         if kind == "ink.draw":
                             mark("pointer")
-                    elif kind == "computer.safety.started":
-                        if data.get("target"):
-                            mark("feedback")
-                            mark("pointer")
                     elif kind == "say":
                         mark("feedback")
                         mark("answer")
@@ -623,7 +608,7 @@ async def _run_all(args) -> dict:
     rng = random.Random(args.seed)
     stt_holder: dict = {}
     session_mod.make_stt = lambda spec, cfg: stt_holder["stt"]  # the stand-in, for this process only
-    overrides = {"provider": "fake:scripted", "decider": "fake", "runs_dir": str(runs_dir), "stt": "fake:"}
+    overrides = {"provider": "fake:scripted", "runs_dir": str(runs_dir), "stt": "fake:"}
     codex_settings = None
     if args.planner == "codex-stub":
         exe, codex_settings = make_codex_stub(scratch / "codex-stub")
@@ -655,16 +640,13 @@ async def _run_all(args) -> dict:
                     FREEFALL_FAKE_SCRIPT_FILE=str(script),
                     FREEFALL_FAKE_TTFT_MS=str(args.ttft_ms * jitter()),
                     FREEFALL_FAKE_CHUNK_MS="10",
-                    FREEFALL_FAKE_DECIDE_MS=str(args.decide_ms),
-                    FREEFALL_FAKE_ANSWERS=json.dumps({"step_done": 0.95, "risk": 0, "needs_replan": 0.05}),
                 )
                 pcm = mix_noise(pcm_clean, rng)
                 before = set(runs_dir.glob("*.jsonl")) if runs_dir.exists() else set()
-                MODEL_FRAMES.update(planner=0, decider=0)
+                MODEL_FRAMES.update(planner=0)
                 r = await one_run(args.port, sc, pcm, speech_end_s, args, rng)
                 await asyncio.sleep(0.2)  # let the session close its log
-                r["planner_frames"], r["decider_frames"] = MODEL_FRAMES["planner"], MODEL_FRAMES["decider"]
-                r["model_frames"] = r["planner_frames"] + r["decider_frames"]
+                r["model_frames"] = MODEL_FRAMES["planner"]
                 if codex_settings is not None:
                     from freefall.providers import chatgpt
 
@@ -673,7 +655,6 @@ async def _run_all(args) -> dict:
                 for p in sorted(set(runs_dir.glob("*.jsonl")) - before):
                     events += [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
                 r["planner_turns"] = sum(1 for e in events if e.get("type") == "turn_done")
-                r["replans_skipped"] = sum(1 for e in events if e.get("type") == "replan_skipped")
                 r["run"] = i
                 runs.append(r)
                 print(
@@ -752,16 +733,19 @@ def run_label(args: dict) -> dict:
             "measures": "the energy endpoint on fixture audio only: no brain, no model",
         }
     codex = args.get("planner") == "codex-stub"
+    decider = "decide_ms" in args
     return {
         **label,
         "model": "stub",
         "planner": "codex-stub" if codex else "fake:scripted",
         # The stand-in model's fixed time to first token. The Codex stand-in answers at once.
         "stub_delay_ms": 0.0 if codex else float(args["ttft_ms"]),
-        "stub_decider_ms": float(args["decide_ms"]),
+        # Runs recorded while a decision model still checked every line.
+        **({"stub_decider_ms": float(args["decide_ms"])} if decider else {}),
         "stub_stt_ms": float(args["stt_ms"]),
-        "measures": "Freefall's own overhead with stand-in speech to text, model and safety decider at the "
-        "stated delays, not the speed of any model",
+        "measures": "Freefall's own overhead with stand-in speech to text"
+        + (", model and safety decider" if decider else " and model")
+        + " at the stated delays, not the speed of any model",
     }
 
 
@@ -785,7 +769,6 @@ def main() -> int:
     ap.add_argument("--endpoint", default="vad", help="vad (energy endpoint) or release:MS (push to talk)")
     ap.add_argument("--stt-ms", type=float, default=300, help="simulated speech-to-text time for one request")
     ap.add_argument("--ttft-ms", type=float, default=1200, help="simulated model time to first token")
-    ap.add_argument("--decide-ms", type=float, default=400, help="simulated decision latency")
     ap.add_argument("--jitter", type=float, default=0.15, help="+/- fraction applied to the stt and ttft times")
     ap.add_argument("--exec-ms", type=float, default=20, help="simulated client execution per command")
     ap.add_argument("--render-ms", type=float, default=150, help="simulated app reaction + capture delay")
@@ -837,7 +820,7 @@ def main() -> int:
             if args.planner == "codex-stub"
             else f"ttft {args.ttft_ms:.0f} ms, "
         )
-        + f"stt {args.stt_ms:.0f} ms, decision {args.decide_ms:.0f} ms, "
+        + f"stt {args.stt_ms:.0f} ms, "
         + (f"busy screen every {args.busy_ms:.0f} ms, " if args.busy_screen else "")
         + f"jitter {args.jitter:.2f}\nmachine: {machine()}\ndate: {time.strftime('%Y-%m-%d')}\n"
         "ms from the end of speech"

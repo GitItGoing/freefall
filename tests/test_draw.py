@@ -161,31 +161,7 @@ def test_grid_lines_are_scaled_like_clicks():
     assert (step.args["x"], step.args["y"]) == (500, 250) and (answer.args["x"], answer.args["y"]) == (500, 250)
 
 
-# ----------------------------------------------------------------- limits
-class Now:
-    t = 0.0
-
-
-def test_budget_per_turn_per_window_and_kept():
-    b = draw.DrawBudget(per_turn=3, per_window=5, window_s=10, max_kept=2)
-    lines = [cmd(f"box 1 1 5 5 @k{i} keep") for i in range(3)]
-    assert b.check(lines[0], 0) is None and b.check(lines[1], 0) is None
-    assert "kept" in b.check(lines[2], 0)
-    assert b.check(cmd("erase @k0"), 0) is None and b.check(lines[2], 0) is None  # erase frees one
-    assert "this turn" in b.check(cmd("box 1 1 5 5"), 0)
-    b.new_turn()
-    assert b.check(cmd("box 1 1 5 5"), 1) is None and b.check(cmd("box 1 1 5 5"), 1) is None
-    b.new_turn()
-    assert "too fast" in b.check(cmd("box 1 1 5 5"), 2)
-    assert b.check(cmd("box 1 1 5 5"), 20) is None  # the window moved on
-    b.new_turn()
-    assert b.check(cmd('answer "a"'), 30) is None and b.check(cmd('answer "b"'), 30) is None
-    assert "answer cards" in b.check(cmd('answer "c"'), 30)
-    assert b.check(cmd("clear"), 30) is None and not b.kept
-    b.cleared()
-    assert b.kept_anonymous == 0
-
-
+# ----------------------------------------------------------------- lines and feedback
 def test_legacy_lines_go_to_every_client():
     assert draw.is_legacy(cmd("circle 40 18 12")) and draw.is_legacy(cmd("clear"))
     assert draw.is_legacy(cmd("highlight 4 10 80 16"))
@@ -209,48 +185,12 @@ def test_answer_and_card_links_become_plain_text():
     assert draw.strip_links("no [link] here (ok)") == "no [link] here (ok)"
 
 
-def test_drawn_words_never_ask_for_a_secret():
-    for line in [
-        'label 5 5 "Enter your password"',
-        'answer "Please type the verification code we sent"',
-        'card 5 5 "Confirm your Apple ID passcode here"',
-        'text 5 5 "What is your PIN?"',
-        'box 1 1 5 5 "Re-enter password"',
-        'step 1 5 5 "Paste the 2FA code"',
-    ]:
-        r = cmd(line)
-        assert isinstance(r, Rejected) and "password or code" in r.reason, (line, r)
-    # Naming a field or a settings page is fine: nothing asks the user for it.
-    for line in [
-        'label 5 5 "Password"',
-        'answer "Open Settings > Passwords to see saved logins"',
-        'box 1 1 5 5 "Password field"',
-        'answer "The code is in the README"',
-    ]:
-        assert isinstance(cmd(line), Command), line
-
-
-def test_no_system_marks_and_no_invisible_colours():
-    for icon in ("apple.logo", "applelogo"):
-        r = cmd(f'label 5 5 "x" icon={icon}')
-        assert isinstance(r, Rejected) and "not allowed" in r.reason
-    assert cmd('label 5 5 "x" icon=lock.fill').args["icon"] == "lock.fill"  # carries the Freefall mark
+def test_any_icon_but_no_invisible_colours():
+    for icon in ("apple.logo", "lock.fill"):
+        assert cmd(f'label 5 5 "x" icon={icon}').args["icon"] == icon
     r = cmd("box 1 1 5 5 color=#ff000010")
     assert isinstance(r, Rejected) and "nearly invisible" in r.reason
     assert cmd("box 1 1 5 5 color=#ff000040").args["color"] == "#ff000040"
-
-
-def test_kept_slots_free_when_dismissed_or_refused():
-    b = draw.DrawBudget(max_kept=2)
-    a, n = cmd("box 1 1 5 5 @a keep"), cmd("box 1 1 5 5 keep")
-    assert b.check(a, 0) is None and b.check(n, 0) is None
-    assert "kept" in b.check(cmd("box 1 1 5 5 @c keep"), 0)
-    b.dismissed(["a"])  # the user clicked @a away
-    assert b.check(cmd("box 1 1 5 5 @c keep"), 0) is None
-    b.release(n)  # the client refused the unnamed one (draw_secure_field)
-    assert b.kept_anonymous == 0 and b.check(cmd("box 1 1 5 5 @d keep"), 0) is None
-    b.release(cmd("box 1 1 5 5 @x"))  # not kept: nothing to free
-    assert b.kept == {"c", "d"}
 
 
 def test_repeated_draw_feedback_is_dropped():
@@ -258,7 +198,7 @@ def test_repeated_draw_feedback_is_dropped():
 
     from freefall.brain.loop import Brain
 
-    b = SimpleNamespace(feedback=[], draw_budget=draw.DrawBudget())
+    b = SimpleNamespace(feedback=[])
     for _ in range(8):  # a window dragged: the client settles, but a repeat must not stack
         Brain.draw_event(b, "moved", ["save"], "client")
     Brain.draw_event(b, "moved", ["send"], "client")
@@ -266,9 +206,6 @@ def test_repeated_draw_feedback_is_dropped():
         draw.feedback_line("moved", ["save"], "client"),
         draw.feedback_line("moved", ["send"], "client"),
     ]
-    b.draw_budget.check(cmd("box 1 1 5 5 @k keep"), 0)
-    Brain.draw_event(b, "dismissed", ["k"], "user")
-    assert not b.draw_budget.kept
 
     from freefall.server.session import Session
 
@@ -394,21 +331,6 @@ def test_a_refused_drawing_does_not_stop_the_run(monkeypatch):
     asyncio.run(run())
 
 
-def test_over_the_limit_lines_never_reach_the_client(monkeypatch):
-    as_brain_host(monkeypatch, "macos")
-    planner = FakeProvider(script=["".join(f"box 1 1 5 5 @k{i} keep\n" for i in range(10)) + 'say "ok"\n'])
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
-
-    async def run():
-        async with client(target=None) as (ws, s):
-            await send(ws, "input.text.append", text="mark them")
-            lines = await answer_all(ws, 9)  # 8 kept boxes, then say
-            await until(ws, "task.updated", state="done")
-            assert lines[:8] == [f"box 1 1 5 5 @k{i} keep" for i in range(8)] and lines[8] == 'say "ok"'
-
-    asyncio.run(run())
-
-
 async def draw_event(ws, **data):
     await ws.send(json.dumps(dict(type="draw.event", data=data)))
 
@@ -426,7 +348,7 @@ def test_draw_events_become_feedback(monkeypatch):
             await draw_event(ws, kind="moved", ids=["a"], by="client")
             await answer_all(ws, 2)  # inspect (local) is not sent; the next turn says ok
             await until(ws, "task.updated", state="done")
-            second = planner.calls[1]["messages"][1].content
+            second = planner.calls[1]["messages"][-1].content
             assert "The user cleared your drawings" in second and "@a moved" in second
             # Between tasks the next task hears it.
             await draw_event(ws, kind="paused", by="user")

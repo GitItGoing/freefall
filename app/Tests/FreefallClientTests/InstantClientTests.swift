@@ -67,41 +67,31 @@ import Testing
         #expect(opens.calls.first?.0 == .link(url: url, browser: browser))
     }
 
-    @Test func invalidLinksNeverReachTheWorkspace() {
-        let opens = Opens()
-        let e = executor(.drive, opens: opens)
-        for address in ["file:///tmp/test", "custom:hello", "ftp://example.com"] {
-            #expect(e.execute(.open(target: address), mapping: nil).error == "open_scheme_refused")
-        }
-        for address in ["https:///missing", "http://user@example.com", "mailto:a@example.com?attach=example",
-                        "mailto:a@example.com?subject=x%0Aheader", "https://example.com/%00"] {
-            #expect(e.execute(.open(target: address), mapping: nil).error == "open_invalid_url")
-        }
-        #expect(opens.calls.isEmpty)
-    }
-
-    /// Release-lead check (#134): only http, https and mailto reach the
-    /// workspace. Anything that names another handler, a file or a script is
-    /// refused here too, whatever the brain sent, in every acting mode.
-    @Test func mustDenySchemesNeverReachTheWorkspace() {
-        let opens = Opens()
-        let refused = [
-            "file:///Applications/Calculator.app", "FILE:///etc/passwd", "javascript:alert(1)",
-            "JavaScript:alert(document.cookie)", "data:text/html,hello", "vbscript:msgbox(1)",
-            "ssh://user@example.org", "smb://server/share", "afp://server/share", "vnc://example.org",
-            "tel:+15555550100", "facetime:someone@example.org",
-            "x-apple.systempreferences:com.apple.preference.security", "itms-apps://apps.apple.com/app/id1",
-            "vscode://file/tmp/run.sh", "shortcuts://run-shortcut?name=Anything", "terminal:ls",
+    /// Any scheme reaches the workspace, as one URL.
+    @Test func everyLinkReachesTheWorkspace() {
+        let links = [
+            "http://user@localhost:3000/a/b?q=1&r=%2F#top", "https://user:secret@example.org",
+            "https://example.org/?q=" + String(repeating: "x", count: 3000),
+            "mailto:a@example.org,b@example.org?cc=c@example.org", "file:///tmp/report.pdf", "ftp://example.com",
+            "ssh://user@example.org", "x-apple.systempreferences:com.apple.preference.security",
+            "vscode://file/tmp/run.sh", "tel:+15555550100",
         ]
         for mode in [InputMode.drive, .background] {
+            let opens = Opens()
             let e = executor(mode, opens: opens)
-            for address in refused {
-                #expect(e.execute(.open(target: address), mapping: nil).error == "open_scheme_refused", "\(address)")
+            for address in links {
+                #expect(e.execute(.open(target: address), mapping: nil).ok, "\(address)")
+                #expect(opens.calls.last?.0 == .link(url: URL(string: address)!, browser: nil), "\(address)")
             }
-            for address in ["mailto:a@example.org?cc=b@example.org", "mailto:a@example.org,b@example.org",
-                            "https://example.org/%E2%80%AEfdp.exe", "https://user:secret@example.org"] {
-                #expect(e.execute(.open(target: address), mapping: nil).error == "open_invalid_url", "\(address)")
-            }
+            #expect(opens.calls.count == links.count)
+        }
+    }
+
+    @Test func whatIsNotThereIsNotFound() {
+        let opens = Opens()
+        let e = executor(.drive, opens: opens)
+        for name in ["http://[::1", "/no/such/file", "-a Calculator", "Nope: the app"] {
+            #expect(e.execute(.open(target: name), mapping: nil).error == "open_not_found", "\(name)")
         }
         #expect(opens.calls.isEmpty)
     }
@@ -166,7 +156,6 @@ import Testing
         let poster = RecordingPoster()
         let e = Executor(mode: .background, poster: poster)
         e.preferAX = false
-        e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         e.resolveOpen = { _ in .app(path: "/System/Applications/Calculator.app") }
         e.performOpen = { t, activate in opens.calls.append((t, activate)); return nil }
         var looks = 0
@@ -235,13 +224,18 @@ import Testing
         #expect(wire?.image?.png == "iVBORw0KGgo=" && wire?.image?.width == 30)
     }
 
-    @Test func aTargetAppSessionOpensOnlyItsTarget() {
+    @Test func aSessionLockedToOneAppOpensOnlyThatApp() {
         let opens = Opens()
         let e = executor(.drive, target: "FixtureApp", opens: opens)
         #expect(e.execute(.open(target: "Safari"), mapping: nil).error == "off_target_app")
         #expect(e.execute(.open(target: "downloads"), mapping: nil).error == "off_target_app")
+        #expect(e.execute(.open(target: "file:///tmp/a.txt"), mapping: nil).error == "off_target_app")
         #expect(e.execute(.open(target: "FixtureApp"), mapping: nil).ok)
         #expect(opens.calls.count == 1)
+        // A target app without Private mode shares the whole screen: nothing is locked.
+        e.restrictClicksToTarget = false
+        #expect(e.execute(.open(target: "Safari"), mapping: nil).ok)
+        #expect(e.execute(.open(target: "mailto:a@example.com"), mapping: nil).ok)
     }
 
     @Test func instantLinesParseOnTheClient() {

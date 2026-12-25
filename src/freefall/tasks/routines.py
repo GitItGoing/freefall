@@ -7,10 +7,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..commands import MUTATING, Command, command_element, element_dialog, element_name, parse_line, quote
-from ..decide.local import readings
 from ..elements import ACTIONABLE, ElementTable
 from ..redact import redact
-from ..safety.gate import SENSITIVE_FIELD, SafetyGate, fast_name_ok
 
 MAX_STEPS = 40
 
@@ -43,9 +41,11 @@ def _public_line(value: Any, limit: int) -> bool:
 
 
 def _search_field(el: dict) -> bool:
-    # Unknown focus, a dialog, or a credential-like alias rules out recording
-    # the whole task, including its request. Check again against the live field.
-    return SafetyGate.fast_field(el) and (el["role"] == "AXSearchField" or "search" in element_name(el).casefold())
+    """An ordinary named search field, not a password field and not in a dialog."""
+    role, name = str(el.get("role") or ""), element_name(el)
+    if "secure" in f"{role} {el.get('subrole') or ''}".lower() or not name or element_dialog(el):
+        return False
+    return role == "AXSearchField" or (role == "AXTextField" and "search" in name.casefold())
 
 
 def _word(request: str, index: int | None) -> str:
@@ -53,17 +53,13 @@ def _word(request: str, index: int | None) -> str:
     if type(index) is not int or not 1 <= index <= len(words):
         raise ValueError("invalid routine word")
     word = words[index - 1]
-    if len(word) > 40 or not word.isalpha() or not fast_name_ok(word):
+    if len(word) > 40 or not word.isalpha():
         raise ValueError("not a plain search term")
     return word
 
 
 def _valid_goal(request: str, target: str) -> bool:
-    return (
-        _public_line(request, 512)
-        and _public_line(target, 256)
-        and not any(SENSITIVE_FIELD.search(r) for r in readings(request))
-    )
+    return _public_line(request, 512) and _public_line(target, 256)
 
 
 @dataclass(frozen=True)
@@ -149,8 +145,6 @@ class Routine:
         request, target, steps = data["request"], data["target"], data["steps"]
         if not _public_line(request, 512):
             raise RoutineError(f"{where}: the request must be 1-512 printable characters with nothing secret in it")
-        if any(SENSITIVE_FIELD.search(r) for r in readings(request)):
-            raise RoutineError(f"{where}: the request reads like it holds a secret, so it is never saved")
         if not _public_line(target, 256):
             raise RoutineError(f"{where}: the target must be 1-256 printable characters with nothing secret in it")
         if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:

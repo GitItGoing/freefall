@@ -3,7 +3,7 @@
 It behaves like a realtime model from the outside: it listens to the audio
 it is sent (energy VAD), and when an utterance ends (`silence_ms` of quiet
 after speech) it waits `think_s` and calls the next scripted tool. Everything
-around it is real: audio path, frame pacing, tools, AX resolver, safety gate,
+around it is real: audio path, frame pacing, tools, AX resolver,
 client execution. Use it to measure Freefall's own overhead; model latency
 must come from a real backend.
 
