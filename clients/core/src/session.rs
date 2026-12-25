@@ -967,14 +967,19 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             return self.open(target);
         }
-        let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self
-            .frames
-            .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
-            .ok_or("no_frame_mapping")?;
-        let events = plan::plan(&line, &mapping)?;
+        // Keys, text and waits use nothing of the frame: they run also when it is gone.
+        let events = if plan::needs_mapping(&line) {
+            let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
+            let mapping = self
+                .frames
+                .iter()
+                .find(|(s, _)| *s == seq)
+                .map(|(_, m)| *m)
+                .ok_or("no_frame_mapping")?;
+            plan::plan(&line, &mapping)?
+        } else {
+            plan::plan_unmapped(&line)?
+        };
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));

@@ -588,6 +588,37 @@ fn frames_say_they_were_captured_after_the_inputs_before_them() {
 }
 
 #[test]
+fn keyboard_and_text_commands_do_not_require_a_frame_mapping() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "type", "line": "type \"abc\"", "frame_seq": 9999, "mode": "dry-run"},
+            {"cmd_id": "press", "line": "press win", "frame_seq": 9999, "mode": "dry-run"},
+            {"cmd_id": "hold", "line": "hold shift", "frame_seq": 9999, "mode": "dry-run"},
+            {"cmd_id": "release", "line": "release shift", "frame_seq": 9999, "mode": "dry-run"},
+            {"cmd_id": "click", "line": "click 10 20", "frame_seq": 9999, "mode": "dry-run"}
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"]["planned"], json!(["unicode 3 chars"]));
+    assert_eq!(r[1]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[1]["observed"]["planned"], json!(["key_down cmd", "key_up cmd"]));
+    assert_eq!(r[2]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[2]["observed"]["planned"], json!(["key_down shift"]));
+    assert_eq!(r[3]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[3]["observed"]["planned"], json!(["key_up shift"]));
+    let pointer = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "click", "line": "click 10 20", "frame_seq": 9999, "mode": "dry-run"}]),
+    );
+    assert_eq!(pointer[0]["error"], json!("no_frame_mapping"));
+    assert!(h.posted.borrow().is_empty(), "dry-run never posts input");
+}
+
+#[test]
 fn a_reply_still_finds_its_frame_and_its_elements_after_a_thousand_pictures() {
     // More than ten seconds of actions one after the other.
     let (mut c, mut brain, h) = session(Mode::Background, true);
@@ -2128,4 +2159,48 @@ fn drive_opens_apps_and_other_modes_do_not() {
     let r = command(&mut brain, &mut c, json!([bg("c1", "open \"FixtureApp\"")]));
     assert_eq!(r[0]["ok"], json!(false));
     assert!(h.opened.borrow().is_empty());
+}
+
+/// Keys and text go to whatever has the focus, so a frame that is gone (a
+/// model that answered very late) or that was never named does not stop them.
+/// A pointer line has nothing to map its pixels with then, and is refused.
+#[test]
+fn on_a_frame_that_is_gone_keys_run_and_pointer_lines_do_not() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let gone = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 9999, "mode": "background"});
+    let none = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "mode": "background"});
+    for (i, line) in [
+        "type \"ada\"",
+        "press tab",
+        "hold shift",
+        "release shift",
+        "press return",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (j, cmd) in [gone(&format!("g{i}"), line), none(&format!("n{i}"), line)]
+            .iter()
+            .enumerate()
+        {
+            let before = h.posted.borrow().len();
+            let r = command(&mut brain, &mut c, json!([cmd]));
+            assert_eq!(r[0]["ok"], json!(true), "{line} {j}: {r:?}");
+            assert!(h.posted.borrow().len() > before, "{line} {j}");
+        }
+    }
+    let before = h.posted.borrow().len();
+    for line in [
+        "move 10 20",
+        "click 150 115",
+        "double 150 115",
+        "drag 10 20 30 40",
+        "scroll 10 20 0 120",
+    ] {
+        for cmd in [gone("p", line), none("p", line)] {
+            let r = command(&mut brain, &mut c, json!([cmd]));
+            assert_eq!(r[0]["error"], json!("no_frame_mapping"), "{line}: {r:?}");
+        }
+    }
+    assert_eq!(h.posted.borrow().len(), before, "nothing posted");
 }
