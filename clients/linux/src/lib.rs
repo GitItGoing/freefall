@@ -318,15 +318,7 @@ pub fn main() -> i32 {
     }
     let a = match runner::parse_args_full(&args) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            if e.starts_with("usage:") || e.contains("\nusage:") {
-                eprintln!("{LINUX_USAGE}");
-                eprintln!("{MAX_WIDTH_USAGE}");
-                eprintln!("{STOP_USAGE}");
-            }
-            return 2;
-        }
+        Err(e) => return runner::usage_exit(&e, &[LINUX_USAGE, MAX_WIDTH_USAGE, STOP_USAGE]),
     };
     let print = |line: String| println!("{line}");
     // A run without a request only checks the connection: it builds no screen

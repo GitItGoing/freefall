@@ -1,7 +1,7 @@
 //! The command line both client binaries share.
 //!
 //! ```text
-//! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
+//! freefall-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
 //!                  [--show-password-managers]
 //! ```
@@ -120,7 +120,23 @@ fn parse(args: &[String], full: bool) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]";
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+Without --text, check the brain connection and exit. The default mode is dry-run.
+--fake uses a simulated desktop. It does not select an offline model.";
+
+/// Print what parsing stopped on, with the usage lines of this OS (`more`),
+/// and give the exit code: help is an answer, everything else an error.
+pub fn usage_exit(message: &str, more: &[&str]) -> i32 {
+    let lines = std::iter::once(message).chain(more.iter().copied().filter(|_| message.ends_with(USAGE)));
+    let text = lines.collect::<Vec<_>>().join("\n");
+    if message == USAGE {
+        println!("{text}");
+        0
+    } else {
+        eprintln!("{text}");
+        2
+    }
+}
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -170,10 +186,7 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a = match parse_args(&args) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
+        Err(e) => return usage_exit(&e, &[]),
     };
     let backends = if a.fake {
         fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0
