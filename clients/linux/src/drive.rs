@@ -34,6 +34,7 @@ pub const INTERRUPTED: &str = "interrupted: user input or a stop";
 /// With ": " and more after it when part of the line went out (the brain's
 /// `ran_in_part`); alone when nothing did.
 pub const OFF_TARGET: &str = "off_target_window";
+pub const OFF_TARGET_NOW: &str = "off_target_window: the app is no longer in front";
 
 /// What drive mode needs from the display server.
 pub trait DriveOs {
@@ -206,7 +207,7 @@ impl Driver {
                 if let Some(t) = target
                     && !os.keys_on_target(t)?
                 {
-                    return Err(format!("{OFF_TARGET}: the app is no longer in front"));
+                    return Err(OFF_TARGET_NOW.into());
                 }
             }
             let mut buf = [0u8; 4];

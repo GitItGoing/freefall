@@ -36,7 +36,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::x11_utils::TryParse;
 
 use crate::drawn::Drawn;
-use crate::drive::{DriveOs, Driver};
+use crate::drive::{DriveOs, Driver, OFF_TARGET_NOW};
 use crate::input::{self, Op};
 use crate::keysyms::{self, KeyMap};
 use crate::monitor::{self, InputCount, Posted};
@@ -539,6 +539,21 @@ impl X11 {
             // 0 is no focus, 1 is "wherever the pointer is".
             (w > 1 && w != self.root).then_some(w)
         })
+    }
+
+    /// The window that has the keyboard as the window manager says and as the
+    /// server says. One changes before the other.
+    fn front(&self) -> Result<[Window; 2], String> {
+        let active = self
+            .conn
+            .get_property(false, self.root, self.atoms.active_window, AtomEnum::WINDOW, 0, 1)
+            .map_err(e)?;
+        let focus = self.conn.get_input_focus().map_err(e)?;
+        let active = words(Some(&active.reply().map_err(e)?));
+        Ok([
+            active.first().copied().unwrap_or(x11rb::NONE),
+            focus.reply().map_err(e)?.focus,
+        ])
     }
 
     /// The app instance behind a window (a client window, a frame around one
@@ -1139,6 +1154,8 @@ struct XTest {
     /// The keys of the line in progress, so a long one borrows many at a time.
     line: Vec<u32>,
     down: HashMap<u32, Down>,
+    /// Private mode: the app, and the windows in front when it had the keyboard.
+    front: Option<(TargetBinding, [Window; 2])>,
 }
 
 /// The list of lent keys, taken over: its name, and what an earlier client left
@@ -1324,6 +1341,33 @@ impl XTest {
         let (code, shift) = self
             .lookup(sym)
             .ok_or("bad_command: no free keycode for this character")?;
+        if self.front.is_none() {
+            return self.press_code(sym, code, shift);
+        }
+        // Between a look at the front and the key another window can take the
+        // keyboard. Not while the server listens to this connection only.
+        self.x.conn.grab_server().map_err(e)?;
+        let sent = self.still_in_front().and_then(|ours| {
+            if ours {
+                self.press_code(sym, code, shift)
+            } else {
+                Err(OFF_TARGET_NOW.into())
+            }
+        });
+        self.x.conn.ungrab_server().map_err(e)?;
+        self.x.conn.flush().map_err(e)?;
+        sent
+    }
+
+    fn still_in_front(&mut self) -> Result<bool, String> {
+        match self.front {
+            // Another window of the app may have come up since.
+            Some((target, seen)) => Ok(self.x.front()? == seen || self.keys_on_target(target)?),
+            None => Ok(true),
+        }
+    }
+
+    fn press_code(&mut self, sym: u32, code: u8, shift: bool) -> Result<(), String> {
         // With Shift already held (`press shift+/`) it is not pressed again:
         // its release would end the hold.
         let shift_held = [0xffe1, 0xffe2].iter().any(|s| self.down.contains_key(s));
@@ -1463,7 +1507,17 @@ impl DriveOs for XTest {
     }
 
     fn keys_on_target(&mut self, target: TargetBinding) -> Result<bool, String> {
-        Ok(self.x.active().and_then(|w| self.x.owner_of(w)) == Some(target))
+        let now = self.x.front()?;
+        if self.front == Some((target, now)) {
+            return Ok(true);
+        }
+        let app = |w: Window| (w > 1 && w != self.x.root).then(|| self.x.owner_of(w)).flatten();
+        let [active, focus] = now.map(app);
+        // Without a window manager only the server knows. The focus may be on
+        // a window that is on no list.
+        let ours = active.or(focus) == Some(target) && focus.is_none_or(|a| a == target);
+        self.front = ours.then_some((target, now));
+        Ok(ours)
     }
 }
 
@@ -1494,6 +1548,7 @@ impl XTestInput {
                 list,
                 line: Vec::new(),
                 down: HashMap::new(),
+                front: None,
             },
             driver: Driver::default(),
         })
@@ -1519,6 +1574,7 @@ impl Input for XTestInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
+        self.os.front = None;
         self.driver.post(&mut self.os, events, target)?;
         Ok("hid-events")
     }

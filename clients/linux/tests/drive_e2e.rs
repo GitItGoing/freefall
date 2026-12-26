@@ -28,7 +28,8 @@ use serde_json::Value;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, EventMask, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, PropMode, WindowClass,
+    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, PropMode,
+    WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::wrapper::ConnectionExt as _;
@@ -432,6 +433,68 @@ fn drive_end_to_end() {
     drop(input);
     let after = x.key_map().unwrap();
     assert_eq!(after.spare(), keyboard.spare(), "every borrowed key was given back");
+}
+
+/// Private mode: another window takes the keyboard while a text goes out, each
+/// time at another moment between two letters. It gets none of them.
+#[test]
+fn no_letter_reaches_a_window_that_takes_the_keyboard() {
+    if std::env::var("FREEFALL_LINUX_E2E").as_deref() != Ok("1") {
+        eprintln!("skipped: run clients/linux/scripts/e2e.sh (sets FREEFALL_LINUX_E2E=1)");
+        return;
+    }
+    let args = ["--name", "freefall-front", "--color", "#802040", "--at", "40", "380"];
+    let app = start("gtk_fixture.py", &args, scratch().join("front.json"));
+    let target = app.binding();
+    let x = X11::connect().unwrap();
+    let window = x.list().into_iter().rev().find(|w| w.pid == Some(target.pid)).unwrap();
+    let (other, screen) = x11rb::connect(None).unwrap();
+    let own = other.generate_id().unwrap();
+    let keys = CreateWindowAux::new().event_mask(EventMask::KEY_PRESS);
+    let (root, kind) = (other.setup().roots[screen].root, WindowClass::INPUT_OUTPUT);
+    other
+        .create_window(0, own, root, 0, 0, 50, 50, 0, kind, 0, &keys)
+        .unwrap();
+    other.map_window(own).unwrap().check().unwrap();
+    let (monitor, _user) = ChannelMonitor::new();
+    let mut input = XTestInput::new(X11::connect().unwrap(), monitor.input_count(), Posted::default()).unwrap();
+    let (mut refused, mut letters) = (0, 0);
+    for i in 0..150 {
+        x.activate(window.id).unwrap();
+        let typed = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_micros(20_000 + i * 137));
+                let take = other.set_input_focus(InputFocus::PARENT, own, x11rb::CURRENT_TIME);
+                take.unwrap().check().unwrap();
+            });
+            post(&mut input, &format!("type \"{}\"", "x".repeat(20)), Some(target))
+        });
+        match typed {
+            Ok(()) => {}
+            Err(e) if e.starts_with(drive::OFF_TARGET) => refused += 1,
+            Err(e) => panic!("{e}"),
+        }
+        other.get_input_focus().unwrap().reply().unwrap();
+        while let Some(event) = other.poll_for_event().unwrap() {
+            letters += u32::from(matches!(event, Event::KeyPress(_)));
+        }
+    }
+    assert!(refused > 100, "the other window took the keyboard in time: {refused}");
+    assert_eq!(letters, 0, "letters in the other window");
+    // It has the front again: the text goes on, in the full screen too.
+    x.activate(window.id).unwrap();
+    assert_eq!(post(&mut input, "press a", Some(target)), Ok(()));
+    other
+        .set_input_focus(InputFocus::PARENT, own, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(post(&mut input, "press a", Some(target)), Err(drive::OFF_TARGET.into()));
+    assert_eq!(
+        post(&mut input, "press a", None),
+        Ok(()),
+        "without --private any window will do"
+    );
 }
 
 const LENDS: &str = "FREEFALL_E2E_LENDS";
