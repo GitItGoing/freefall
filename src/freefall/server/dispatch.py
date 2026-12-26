@@ -512,6 +512,8 @@ class SessionBrain(Brain):
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.as_written} did not run ({error.split(':')[0]}): {hint}")
+            elif error == NO_ACKNOWLEDGEMENT:
+                self.killswitch.trigger("the app did not answer, so the last line may have run")
             else:
                 self.killswitch.trigger("command failed")
         elif cmd.verb == "note":

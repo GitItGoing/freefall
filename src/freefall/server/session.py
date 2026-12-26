@@ -23,7 +23,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import ANSWER_TIMEOUT_S, NO, NO_ANSWER, NOBODY, YES
+from ..brain.loop import ANSWER_TIMEOUT_S, NO, NO_ACKNOWLEDGEMENT, NO_ANSWER, NOBODY, YES
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
@@ -1333,6 +1333,7 @@ class Session:
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
+        NO_ACKNOWLEDGEMENT: "the app did not answer",
     }
     # An instant scroll the app accepted, but the screen did not show it.
     SCROLL_NOT_SEEN = {
@@ -1402,8 +1403,10 @@ class Session:
                     why = failed[0].extra.get("error") or (
                         "guide_mode" if b.cfg.guide else " ".join(b.feedback) or "refused"
                     )
+                # The line went out and nothing came back: it may have run.
+                ended = "may have run" if why == NO_ACKNOWLEDGEMENT else "did not run"
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” {ended}: {why}"[:300])
             else:
                 status = "done"
         except AgentActing as exc:
