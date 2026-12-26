@@ -1,6 +1,8 @@
 //! Process identity on Linux: a pid plus its start time from /proc, so a
 //! reused pid never passes as the bound target.
 
+use std::time::Duration;
+
 use freefall_client_core::privacy::ProcessProbe;
 
 /// Field 22 (starttime, clock ticks since boot) of /proc/<pid>/stat. The
@@ -26,6 +28,19 @@ impl ProcessProbe for ProcProbe {
             None
         }
     }
+}
+
+/// The "some" total of /proc/pressure/cpu, in microseconds: how long at least
+/// one program had to wait for a free processor.
+pub fn processor_waits_from_pressure(pressure: &str) -> Option<Duration> {
+    let some = pressure.lines().find(|line| line.starts_with("some "))?;
+    let total = some.split_whitespace().find_map(|w| w.strip_prefix("total="))?;
+    Some(Duration::from_micros(total.parse().ok()?))
+}
+
+/// None: a kernel without pressure figures (before 4.20, or left out).
+pub fn processor_waits() -> Option<Duration> {
+    processor_waits_from_pressure(&std::fs::read_to_string("/proc/pressure/cpu").ok()?)
 }
 
 /// The names a process answers to for `--private`: /proc/PID/comm and the
@@ -57,6 +72,23 @@ pub fn exe_name(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_programs_waited_for_a_processor_is_read_or_unknown() {
+        let read = processor_waits_from_pressure;
+        let two = "some avg10=0.28 avg60=18.14 avg300=16.15 total=3658032828\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=7\n";
+        assert_eq!(read(two), Some(Duration::from_micros(3_658_032_828)));
+        assert_eq!(read("some avg10=0.00 total=0"), Some(Duration::ZERO));
+        for odd in [
+            "",
+            "full avg10=0.00 total=7",
+            "some avg10=0.28",
+            "some total=-1",
+            "some total=x",
+        ] {
+            assert_eq!(read(odd), None, "{odd:?}");
+        }
+    }
 
     #[test]
     fn exe_names() {

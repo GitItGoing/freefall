@@ -525,6 +525,10 @@ impl PortalCapture {
 }
 
 impl Capture for PortalCapture {
+    fn processor_waits(&self) -> Option<std::time::Duration> {
+        crate::proc::processor_waits()
+    }
+
     fn refresh(&mut self) {
         let next = self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT);
         if let Ok(ref frame) = next {

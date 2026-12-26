@@ -1056,6 +1056,10 @@ impl Capture for X11Capture {
             .as_ref()?
             .wait(limit)
     }
+
+    fn processor_waits(&self) -> Option<Duration> {
+        crate::proc::processor_waits()
+    }
 }
 
 // ------------------------------------------------------------------ drive-mode input

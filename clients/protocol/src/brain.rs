@@ -206,6 +206,9 @@ pub struct FrameMeta {
     /// command result's `at` (never later than `ts`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured: Option<f64>,
+    /// No processor was free most of the time since text was typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

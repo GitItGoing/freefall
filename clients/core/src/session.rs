@@ -227,6 +227,10 @@ pub struct Client<T: Transport> {
     answered: Option<Instant>,
     /// A request went out and its task has not ended.
     task_active: bool,
+    /// When text was typed last, and `processor_waits` then.
+    typed: Option<(Instant, Duration)>,
+    /// `busy` of the last picture.
+    busy: bool,
     taken_over: bool,
     /// They did it with Esc, which may have been the first of two.
     by_escape: bool,
@@ -278,6 +282,8 @@ impl<T: Transport> Client<T> {
             asked_on: None,
             answered: None,
             task_active: false,
+            typed: None,
+            busy: false,
             taken_over: false,
             by_escape: false,
             log: Vec::new(),
@@ -424,6 +430,21 @@ impl<T: Transport> Client<T> {
         self.changed
     }
 
+    /// Whether the last picture is of an app that may still be drawing what was
+    /// typed, because no processor is free.
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Only for a picture that changed after typing: the others end the wait.
+    fn is_busy(&self) -> bool {
+        let Some((at, waits)) = self.typed.filter(|_| self.changed) else {
+            return false;
+        };
+        let since = self.b.capture.processor_waits().map(|now| now.saturating_sub(waits));
+        since.is_some_and(|waited| waited > at.elapsed() / 2)
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.task_active = true;
         self.taken_over = false;
@@ -520,6 +541,7 @@ impl<T: Transport> Client<T> {
             Some(p) => self.sent.as_ref().is_none_or(|(_, last)| last != p),
             None => frame.jpeg != self.jpeg,
         };
+        self.busy = self.is_busy();
         self.whole = false;
         self.sent = pixels.map(|p| (seq, p));
         self.jpeg = frame.jpeg;
@@ -534,6 +556,7 @@ impl<T: Transport> Client<T> {
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
+            busy: self.busy.then_some(true),
         };
         self.send(ev::FRAME_META, &meta)?;
         let region = plan.region;
@@ -946,11 +969,13 @@ impl<T: Transport> Client<T> {
         if self.taken_over && !matches!(line, Line::Release { .. }) {
             return Err(INTERRUPTED.into());
         }
+        let typed = match &line {
+            Line::Type { text } | Line::TypeElement { text, .. } => text.chars().count(),
+            _ => 0,
+        };
         if !self.cfg.mode.posts_nothing() {
-            let typed = match &line {
-                Line::Type { text } | Line::TypeElement { text, .. } => text.chars().count(),
-                _ => 0,
-            };
+            // As long as the brain counts a line and the text before it as one.
+            self.typed = self.typed.filter(|(at, _)| at.elapsed() < Duration::from_secs(1));
             self.acted = Some((FIRST, typed + self.acted.map_or(0, |a| a.1)));
             self.moving_since = None;
         }
@@ -994,6 +1019,9 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
         let via = self.post(&c.cmd_id, &events, target)?;
+        if typed > 0 {
+            self.typed = self.b.capture.processor_waits().map(|waits| (Instant::now(), waits));
+        }
         Ok(json!({ "via": via }))
     }
 

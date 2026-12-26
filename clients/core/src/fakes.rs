@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::backend::{Accessibility, AxAction, Backends, Capture, Confirmer, Frame, Input, Opened};
 use crate::picture::Pixels;
@@ -42,6 +43,7 @@ pub struct FakeCapture {
     pub pixels: Rc<RefCell<Option<Pixels>>>,
     /// In order; the fixture once it is empty.
     pub pictures: Pictures,
+    pub processor_waits: Rc<RefCell<Option<Duration>>>,
 }
 
 impl FakeCapture {
@@ -65,6 +67,7 @@ impl FakeCapture {
             opens_during_grab: Rc::default(),
             hidden: Rc::default(),
             pixels: Rc::default(),
+            processor_waits: Rc::default(),
             pictures: Rc::default(),
         }
     }
@@ -126,6 +129,9 @@ impl Capture for FakeCapture {
             return Ok(None);
         };
         Ok(Some((pixels, self.grab(display, plan)?.owner)))
+    }
+    fn processor_waits(&self) -> Option<Duration> {
+        *self.processor_waits.borrow()
     }
 }
 
@@ -313,6 +319,7 @@ pub struct FakeHandles {
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
     pub pixels: Rc<RefCell<Option<Pixels>>>,
     pub pictures: Pictures,
+    pub processor_waits: Rc<RefCell<Option<Duration>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -354,6 +361,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         hidden: capture.hidden.clone(),
         pixels: capture.pixels.clone(),
         pictures: capture.pictures.clone(),
+        processor_waits: capture.processor_waits.clone(),
     };
     (
         Backends {

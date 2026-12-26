@@ -2117,6 +2117,48 @@ fn a_line_the_user_broke_off_is_reported_after_what_they_did() {
     }
 }
 
+/// A picture after typing says when no processor was free, so that the brain
+/// gives the app longer to draw the text.
+#[test]
+fn a_changed_picture_after_typing_says_that_no_processor_is_free() {
+    let (mut c, mut brain, h) = drive_session();
+    let waits = |s: u64| *h.processor_waits.borrow_mut() = Some(Duration::from_secs(s));
+    let mut next = 0;
+    let mut busy = |c: &mut Client<MemTransport>, brain: &mut Brain, changed: bool| {
+        next += u8::from(changed);
+        *h.pictures.borrow_mut() = vec![Ok(vec![next])].into();
+        assert!(c.capture_quick().unwrap());
+        brain.expect("media");
+        let told = brain.expect("media.frame.meta").get("busy").cloned();
+        assert_eq!(told.is_some(), c.busy());
+        told
+    };
+    waits(100);
+    assert_eq!(busy(&mut c, &mut brain, true), None, "nothing was typed");
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"abc\"")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(
+        busy(&mut c, &mut brain, true),
+        None,
+        "what was before the text does not count"
+    );
+    waits(200);
+    assert_eq!(busy(&mut c, &mut brain, true), Some(json!(true)));
+    assert_eq!(busy(&mut c, &mut brain, false), None, "the screen stands still");
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "press return")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(busy(&mut c, &mut brain, true), Some(json!(true)), "part of the text");
+    // The count went back, or the system does not say (any more).
+    waits(1);
+    assert_eq!(busy(&mut c, &mut brain, true), None);
+    *h.processor_waits.borrow_mut() = None;
+    assert_eq!(busy(&mut c, &mut brain, true), None);
+    let r = command(&mut brain, &mut c, json!([cmd("c3", "type \"abc\"")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    waits(900);
+    assert_eq!(busy(&mut c, &mut brain, true), None, "unknown at the start");
+}
+
 /// A line that failed by itself is no takeover.
 #[test]
 fn a_line_that_fails_by_itself_leaves_the_task_going() {
