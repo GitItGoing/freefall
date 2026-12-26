@@ -189,6 +189,8 @@ pub struct Client<T: Transport> {
     changed: bool,
     /// See `take_acted`.
     acted: Option<(Duration, usize)>,
+    /// The frame that the reply of the last action was planned on.
+    acted_on: Option<u32>,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -196,6 +198,8 @@ pub struct Client<T: Transport> {
     table_serial: u32,
     /// The last one was read, not empty because the app did not answer.
     table_read: bool,
+    /// The last picture showed something else, and its elements were not read.
+    table_unread: bool,
     /// Password manager windows as last seen.
     vaults: Vec<[f64; 4]>,
     /// The frame whose elements are being read, and the newest one after it.
@@ -269,6 +273,7 @@ impl<T: Transport> Client<T> {
             jpeg: Vec::new(),
             changed: false,
             acted: None,
+            acted_on: None,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -276,6 +281,7 @@ impl<T: Transport> Client<T> {
             table_serial: 0,
             table_read: false,
             unread: VecDeque::new(),
+            table_unread: false,
             vaults: Vec::new(),
             reading: None,
             read_next: None,
@@ -482,16 +488,31 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        self.capture(false)
+        self.capture(false, true)
     }
 
     /// The same for the many pictures right after an action: the elements are
     /// read again only when the picture is another one.
     pub fn capture_quick(&mut self) -> Result<bool, String> {
-        self.capture(true)
+        self.capture(true, true)
     }
 
-    fn capture(&mut self, quick: bool) -> Result<bool, String> {
+    /// Before the first action of a reply, what was drawn since the last
+    /// picture (a clock that ticked while the model was thinking) goes out:
+    /// the first picture after the action would show it as if the action had.
+    fn capture_before(&mut self) -> Result<(), String> {
+        if self.b.capture.drawn(Duration::ZERO) == Some(false) {
+            return Ok(());
+        }
+        // Its elements are not read: the list of the next picture would wait
+        // behind them.
+        if let Err(e) = self.capture(true, false) {
+            self.log.push(format!("no frame before an action: {e}"));
+        }
+        self.still_ours()
+    }
+
+    fn capture(&mut self, quick: bool, read: bool) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
@@ -596,7 +617,7 @@ impl<T: Transport> Client<T> {
         }
         if let Some(target) = self.binding() {
             let moving = quick && !same;
-            if moving {
+            if moving && read {
                 self.moving_since.get_or_insert(taken);
             }
             let shot = Shot {
@@ -606,7 +627,9 @@ impl<T: Transport> Client<T> {
                 taken,
                 moving,
             };
-            if quick && same {
+            if !read {
+                self.table_unread |= !same;
+            } else if quick && same {
                 self.keep_table(target, shot)?;
             } else {
                 self.read_table(target, shot)?;
@@ -620,6 +643,7 @@ impl<T: Transport> Client<T> {
     /// out right after the first frame and needs its elements, so those are
     /// always waited for.
     fn read_table(&mut self, target: TargetBinding, shot: Shot) -> Result<(), String> {
+        self.table_unread = false;
         if self.reading.is_some() || self.table_due(&shot) > Duration::ZERO {
             self.read_next = Some(shot);
             return Ok(());
@@ -653,7 +677,7 @@ impl<T: Transport> Client<T> {
     /// The frame shows what the one before it did, so the elements that were
     /// read for that one, or are being read, are its own too.
     fn keep_table(&mut self, target: TargetBinding, shot: Shot) -> Result<(), String> {
-        if self.read_next.is_some() {
+        if self.read_next.is_some() || self.table_unread {
             return self.read_table(target, shot); // it stands still now: no more waiting
         }
         if let Some(read) = self.reading.as_mut() {
@@ -872,6 +896,7 @@ impl<T: Transport> Client<T> {
             until: Instant::now() + wait.min(MAX_QUESTION),
         });
         self.asked_on = Some(self.seq);
+        self.acted_on = None; // the question comes and goes on the screen
         self.log
             .push(without_typed_text(&format!("asked the user: {}", r.summary)));
         Ok(())
@@ -1028,6 +1053,14 @@ impl<T: Transport> Client<T> {
             .is_some_and(|asked| c.frame_seq.or(c.seq).is_some_and(|s| s > asked))
         {
             self.asked_on = None;
+        }
+        let planned_on = c.frame_seq.or(c.seq);
+        if !self.cfg.mode.posts_nothing()
+            && !matches!(line, Line::Release { .. })
+            && (self.acted_on.is_none() || self.acted_on != planned_on)
+        {
+            self.acted_on = planned_on;
+            self.capture_before()?;
         }
         if line.is_element() {
             return self.run_element(c, &line);

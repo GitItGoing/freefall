@@ -2,6 +2,9 @@
 //! extension on the root window), so that whoever waits for an app to show an
 //! action need not take pictures to find out. Only a hint for when to look:
 //! what changed is what the pixels say.
+//!
+//! A Private frame is read from the windows of one app, and what such a window
+//! draws behind others may never reach the screen: `follow` watches it too.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -9,7 +12,7 @@ use std::time::Duration;
 use x11rb::connection::{Connection as _, RequestConnection as _, SequenceNumber};
 use x11rb::protocol::Event;
 use x11rb::protocol::damage::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
 struct Seen {
@@ -25,6 +28,8 @@ pub struct Drawn {
     /// Its own connection: its thread takes every event that comes there.
     conn: Arc<RustConnection>,
     damage: u32,
+    /// The windows of the app that is shared, and the Damage of each.
+    followed: Vec<(Window, u32)>,
     state: Arc<State>,
 }
 
@@ -68,16 +73,48 @@ impl Drawn {
                 }
             })
             .ok()?;
-        Some(Drawn { conn, damage, state })
+        Some(Drawn {
+            conn,
+            damage,
+            followed: Vec::new(),
+            state,
+        })
+    }
+
+    /// Before `reset`: these windows count too, and no others besides the screen.
+    /// One that is gone answers with an error, which the thread above skips.
+    pub fn follow(&mut self, windows: &[Window]) {
+        let conn = &self.conn;
+        self.followed.retain(|(w, damage)| {
+            let still = windows.contains(w);
+            if !still {
+                let _ = conn.damage_destroy(*damage);
+            }
+            still
+        });
+        for w in windows {
+            if self.followed.iter().all(|(known, _)| known != w)
+                && let Ok(damage) = conn.generate_id()
+                && conn.damage_create(damage, *w, damage::ReportLevel::NON_EMPTY).is_ok()
+            {
+                self.followed.push((*w, damage));
+            }
+        }
     }
 
     /// Before a picture is taken. Whatever is drawn after this counts, and
     /// whatever was drawn before it is in the picture.
     pub fn reset(&self) {
         let mut seen = lock(&self.state); // no report is read between the two
-        let emptied = self.conn.damage_subtract(self.damage, x11rb::NONE, x11rb::NONE);
+        let empty = |damage| self.conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE);
+        let mut since = None;
+        for (_, damage) in &self.followed {
+            since = since.or(empty(*damage).ok().map(|asked| asked.sequence_number()));
+        }
+        let emptied = empty(self.damage);
         if let (Ok(asked), Some(drawn)) = (&emptied, seen.drawn.as_mut()) {
-            (*drawn, seen.since) = (false, asked.sequence_number());
+            // From the first on: each of them reports only once.
+            (*drawn, seen.since) = (false, since.unwrap_or(asked.sequence_number()));
         }
         drop(seen);
         // The server did it before it takes the picture for another connection.

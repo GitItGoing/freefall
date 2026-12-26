@@ -974,7 +974,8 @@ impl X11Capture {
 
     /// The frame before its JPEG: password manager windows are black in it.
     fn picture(&mut self, display: u32, plan: &CapturePlan) -> Result<(Canvas, Option<TargetBinding>), String> {
-        if let Some(Some(drawn)) = &self.drawn {
+        if let Some(Some(drawn)) = &mut self.drawn {
+            drawn.follow(&self.redirected.borrow().keys().copied().collect::<Vec<_>>());
             drawn.reset();
         }
         let (mut canvas, owner) = self.grab_canvas(display, plan)?;

@@ -9,6 +9,7 @@ gets only the pieces of the screen that differ from the picture it has.
 
 from __future__ import annotations
 
+import copy
 import re
 from typing import TYPE_CHECKING, Callable, Iterator, Sequence
 
@@ -158,6 +159,12 @@ class Conversation:
         # The picture it has: the full one with the pieces laid over it.
         self._seen = frame.image
         self._said = {"front": FRONT_UNKNOWN, "held": NOT_HELD, "elements": NO_ELEMENTS}
+
+    def copy(self) -> Conversation:
+        """One that can go on without a change to this one."""
+        other = copy.copy(self)
+        other.messages, other._said = list(self.messages), dict(self._said)
+        return other
 
     def pieces(self, prompt: str, frame: Frame, cost: Cost) -> list[Frame] | None:
         """What changed on the screen since the model last saw it, cut from

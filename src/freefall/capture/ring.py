@@ -27,6 +27,9 @@ STILL_S = 0.0005
 # processor was free at the last change (`busy` in its frame's metadata): the
 # letters come, but late.
 BUSY = 3
+# How long nothing changed before that is taken for the answer (wait_answer).
+# Sooner asks about more pages that had yet to react, and wins nothing more.
+ANSWER_S = 0.1
 
 
 class FrameRing:
@@ -172,6 +175,19 @@ class FrameRing:
         if frame is None and any(changed[c] for c in sorted(changed)[-3:]):
             frame = await self.wait_for(settled, timeout * (BUSY - 1))
         return frame
+
+    async def wait_answer(self, last: PostedAt, awaited: PostedAt, timeout: float) -> Frame | None:
+        """The first frame that may be the one wait_settled ends at, for
+        Brain._ask_early: captured after `last`, and it shows a change after
+        `awaited`, or none for ANSWER_S."""
+
+        def answered(f: Frame) -> bool:
+            now = age(f, awaited)
+            return age(f, last) > 0 and (
+                now >= ANSWER_S or any(g.changed and 0 < age(g, awaited) <= now for g in self._frames)
+            )
+
+        return await self.wait_for(answered, timeout)
 
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
         """First frame marked changed that shows the screen after an action.

@@ -46,6 +46,8 @@ pub struct FakeCapture {
     /// In order; the fixture once it is empty.
     pub pictures: Pictures,
     pub processor_waits: Rc<RefCell<Option<Duration>>>,
+    /// What `drawn` says; a grab sets a yes back to no.
+    pub drawn: Rc<RefCell<Option<bool>>>,
 }
 
 impl FakeCapture {
@@ -72,6 +74,7 @@ impl FakeCapture {
             pixels: Rc::default(),
             processor_waits: Rc::default(),
             pictures: Rc::default(),
+            drawn: Rc::new(RefCell::new(Some(false))),
         }
     }
 }
@@ -111,6 +114,9 @@ impl Capture for FakeCapture {
     }
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         *self.grabs.borrow_mut() += 1;
+        if let Some(drawn) = self.drawn.borrow_mut().as_mut() {
+            *drawn = false;
+        }
         self.plans.borrow_mut().push(plan.clone());
         let opened: Vec<[f64; 4]> = self.opens_during_grab.borrow_mut().drain(..).collect();
         self.password_managers.borrow_mut().extend(opened);
@@ -139,6 +145,9 @@ impl Capture for FakeCapture {
     }
     fn processor_waits(&self) -> Option<Duration> {
         *self.processor_waits.borrow()
+    }
+    fn drawn(&mut self, _limit: Duration) -> Option<bool> {
+        *self.drawn.borrow()
     }
 }
 
@@ -328,6 +337,7 @@ pub struct FakeHandles {
     pub pixels: Rc<RefCell<Option<Pixels>>>,
     pub pictures: Pictures,
     pub processor_waits: Rc<RefCell<Option<Duration>>>,
+    pub drawn: Rc<RefCell<Option<bool>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -371,6 +381,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         pixels: capture.pixels.clone(),
         pictures: capture.pictures.clone(),
         processor_waits: capture.processor_waits.clone(),
+        drawn: capture.drawn.clone(),
     };
     (
         Backends {

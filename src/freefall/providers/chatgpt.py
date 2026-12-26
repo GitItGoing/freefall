@@ -818,7 +818,7 @@ class ChatGPTProvider:
         if not thread_id:
             raise ProviderError("Codex thread/start returned no thread id")
         queue = client.subscribe(thread_id)
-        turn_id = ""
+        start: asyncio.Task | None = None
         finished = False
         sent_lines = 0
         text: list[str] = []
@@ -834,8 +834,10 @@ class ChatGPTProvider:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
                 turn_params["effort"] = self.effort
-            turn = await client.request("turn/start", turn_params)
-            turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
+            # Shielded: a turn that is stopped before Codex said its id is
+            # still started, and has to be interrupted below.
+            start = asyncio.ensure_future(client.request("turn/start", turn_params))
+            await asyncio.shield(start)
             self.timing.mark_headers()
             # A deadline per read, never around the yields below: those would
             # make it cancel the brain's own task. asyncio.timeout, not
@@ -927,13 +929,16 @@ class ChatGPTProvider:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
             client.unsubscribe(thread_id)
-            if turn_id and not finished and not client.closed:
+            if start and not finished and not client.closed:
                 # Stopped (Esc twice, a new utterance, an error): stop Codex too.
                 # Fire and forget, so cancellation is never held up.
+                async def interrupt() -> None:
+                    turn_id = str((((await start) or {}).get("turn") or {}).get("id") or "")
+                    if turn_id:
+                        await client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
+
                 try:
-                    task = asyncio.ensure_future(
-                        client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5)
-                    )
+                    task = asyncio.ensure_future(interrupt())
                     task.add_done_callback(lambda t: t.cancelled() or t.exception())
                 except RuntimeError:
                     pass  # the event loop is already shutting down

@@ -2375,3 +2375,157 @@ fn on_a_frame_that_is_gone_keys_run_and_pointer_lines_do_not() {
     }
     assert_eq!(h.posted.borrow().len(), before, "nothing posted");
 }
+
+/// What the client sends for `cmds`: how many pictures came before the
+/// results, when the last of them was taken, and the results.
+fn with_pictures(brain: &mut Brain, c: &mut Client<MemTransport>, cmds: Value) -> (usize, f64, Vec<Value>) {
+    brain.say("computer.commands", json!({ "cmds": cmds }));
+    c.pump(T).unwrap();
+    let (mut pictures, mut captured) = (0, f64::NAN);
+    loop {
+        let (kind, data) = brain.next();
+        match kind.as_str() {
+            "media" => pictures += 1,
+            "media.frame.meta" => captured = data["captured"].as_f64().unwrap(),
+            "computer.command.results" => return (pictures, captured, data["results"].as_array().unwrap().clone()),
+            other => panic!("{other}: {data}"),
+        }
+    }
+}
+
+#[test]
+fn what_was_drawn_before_a_reply_is_sent_before_its_first_action() {
+    // A clock that ticked while the model was thinking: without this the first
+    // picture after the click differs, and passes for what the click did.
+    let on = |seq: u32, id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": seq, "mode": "drive"});
+    for (drawn, expected) in [(Some(false), 0), (Some(true), 1), (None, 1)] {
+        let (mut c, mut brain, h) = drive_session();
+        *h.drawn.borrow_mut() = drawn;
+        let reply = json!([on(1, "c1", "click 10 10"), on(1, "c2", "press a")]);
+        let (pictures, captured, r) = with_pictures(&mut brain, &mut c, reply);
+        assert_eq!(pictures, expected, "{drawn:?}: once for the whole reply");
+        assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+        if expected > 0 {
+            assert!(captured <= r[0]["at"].as_f64().unwrap(), "from before the action");
+        }
+        // More lines of that reply come one message at a time.
+        if drawn.is_some() {
+            *h.drawn.borrow_mut() = Some(true);
+        }
+        assert_eq!(with_pictures(&mut brain, &mut c, json!([on(1, "c3", "press b")])).0, 0);
+        // The next reply was planned on a newer picture.
+        c.capture_once().unwrap();
+        while !brain.idle() {}
+        *h.drawn.borrow_mut() = drawn;
+        let seq = 2 + expected as u32;
+        assert_eq!(
+            with_pictures(&mut brain, &mut c, json!([on(seq, "c4", "press c")])).0,
+            expected
+        );
+    }
+}
+
+#[test]
+fn only_a_line_that_acts_has_a_picture_taken_before_it() {
+    let (mut c, mut brain, h) = drive_session();
+    *h.drawn.borrow_mut() = Some(true);
+    for line in ["say \"hi\"", "wait 1", "release all", "release shift", "nonsense"] {
+        brain.say("computer.commands", json!({"cmds": [cmd("c", line)]}));
+        for _ in 0..3 {
+            c.pump(Duration::from_millis(5)).unwrap();
+        }
+        brain.expect("computer.command.results");
+        assert!(brain.idle(), "{line}");
+    }
+    // They do not stand for the first action either.
+    assert_eq!(with_pictures(&mut brain, &mut c, json!([cmd("c1", "press a")])).0, 1);
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    *h.drawn.borrow_mut() = Some(true);
+    let click = json!([{"cmd_id": "c1", "line": "click 1 1", "frame_seq": 1, "mode": "dry-run"}]);
+    assert_eq!(with_pictures(&mut brain, &mut c, click).0, 0, "nothing is posted");
+}
+
+#[test]
+fn after_an_answered_question_the_next_line_has_its_picture_too() {
+    let (mut c, mut brain, h, user) = asking_session();
+    assert_eq!(with_pictures(&mut brain, &mut c, json!([cmd("c1", "press a")])).0, 0);
+    question(&mut brain, &mut c, 1, json!(60.0));
+    *user.answer.borrow_mut() = Some(Ok(true));
+    c.pump(Duration::ZERO).unwrap();
+    brain.expect("confirm.reply");
+    // The question itself was on the screen, and is gone.
+    *h.drawn.borrow_mut() = Some(true);
+    assert_eq!(with_pictures(&mut brain, &mut c, json!([cmd("c2", "press b")])).0, 1);
+}
+
+#[test]
+fn a_picture_that_fails_before_an_action_is_said_and_the_action_runs() {
+    let (mut c, mut brain, h) = drive_session();
+    *h.drawn.borrow_mut() = Some(true);
+    h.pictures.borrow_mut().push_back(Err("BadMatch".into()));
+    let (pictures, _, r) = with_pictures(&mut brain, &mut c, json!([cmd("c1", "press a")]));
+    assert_eq!((pictures, &r[0]["ok"]), (0, &json!(true)), "{r:?}");
+    assert!(!h.posted.borrow().is_empty());
+    assert!(
+        c.log.join("\n").contains("no frame before an action: BadMatch"),
+        "{:?}",
+        c.log
+    );
+}
+
+#[test]
+fn a_stop_or_a_click_during_the_picture_before_an_action_keeps_the_action_back() {
+    for (during, error) in [
+        (vec![esc(1.0), esc(1.2)], "bad_command: stopped by the user"),
+        (vec![CLICK], "bad_command: interrupted by the user"),
+    ] {
+        let (mut c, mut brain, h) = drive_session();
+        c.send_text("go").unwrap();
+        *h.drawn.borrow_mut() = Some(true);
+        c.set_user_monitor(monitor(vec![vec![], during]));
+        brain.say("computer.commands", json!({"cmds": [cmd("c1", "click 5 5")]}));
+        c.pump(T).unwrap();
+        let mut results = Vec::new();
+        while results.is_empty() {
+            let (kind, data) = brain.next();
+            if kind == "computer.command.results" {
+                results.extend(data["results"].as_array().unwrap().clone());
+            }
+        }
+        assert_eq!(results[0]["error"], json!(error));
+        assert!(h.posted.borrow().is_empty(), "nothing went out");
+    }
+}
+
+#[test]
+fn a_picture_before_an_action_never_lends_its_elements_to_the_next_one() {
+    // Reading them would hold up the list of the picture after the action. But
+    // when that one looks the same, the list from before both is not its own.
+    let (mut c, mut brain, h) = quick_session(false);
+    let press = json!([{"cmd_id": "c1", "line": "press a", "frame_seq": 1, "mode": "background"}]);
+    h.tree.borrow_mut().push(button("New", [100, 350, 80, 30], true));
+    redraw(&h, 1);
+    *h.drawn.borrow_mut() = Some(true);
+    assert_eq!(with_pictures(&mut brain, &mut c, press.clone()).0, 1);
+    assert!(brain.idle());
+    assert_eq!(h.ax_reads.borrow().len(), 1, "not read for it");
+    quick(&mut c, &mut brain);
+    c.pump(Duration::ZERO).unwrap();
+    let list = brain.expect("ax.elements");
+    assert_eq!(
+        (&list["frame_seq"], &list["unchanged"]),
+        (&json!(3), &Value::Null),
+        "read anew"
+    );
+    assert_eq!(h.ax_reads.borrow().len(), 2);
+    // One that shows what the last did changes nothing about the lists.
+    *h.drawn.borrow_mut() = Some(true);
+    let next = json!([{"cmd_id": "c2", "line": "press a", "frame_seq": 3, "mode": "background"}]);
+    assert_eq!(with_pictures(&mut brain, &mut c, next).0, 1);
+    quick(&mut c, &mut brain);
+    let list = brain.expect("ax.elements");
+    assert_eq!((&list["frame_seq"], &list["unchanged"]), (&json!(5), &json!(true)));
+    assert_eq!(h.ax_reads.borrow().len(), 2);
+}

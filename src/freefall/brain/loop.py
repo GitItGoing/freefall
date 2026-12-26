@@ -16,7 +16,7 @@ import sys
 import time
 import traceback
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import AsyncIterator, Awaitable, Callable, Iterable, Protocol, TextIO
 
 from ..console import pad, truncate
@@ -51,8 +51,10 @@ from ..providers.base import (
     next_step,
     picture_tokens,
     refused_request,
+    spare_connection,
     unreadable_reply,
 )
+from ..elements import ElementTable
 from ..redact import error_text
 from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
@@ -61,7 +63,7 @@ from ..telemetry import Telemetry
 from ..typed_text import scrub as scrub_typed
 from ..types import Frame
 from ..platforms import resolve_platform
-from .conversation import Conversation, describe
+from .conversation import Conversation, describe, same_view
 from .prompt import context_parts, system_prompt
 from .stream_guard import StreamGuard
 
@@ -109,6 +111,9 @@ BACKGROUND_OPENED = (
     "again to bring it forward; carry on with the task, or write done if opening it was the task."
 )
 STILL_CHANGING = "The screen was still changing when this screenshot was taken."
+NOTHING_CHANGED = "No visible screen change after"
+# How long a dropped early request may take to close before the next one goes out.
+EARLY_CLOSE_S = 0.01
 
 
 def answer_limit(cmd: Command) -> float | None:
@@ -159,6 +164,11 @@ class BrainConfig:
     # The client sends frames quickly after every line that ran, unchanged ones
     # too (capability `frames.settle`): _settle_soon.
     frames_settle: bool = False
+    # With frames_settle: send the next request at the first picture that shows
+    # a change (or none for a while) and go on watching; the reply counts only
+    # if that picture stays the one to ask about (_ask_early). A dropped
+    # request can still be billed.
+    ask_early: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -344,6 +354,67 @@ def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
     return None if mono is None else clock.from_mono(mono)
 
 
+@dataclass
+class Request:
+    """What one turn asks the model (Brain._request), made without a change to
+    the brain: Brain._send makes the changes, once this is what goes out."""
+
+    turn: int
+    frame: Frame
+    table: ElementTable | None
+    talk: Conversation | None  # a copy that knows this request's pictures and parts
+    pieces: list[Frame] | None  # what changed; None: a full picture
+    shown: list[Frame]  # the screen
+    images: list[Frame]  # and the zooms after it
+    feedback: list[str]
+    parts: dict[str, str]  # what the newest message says, by name
+    messages: list[Message]
+    logged: str  # what the run log may have of it
+    t: float  # when it was made
+
+
+class Early:
+    """A request that went out before its picture was known to be the one to
+    ask about (cfg.ask_early). Its reply waits here, unread, until Brain._turn
+    keeps the request; Brain._drop_early forgets both."""
+
+    def __init__(self, request: Request, stream: AsyncIterator[str], clock: SessionClock):
+        self.request = request
+        self.first_t: float | None = None  # when the reply began
+        self.error: Exception | None = None  # what ended it, or came up as it was closed
+        self._clock = clock
+        self._reply: asyncio.Queue[str | None] = asyncio.Queue()
+        self.task = asyncio.create_task(self._read(stream))
+
+    async def _read(self, stream: AsyncIterator[str]) -> None:
+        spare_connection.set(True)  # in this task: a request that is dropped takes its connection with it
+        try:
+            async for chunk in stream:
+                if self.first_t is None and chunk.strip():
+                    self.first_t = self._clock.now()
+                self._reply.put_nowait(chunk)
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self._reply.put_nowait(None)
+
+    async def reply(self) -> AsyncIterator[str]:
+        """What the provider's stream would have given, its error too."""
+        try:
+            while (chunk := await self._reply.get()) is not None:
+                yield chunk
+            if self.error is not None:
+                raise self.error
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        """Stop the request. A provider ends one at once; one that does not is
+        left to end by itself, the next request does not wait for it."""
+        self.task.cancel()
+        await asyncio.wait({self.task}, timeout=EARLY_CLOSE_S)
+
+
 class FrameSource(Protocol):
     def latest(self, n: int = 1) -> list[Frame]: ...
     def newest(self) -> Frame | None: ...
@@ -484,6 +555,8 @@ class Brain:
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
+        self._early: Early | None = None  # the next turn's request, when it is out already
+        self.early = {"sent": 0, "kept": 0, "dropped": 0, "saved_ms": 0.0}  # cfg.ask_early, for the run log
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
         self._blip_sleep = asyncio.sleep  # the wait before asking a model again after a blip; tests replace it
@@ -511,7 +584,7 @@ class Brain:
     def _failed(self, what: str, event: str, exc: BaseException) -> None:
         """An error the run goes on after: printed, and logged with its traceback."""
         self.print(f"{what}: {error_text(exc, limit=300)}")
-        self._log(event, error=error_text(exc, limit=500), traceback=traceback.format_exc())
+        self._log(event, error=error_text(exc, limit=500), traceback="".join(traceback.format_exception(exc)))
 
     def _answers_prompt(self, keycode: int | None, at: float) -> bool:
         """Was the user's input at `at` (time.monotonic, on the monitor's
@@ -1301,21 +1374,29 @@ class Brain:
             self._failed("comparing pictures failed", "pieces_error", exc)
             return None
 
-    def _frame_of_table(self, frame: Frame) -> Frame:
+    async def _with_table(self, frame: Frame) -> tuple[Frame, ElementTable | None]:
+        """The element table read for this frame (the client sends it just
+        after the frame), and the frame that goes with it; none when the client
+        sends no tables or its newest one is for another frame size."""
+        frame.keep_picture()
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        return self._frame_of_table(frame, table)
+
+    def _frame_of_table(self, frame: Frame, table: ElementTable | None) -> tuple[Frame, ElementTable | None]:
         """The frame for this turn. With a picture every 40 ms the screen may
         look different when its table comes, and the model must not see the
         elements of another picture: it gets the newer frame the table was
         read for. A table that is late, or whose frame cannot be shown, is
         left out."""
-        seq = frame.seq if self.table is None else self.table.frame_seq
+        seq = frame.seq if table is None else table.frame_seq
         if seq == frame.seq:
-            return frame
+            return frame, table
         if seq > frame.seq:
             newer = self.ring.find(seq)
             if newer is not None and (self.frame_ready is None or self.frame_ready(newer)):
                 try:
                     newer.keep_picture()
-                    return newer
+                    return newer, table
                 except LookupError:
                     pass  # gone: logged below
         else:
@@ -1323,27 +1404,13 @@ class Brain:
             # One that is gone from the ring may have changed too.
             unknown = kept[0].seq > seq + 1
             if not self.cfg.frames_settle or not (unknown or any(f.changed and seq < f.seq <= frame.seq for f in kept)):
-                return frame
+                return frame, table
         self._log("table_left_out", table_seq=seq, frame_seq=frame.seq)
-        self.table = None
-        return frame
+        return frame, None
 
-    async def _turn(self, turn: int) -> tuple[int, bool]:
-        """Run one planner turn. Returns (#commands, stopped_early)."""
-        frames = self.ring.latest(self.cfg.frames_per_turn)
+    def _request(self, turn: int, frames: list[Frame], table: ElementTable | None, watched: float | None) -> Request:
+        """The request of one turn that shows `frames`. Changes nothing."""
         frame = frames[-1]
-        for f in frames:
-            f.keep_picture()
-        # The element table read for this frame (the client sends it just
-        # after the frame); none when the client sends no tables or its newest
-        # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
-        frame = frames[-1] = self._frame_of_table(frame)
-        # Regenerate zoom labels only if the retry still sees the same frame.
-        retry, self._retry_zoom = self._retry_zoom, None
-        if retry is not None and frame is retry[0]:
-            self.extra_images = retry[1]
-        table = self.table
         # A list that is missing once (a busy app) does not change the
         # instructions, which would start a new conversation.
         elements = bool(table) or self._talk is not None and self._talk.elements
@@ -1358,9 +1425,7 @@ class Brain:
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
-        # Kept again only after a whole reply: a turn that fails or is cut
-        # short leaves none, and the next one starts a new conversation.
-        talk, self._talk = self._talk, None
+        talk = self._talk.copy() if self._talk else None
         app = self.notes_app()
         app_notes = self.app_notes.for_app(app) if self.app_notes else None
         if talk and talk.moved(app, app_notes):
@@ -1371,17 +1436,8 @@ class Brain:
         if talk:
             talk.app, talk.app_notes, talk.elements = app or talk.app, app_notes, elements
         shown = list(frames) if pieces is None else pieces
-        self._followed = pieces is not None
-        request_t = self.clock.now()
-        obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
-        # feedback clock: this request includes the frames that showed earlier effects
-        for t in self.timings:
-            if (
-                t.app_response_t is not None
-                and t.feedback_t is None
-                and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
-            ):
-                t.feedback_t = request_t
+        now = self.clock.now()
+        feedback = list(self.feedback)
         if self.extra_images:
             # The number of screenshots is only known on this turn.
             here = "" if pieces is None else " of this message"
@@ -1389,10 +1445,7 @@ class Brain:
                 f"Image {i}{here} shows {crop.label}" for i, crop in enumerate(self.extra_images, len(shown) + 1)
             )
             use = f"Use image {len(frames)} for screen coordinates. " if pieces is None else ""
-            self.feedback.append(
-                f"{use}Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
-            )
-        cursor_px = self._cursor_px(frame)
+            feedback.append(f"{use}Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}.")
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
             task=self.task,
@@ -1402,11 +1455,11 @@ class Brain:
             held=self.executor.held.describe(),
             front_app=self.frontmost_app(),
             confirmed=self.confirmed[talk.ran :] if talk else self.confirmed,
-            feedback=self.feedback,
+            feedback=feedback,
             tasks_summary=self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
-            cursor_px=cursor_px,
+            cursor_px=self._cursor_px(frame),
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
@@ -1414,44 +1467,192 @@ class Brain:
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=app_notes,
-            changed=None if pieces is None else describe(pieces, frame, self.space == NORM1000, self._watched),
+            changed=None if pieces is None else describe(pieces, frame, self.space == NORM1000, watched),
         )
         context_now = context_parts(**parts)
         new = talk.news(context_now) if talk else list(context_now)
-        context = "\n".join(context_now[name] for name in new)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         public = context_parts(
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
-        logged = "\n".join(public[name] for name in new if name in public)
-        self.feedback = []
+        context = "\n".join(context_now[name] for name in new)
         images = shown + self.extra_images
-        self.extra_images = []
-        asked = Message("user", context, tuple(images))
-        earlier = []
         if talk:
             talk.ran = len(self.confirmed)
-            earlier = talk.messages
-        messages = [
-            Message("system", prompt, cache=talk is not None),
-            *earlier,
-            Message("user", context, cache=talk is not None),
-        ]
+        return Request(
+            turn=turn,
+            frame=frame,
+            table=table,
+            talk=talk,
+            pieces=pieces,
+            shown=shown,
+            images=images,
+            feedback=feedback,
+            parts={name: context_now[name] for name in new},
+            messages=[
+                Message("system", prompt, cache=talk is not None),
+                *(talk.messages if talk else []),
+                Message("user", context, cache=talk is not None),
+            ],
+            logged="\n".join(public[name] for name in new if name in public),
+            t=now,
+        )
+
+    def _send(self, request: Request, obs_t: float) -> None:
+        """`request` is the one the model answers: what it says is said."""
+        frame, pieces = request.frame, request.pieces
+        self.table = request.table
+        # Kept again only after a whole reply: a turn that fails or is cut
+        # short leaves none, and the next one starts a new conversation.
+        self._talk = None
+        self._followed = pieces is not None
+        self.feedback = []
+        self.extra_images = []
+        # feedback clock: this request includes the frames that showed earlier effects
+        for t in self.timings:
+            if (
+                t.app_response_t is not None
+                and t.feedback_t is None
+                and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
+            ):
+                t.feedback_t = request.t
         self.print(
-            f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
+            f"turn {request.turn}: frame #{frame.seq} age {1000 * (request.t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {'' if pieces is None else f'{len(pieces)} changed piece(s), '}"
-            f"{sum(len(f.jpeg) for f in shown) // 1024} KB -> {self.provider.name}"
+            f"{sum(len(f.jpeg) for f in request.shown) // 1024} KB -> {self.provider.name}"
         )
         self._log(
             "turn",
-            turn=turn,
+            turn=request.turn,
             frame_seq=frame.seq,
             frame_t=frame.t,
-            request_t=request_t,
-            context=logged,
+            request_t=request.t,
+            context=request.logged,
             pieces=None if pieces is None else [p.meta["piece"] for p in pieces],
-            elements=len(table) if table else 0,
+            elements=len(request.table) if request.table else 0,
         )
+
+    def _ask(self, request: Request) -> AsyncIterator[str]:
+        return self.provider.stream(request.messages, images=request.images, max_tokens=self.cfg.max_tokens)
+
+    # ------------------------------------------------------- a request sent early
+    async def _ask_early(self, turn: int, last: PostedAt, awaited: PostedAt) -> None:
+        """While _settle_soon watches the screen: send the request of the next
+        turn at the first picture that may be the last one (ring.wait_answer).
+        _turn keeps it when it would have sent the same."""
+        try:
+            frame = await self.ring.wait_answer(last, awaited, self.cfg.app_response_timeout_s)
+            if frame is None or not self._may_show(frame):
+                return
+            frame, table = await self._with_table(frame)
+            if not self._may_show(frame) or self.elements and self.elements.received and table is None:
+                return
+            watched = age(frame, (last[0], self._last_posted_client_t))
+            request = self._request(turn, [frame], table, watched)
+            self._early = Early(request, self._ask(request), self.clock)
+            self.early["sent"] += 1
+            self._log("early_sent", turn=turn, frame_seq=frame.seq, request_t=request.t)
+        except Exception as exc:
+            self._failed("asking early failed", "early_error", exc)
+
+    def _may_show(self, frame: Frame) -> bool:
+        held = self.frames_held is not None and self.frames_held() is not None
+        return not (held or self._stopping()) and (self.frame_ready is None or self.frame_ready(frame))
+
+    def _not_the_one(self, early: Request, now: Request) -> str:
+        """Why `early` is not what goes out `now`, "" when it is. Two things may
+        differ, they are not known early: how long the screen was watched, and
+        the notes on what it did in that time (_left_out)."""
+        if not self._may_show(early.frame):
+            return "held"
+        a, b = early.frame, now.frame
+        if not same_view(a, b) or [i.meta.get("piece") for i in early.images] != [
+            i.meta.get("piece") for i in now.images
+        ]:
+            return "picture"
+        if not all(a.same_picture(b) or a.jpeg == b.jpeg for a, b in zip(early.images, now.images, strict=True)):
+            return "picture"
+        if early.messages[:-1] != now.messages[:-1]:
+            return "conversation"
+        for name in {**early.parts, **now.parts}:
+            if name not in ("changed", "feedback") and early.parts.get(name) != now.parts.get(name):
+                return name
+        left_out = self._left_out(early, now)
+        known = [note for note in now.feedback if note not in left_out]
+        if known != early.feedback or not all(n == STILL_CHANGING or n.startswith(NOTHING_CHANGED) for n in left_out):
+            return "feedback"
+        return ""
+
+    @staticmethod
+    def _left_out(early: Request, now: Request) -> list[str]:
+        return [note for note in now.feedback if note not in early.feedback]
+
+    def _keep_early(self, early: Early, now: Request) -> Request:
+        """The early request is the one. Its lines run on the newest picture and
+        table, which show the same."""
+        saved = 1000 * (min(early.first_t or now.t, now.t) - early.request.t)
+        self.early["kept"] += 1
+        self.early["saved_ms"] += saved
+        left_out = self._left_out(early.request, now)
+        self._log("early_kept", turn=now.turn, saved_ms=round(saved, 1), left_out=left_out)
+        return replace(early.request, frame=now.frame, table=now.table)
+
+    async def _drop_early(self, why: str) -> None:
+        """Forget the early request. Nothing of its reply was read."""
+        early, self._early = self._early, None
+        if early is None:
+            return
+        self.early["dropped"] += 1
+        self._log(
+            "early_dropped",
+            turn=early.request.turn,
+            why=why,
+            after_ms=round(1000 * (self.clock.now() - early.request.t), 1),
+            replied=early.first_t is not None,
+            usage="unknown",  # the vendor may bill it all the same
+        )
+
+        def ended(_: asyncio.Task) -> None:
+            if early.error is not None:
+                self._failed("a dropped request failed", "early_error", early.error)
+
+        early.task.add_done_callback(ended)
+        await early.close()
+
+    async def _settle_and_ask(self, turn: int) -> None:
+        """_settle, with the request of turn `turn` sent as early as possible."""
+        if self._last_line is None or self._awaited is None:
+            return await self._settle()  # it takes the first picture: nothing to win
+        ask = asyncio.create_task(self._ask_early(turn, self._last_line, self._awaited[0]))
+        try:
+            await self._settle()
+        finally:
+            ask.cancel()
+            await asyncio.gather(ask, return_exceptions=True)
+
+    async def _turn(self, turn: int) -> tuple[int, bool]:
+        """Run one planner turn. Returns (#commands, stopped_early)."""
+        frames = self.ring.latest(self.cfg.frames_per_turn)
+        for f in frames:
+            f.keep_picture()
+        frames[-1], table = await self._with_table(frames[-1])
+        # Regenerate zoom labels only if the retry still sees the same frame.
+        retry, self._retry_zoom = self._retry_zoom, None
+        if retry is not None and frames[-1] is retry[0]:
+            self.extra_images = retry[1]
+        request = self._request(turn, frames, table, self._watched)
+        early, why = self._early, ""
+        if early and (why := self._not_the_one(early.request, request)):
+            early = None  # forgotten below: nothing may wait before _send
+        elif early:
+            self._early = None
+        frame = request.frame if early is None else early.request.frame
+        obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
+        if early:
+            request = self._keep_early(early, request)
+        frame, talk = request.frame, request.talk
+        self._send(request, obs_t)
+        await self._drop_early(why)
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
@@ -1473,7 +1674,7 @@ class Brain:
                     self._watchers.append(w)
 
         disp_task = asyncio.create_task(dispatcher())
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        stream = early.reply() if early else self._ask(request)
         stop_task = asyncio.create_task(self._stop_watch())
         line_start: float | None = None
         stopped = False
@@ -1516,7 +1717,7 @@ class Brain:
                     index=n_cmds,
                     command=p.raw,
                     frame_t=obs_t,
-                    request_t=request_t,
+                    request_t=request.t,
                     headers_t=headers_t,
                     line_start_t=ls if ls is not None else now,
                     line_done_t=now,
@@ -1634,6 +1835,7 @@ class Brain:
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
         if talk and n_cmds and not (stopped or cut or guard.missing or getattr(pt, "truncated", False)):
+            asked = Message("user", request.messages[-1].content, tuple(request.images))
             talk.add(asked, "".join(text_parts))
             self._talk = talk
         # App-response watchers keep running into the next turn: they only
@@ -1671,18 +1873,17 @@ class Brain:
             return
         if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
             self.feedback.append(
-                f"No visible screen change after {cmd.as_written}{watched}. "
+                f"{NOTHING_CHANGED} {cmd.as_written}{watched}. "
                 "In web browsers or background mode, Return may not submit the form: "
                 "try clicking the Search or Submit button or focusing the field first."
             )
         elif cmd.verb in ("click", "double", "el_press"):
             self.feedback.append(
-                f"No visible screen change after {cmd.as_written}{watched}. "
-                "Verify the target position or try a different control."
+                f"{NOTHING_CHANGED} {cmd.as_written}{watched}. Verify the target position or try a different control."
             )
         elif cmd.verb == "open" and watched and not self.cfg.background:  # that has BACKGROUND_OPENED
             self.feedback.append(
-                f"No visible screen change after {cmd.as_written}{watched}. Do not open it again yet: wait and look."
+                f"{NOTHING_CHANGED} {cmd.as_written}{watched}. Do not open it again yet: wait and look."
             )
 
     def _await_answer(self, cmd: Command, posted: PostedAt, ran: bool) -> None:
@@ -1839,10 +2040,13 @@ class Brain:
                 for w in self._watchers:
                     w.cancel()
                 self._watchers = []
+                if self._early:
+                    self._early.task.cancel()  # letting go can take seconds
                 await self._let_go_bounded("run ended with an error or a cancel")
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+                await self._drop_early("the run ended")
                 raise
 
     def acting(self):
@@ -1870,10 +2074,15 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         turn = 0
+        ask_early = self.cfg.ask_early and self.cfg.frames_settle and self.cfg.frames_per_turn == 1
+        if getattr(self.provider, "persist_resumption", False):
+            ask_early = False  # Gemini Live goes on from a dropped reply: its session has it
         self._retry_zoom = self._talk = None
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
         while turn < self.cfg.max_turns:
+            if self._early and not self._may_show(self._early.request.frame):
+                await self._drop_early("held or stopped")
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
@@ -1998,7 +2207,11 @@ class Brain:
             if self._turn_actions and self._turn_actions == self._prev_actions:
                 self.feedback.append("This turn ran the same action lines as the turn before.")
             # Let the screen react before the next observation.
-            await self._settle()
+            if ask_early and turn < self.cfg.max_turns:
+                await self._settle_and_ask(turn + 1)
+            else:
+                await self._settle()
+        await self._drop_early("the run ended")
         if self.killswitch.stopped and result.status in ("max_turns", "error"):
             # Esc twice while a frame, the model or the last turn's screen was
             # waited for. What that broke was printed and logged.
@@ -2033,6 +2246,7 @@ class Brain:
             turns=turn,
             commands=result.commands,
             error=result.error,
+            **({"ask_early": self.early} if ask_early else {}),
         )
         return result
 

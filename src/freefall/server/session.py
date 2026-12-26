@@ -293,6 +293,7 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        self.told_not_early = False  # the log has why ask_early is off
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -1016,6 +1017,9 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sync_held(sink.held, self.state.get("held", []))
         guide = self.mode == "guide"
+        if cfg.ask_early and cfg.send_only_new and not self.told_not_early:
+            self.told_not_early = True
+            log("ask_early does nothing while send_only_new is set")
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=None,
@@ -1051,6 +1055,7 @@ class Session:
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
                 frames_settle="frames.settle" in self.capabilities and not self.local,
+                ask_early=cfg.ask_early and not cfg.send_only_new,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
