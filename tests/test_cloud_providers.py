@@ -840,7 +840,7 @@ def test_google_service_account_signs_its_own_request(monkeypatch, tmp_path):
     pem = key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     ).decode()
-    who = "robot@my-project.iam.gserviceaccount.example"
+    who = "robot@example.com"
     adc(
         monkeypatch,
         tmp_path,

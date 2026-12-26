@@ -61,9 +61,11 @@ def appdir(tmp_path):
     return tmp_path
 
 
-@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+# By name: Windows, which skips this file, has no SIGHUP to load it with.
+@pytest.mark.parametrize("name", ["SIGHUP", "SIGINT", "SIGTERM"])
 @pytest.mark.parametrize("startup", [False, True])
-def test_apprun_stops_its_children_on_signal(appdir, signum, startup):
+def test_apprun_stops_its_children_on_signal(appdir, name, startup):
+    signum = getattr(signal, name)
     env = {**os.environ, "TEST_APPDIR": str(appdir)}
     if startup:
         env["TEST_STARTUP"] = "1"

@@ -81,7 +81,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           python -m pip install --disable-pip-version-check -e ".[dev]"
-          python -m pytest -p no:cacheprovider
+          python scripts/ci/say_failures.py python -m pytest -p no:cacheprovider
 
   rust:
     name: rust-${{ matrix.name }}
@@ -120,7 +120,7 @@ jobs:
           # The end to end step below needs it too.
           echo "FREEFALL_PYTHON=$FREEFALL_PYTHON" >> "$GITHUB_ENV"
           rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
-          rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml
+          python scripts/ci/say_failures.py rustup run "$RUST_TOOLCHAIN" cargo test --locked --no-fail-fast --manifest-path clients/Cargo.toml
       - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
         if: runner.os == 'Windows'
         env:
@@ -134,7 +134,7 @@ jobs:
           [ -n "$tests" ] || { echo "no e2e tests listed"; exit 1; }
           for t in $tests; do
             echo "== $t"
-            e2e --exact "$t" --test-threads=1 --nocapture
+            python scripts/ci/say_failures.py rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- --exact "$t" --test-threads=1 --nocapture
           done
 
   # The Linux client's real backends against a virtual display, and the

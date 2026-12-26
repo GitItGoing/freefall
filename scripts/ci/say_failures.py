@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Run a test command, and when it fails also say what failed as a GitHub note.
+
+    python scripts/ci/say_failures.py cargo test --no-fail-fast
+
+GitHub shows a job's log only to people who are signed in; a note on the run
+can be read by anyone. The output and the exit code stay the command's own.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+
+# pytest's error lines and summary, a Rust panic, a failed Rust test, a compiler error.
+SAYS = re.compile(r"^(E  |FAILED |ERROR |error|test .* FAILED$|    \S+$)|panicked at|Fatal|Timeout")
+AFTER = 4  # lines after a panic: its message
+LIMIT = 12_000  # characters, from the end
+
+
+def failures(text: str) -> str:
+    keep, left = [], 0
+    for line in text.splitlines():
+        if "panicked at" in line:
+            left = AFTER + 1
+        if left or SAYS.search(line):
+            keep.append(line.rstrip())
+        left = max(0, left - 1)
+    return ("\n".join(keep) or text.rstrip())[-LIMIT:]
+
+
+def note(title: str, text: str) -> str:
+    for a, b in (("%", "%25"), ("\r", ""), ("\n", "%0A")):
+        text = text.replace(a, b)
+    return f"::error title={title}::{text}"
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    run = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    seen = []
+    for line in run.stdout:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+        seen.append(line)
+    code = run.wait()
+    if code:
+        said = note("failed", failures(b"".join(seen).decode("utf-8", "replace")))
+        sys.stdout.buffer.write(said.encode() + b"\n")
+        sys.stdout.buffer.flush()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
