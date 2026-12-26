@@ -1629,15 +1629,18 @@ class Brain:
         if retry is not None and frames[-1] is retry[0]:
             self.extra_images = retry[1]
         request = self._request(turn, frames, table, self._watched)
-        if self._early and (why := self._not_the_one(self._early.request, request)):
-            await self._drop_early(why)
-        early, self._early = self._early, None
+        early, why = self._early, ""
+        if early and (why := self._not_the_one(early.request, request)):
+            early = None  # forgotten below: nothing may wait before _send
+        elif early:
+            self._early = None
         frame = request.frame if early is None else early.request.frame
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
         if early:
             request = self._keep_early(early, request)
         frame, talk = request.frame, request.talk
         self._send(request, obs_t)
+        await self._drop_early(why)
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
@@ -2025,6 +2028,8 @@ class Brain:
                 for w in self._watchers:
                     w.cancel()
                 self._watchers = []
+                if self._early:
+                    self._early.task.cancel()  # letting go can take seconds
                 await self._let_go_bounded("run ended with an error or a cancel")
                 released = self.executor.release_all()
                 if released:
@@ -2058,6 +2063,8 @@ class Brain:
         result = RunResult("max_turns")
         turn = 0
         ask_early = self.cfg.ask_early and self.cfg.frames_settle and self.cfg.frames_per_turn == 1
+        if getattr(self.provider, "persist_resumption", False):
+            ask_early = False  # Gemini Live goes on from a dropped reply: its session has it
         self._retry_zoom = self._talk = None
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip

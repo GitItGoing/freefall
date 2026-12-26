@@ -43,6 +43,9 @@ LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepali
 # After a reply's last event: how long the rest of the body may take to end
 # before its connection is given up (_read_rest).
 REST_S = 1.0
+# How long a server may take to answer the HEAD request of a spare connection. One
+# that never does must not hold one more connection after every step.
+SPARE_S = 5.0
 
 
 class _Dropped(httpcore.ReadError):
@@ -82,6 +85,8 @@ class _Client(httpx.AsyncClient):
     Never after the first byte of an answer. The same failure on a new
     connection, and every timeout, is the caller's."""
 
+    spare: asyncio.Task | None = None  # opens a second connection (_open_spare)
+
     async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         while True:
             try:
@@ -102,7 +107,7 @@ class _Client(httpx.AsyncClient):
 # the loop that first used it (its pool holds loop-owned sockets and locks),
 # so a client from a finished loop must never be handed to the next one: the
 # CLI runs several asyncio.run() blocks in one process.
-_clients: dict[str, tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
+_clients: dict[str, tuple[asyncio.AbstractEventLoop, _Client]] = {}
 
 
 def _origin(url: str) -> str:
@@ -111,7 +116,7 @@ def _origin(url: str) -> str:
     return f"{target.scheme}://{target.netloc.decode('ascii')}"
 
 
-def client(base_url: str = "") -> httpx.AsyncClient:
+def client(base_url: str = "") -> _Client:
     """One pooled client per base URL and event loop so connections are reused."""
     loop = asyncio.get_running_loop()
     entry = _clients.get(base_url)
@@ -222,10 +227,11 @@ async def _open_spare(c: httpx.AsyncClient, url: str) -> None:
     """Have a second open connection to this server, beside the one in use: the
     question goes out on the one kept from before, or opens one."""
     try:
-        await c.head(f"{_origin(url)}/")
-    except httpx.HTTPError as exc:
+        await c.head(f"{_origin(url)}/", timeout=SPARE_S)
+    except Exception as exc:
         # The next request opens one itself.
-        log.info("no spare connection to %s (%r)", httpx.URL(url).host, exc)
+        known = isinstance(exc, httpx.HTTPError)
+        log.info("no spare connection to %s (%r)", httpx.URL(url).host, exc, exc_info=not known)
 
 
 @asynccontextmanager
@@ -241,9 +247,9 @@ async def open_stream(
     c = client(base_url or _origin(url))
     raw = isinstance(payload, bytes)
     request = {"headers": headers, "content": payload} if raw else json_body(headers, payload)
-    if spare_connection.get():
+    if spare_connection.get() and (c.spare is None or c.spare.done()):
         # Starts once the request below has its connection.
-        task = asyncio.create_task(_open_spare(c, url))
+        c.spare = task = asyncio.create_task(_open_spare(c, url))
         _rest.add(task)
         task.add_done_callback(_rest.discard)
     resp = await c.send(c.build_request("POST", url, **request), stream=True)

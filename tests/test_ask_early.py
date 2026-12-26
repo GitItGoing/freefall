@@ -21,7 +21,9 @@ from freefall.capture.gate import encode_jpeg
 from freefall.capture.ring import FrameRing
 from freefall.config import Config, load_config
 from freefall.elements import ElementStore, parse_table
+from freefall.providers import _http
 from freefall.providers.base import ProviderError, StreamTiming
+from freefall.providers.gemini_live import GeminiLiveProvider
 from freefall.server.session import Session
 from freefall.types import Frame
 from test_brain import DISPLAY, make
@@ -420,6 +422,57 @@ def test_a_cancelled_run_closes_the_early_request():
     assert run.ran == ["click 10 10"]
 
 
+def test_a_cancelled_run_stops_the_request_before_it_lets_go_of_the_mouse():
+    """Letting go waits for the client, up to seconds: the model does not work on."""
+    run = Run([CLICK, DONE], settles_at(30))
+    seen = []
+
+    async def let_go(why):
+        await asyncio.sleep(0.05)
+        seen.append(early.task.done())
+
+    async def go():
+        nonlocal early
+        job = asyncio.create_task(run.go())
+        while run.brain._early is None:
+            await asyncio.sleep(0.001)
+        early = run.brain._early
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+
+    early = None
+    run.model.first_s = 0.0
+    stream = run.model.stream
+
+    async def slow_from_the_second_on(messages, **kw):
+        run.model.first_s = 5.0 if run.model.asked else 0.0
+        async for chunk in stream(messages, **kw):
+            yield chunk
+
+    run.model.stream = slow_from_the_second_on
+    run.brain._let_go_before_exit = let_go
+    asyncio.run(go())
+    assert seen == [True]
+
+
+def test_what_is_said_while_a_request_is_dropped_is_not_lost():
+    """The next request is made by then: it goes out with the one after it."""
+    run = Run([CLICK, ["click 666 66\n", "click 20 20\n"], DONE], drops)
+    drop = run.brain._drop_early
+
+    async def dropping(why):
+        if run.brain._early and not run.brain.transcript:
+            run.brain.task_from_partial = True
+            run.brain.add_utterance("and the second thing")
+        await drop(why)
+
+    run.brain._drop_early = dropping
+    run()
+    assert run.counts["dropped"] == 2 and run.result.status == "done"
+    assert "full request: 'and the second thing'" in str(run.model.bodies(3)[-1])
+
+
 # ------------------------------------------------------- errors, no answer
 def test_an_early_request_that_fails_is_tried_again_like_any_other():
     replies = [CLICK, [ProviderError("busy", status=503), DONE]]
@@ -562,6 +615,61 @@ def test_a_server_without_a_second_connection_loses_nothing(monkeypatch, caplog)
     assert "no spare connection to 127.0.0.1" in caplog.text
 
 
+def test_a_server_that_never_answers_the_spare_keeps_one_at_most(monkeypatch, caplog):
+    """Else every step would leave one more connection open, up to the limit of
+    the pool, and then no request goes out."""
+    lines = [CLICK, "click 20 20\n", "click 30 30\n", DONE]
+
+    async def go():
+        run = Run(lines, drops)
+        async with serving(answers("anthropic", lines, 0.2)) as server:
+            never = asyncio.Event()
+
+            async def silent(reader, writer, handle=server.handle):
+                head = await reader.readuntil(b"\r\n\r\n")
+                if head.startswith(b"HEAD"):
+                    server.spares.append((0, head))
+                    await never.wait()
+                    return writer.close()
+                again = asyncio.StreamReader()
+                again.feed_data(head)
+
+                async def copy():
+                    while data := await reader.read(1 << 16):
+                        again.feed_data(data)
+                    again.feed_eof()
+
+                await asyncio.gather(copy(), handle(again, writer))
+
+            listener = await asyncio.start_server(silent, "127.0.0.1", 0)
+            url = "http://127.0.0.1:%d" % listener.sockets[0].getsockname()[1]
+            run.brain.provider = planner("anthropic", url, monkeypatch)
+            assert (await run.go()).status == "done"
+            during = len(server.spares)
+            await asyncio.sleep(0.3)
+            assert not _http._rest, "given up"
+            never.set()
+            listener.close()
+            return run, during
+
+    monkeypatch.setattr(_http, "SPARE_S", 1.0)
+    with caplog.at_level(logging.INFO):
+        run, spares = asyncio.run(go())
+    assert run.counts["dropped"] == 3 and spares == 1
+    assert "no spare connection to 127.0.0.1 (ReadTimeout" in caplog.text
+
+
+def test_an_unexpected_error_of_the_spare_is_logged_with_its_traceback(caplog):
+    async def go():
+        c = _http._Client()
+        await c.aclose()
+        await _http._open_spare(c, "http://127.0.0.1:9/v1")
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(go())
+    assert "has been closed" in caplog.text and "Traceback" in caplog.text
+
+
 # -------------------------------------------------------------- where it is off
 @pytest.mark.parametrize(
     "off", [{"ask_early": False}, {"frames_settle": False}, {"frames_per_turn": 2}], ids=lambda c: next(iter(c))
@@ -571,6 +679,17 @@ def test_nothing_changes_where_it_is_off(off):
     run = Run([CLICK, DONE], settles_at(30), **off)()
     assert run.result.status == "done" and len(run.model.asked) == 2
     assert not [t for t, _ in run.log.rows if t.startswith("early")] and "ask_early" not in run.log.of("run_done")[0]
+
+
+def test_a_model_that_goes_on_from_the_last_reply_is_asked_once():
+    """Gemini Live keeps the conversation in its session: the next request would
+    go on from a reply that was dropped."""
+    assert GeminiLiveProvider(api_key="k").persist_resumption
+    for keeps, sent in [(True, 0), (False, 1)]:
+        run = Run([CLICK, DONE], drops)
+        run.model.persist_resumption = keeps
+        assert run().result.status == "done" and run.counts["sent"] == sent
+        assert ("ask_early" in run.log.of("run_done")[0]) == (sent > 0)
 
 
 @pytest.mark.parametrize("line", ["move 10 10\n", "wait 1\n"])
