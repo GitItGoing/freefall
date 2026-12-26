@@ -408,9 +408,6 @@ const SLOW: Duration = Duration::from_secs(1);
 /// capture that takes longer still leaves a `PAUSE` for commands.
 const QUICK: Duration = Duration::from_millis(40);
 const PAUSE: Duration = Duration::from_millis(10);
-/// How often it is asked whether an app has drawn its answer to an action. A
-/// command from the brain is served at once meanwhile.
-const LOOK: Duration = Duration::from_millis(2);
 /// How long the pictures come quickly after an action that changes nothing, and
 /// after the first change: a little longer than the brain waits (answer_limit in
 /// brain/loop.py, CHANGING_S and TYPED_S in capture/ring.py).
@@ -429,10 +426,8 @@ struct Pace {
     began: Duration,
     taken: Duration,
     acted: Duration,
-    /// The first one after an action is due then, or as soon as something is
-    /// drawn after it.
+    /// The first one after an action is due then.
     first: Duration,
-    until_drawn: bool,
     /// Characters typed, by lines less than a second apart (as the brain counts).
     typed: usize,
     /// Quick pictures until one was started after that.
@@ -441,25 +436,16 @@ struct Pace {
 }
 
 impl Pace {
-    /// `still`: the action is over and nothing was drawn yet, so that what is
-    /// drawn from now on is new. Else, or when that is not known, the first
-    /// picture comes at its time: the app may be in the middle of drawing.
-    fn acted(&mut self, now: Duration, first: Duration, typed: usize, still: bool) {
+    fn acted(&mut self, now: Duration, first: Duration, typed: usize) {
         let on = now < self.acted + SLOW;
         self.typed = typed + if on { self.typed } else { 0 };
-        (self.acted, self.first, self.until_drawn) = (now, now + first, still);
+        (self.acted, self.first) = (now, now + first);
         self.until = Some(now + ANSWER);
         self.changed = false;
     }
 
     fn quick(&self) -> bool {
         self.until.is_some()
-    }
-
-    /// The next picture is the first after an action, and need not wait for its
-    /// time once something is drawn.
-    fn until_drawn(&self) -> bool {
-        self.until_drawn && self.quick() && self.began < self.acted
     }
 
     fn due(&self) -> Duration {
@@ -504,7 +490,7 @@ fn wait_for_task<T: Transport>(
     let mut pace = Pace::default();
     if !c.sent_a_picture() {
         // An app just bound for Private mode may first have to draw itself anew.
-        pace.acted(Duration::ZERO, QUICK, 0, false);
+        pace.acted(Duration::ZERO, QUICK, 0);
     }
     // Time a question was open is the user's, not the task's.
     let mut asked = Duration::ZERO;
@@ -523,12 +509,7 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let look = if pace.until_drawn() {
-            LOOK
-        } else {
-            Duration::from_millis(100)
-        };
-        let wait = pace.due().saturating_sub(now).min(look);
+        let wait = pace.due().saturating_sub(now).min(Duration::from_millis(100));
         let event = c.pump(remaining.min(wait))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
@@ -551,9 +532,9 @@ fn wait_for_task<T: Transport>(
             break;
         }
         if let Some((first, typed)) = c.take_acted() {
-            pace.acted(now, first, typed, c.drawn() == Some(false));
+            pace.acted(now, first, typed);
         }
-        if now >= pace.due() || pace.until_drawn() && c.drawn() == Some(true) {
+        if now >= pace.due() {
             let taken = if pace.quick() {
                 c.capture_quick()
             } else {
@@ -1000,7 +981,7 @@ mod tests {
         // The last slow picture was just before the action.
         let (mut pace, mut at) = (Pace::default(), Vec::new());
         pace.took(ms(990), ms(995), Some(false));
-        pace.acted(ms(1000), ms(30), 0, false);
+        pace.acted(ms(1000), ms(30), 0);
         while pace.due() < ms(3600) {
             let t = pace.due().as_millis() as u64 - 1000;
             at.push(t);
@@ -1023,8 +1004,8 @@ mod tests {
         // After long typing a busy app may draw for longer.
         let ms = Duration::from_millis;
         let mut pace = Pace::default();
-        pace.acted(ms(1000), ms(30), 100, false);
-        pace.acted(ms(1010), ms(30), 0, false); // Return
+        pace.acted(ms(1000), ms(30), 100);
+        pace.acted(ms(1010), ms(30), 0); // Return
         pace.took(ms(1040), ms(1050), Some(true));
         pace.took(ms(1690), ms(1695), Some(true));
         assert!(pace.quick());
@@ -1050,82 +1031,18 @@ mod tests {
     fn a_later_action_starts_over_and_puts_the_next_picture_off() {
         let ms = Duration::from_millis;
         let mut pace = Pace::default();
-        pace.acted(ms(5000), ms(30), 0, false);
+        pace.acted(ms(5000), ms(30), 0);
         assert_eq!(pace.due(), ms(5030), "however long ago the last picture was");
-        pace.acted(ms(5025), ms(30), 0, false);
+        pace.acted(ms(5025), ms(30), 0);
         assert_eq!(pace.due(), ms(5055));
         pace.took(ms(5055), ms(5080), Some(true));
-        pace.acted(ms(5200), ms(30), 0, false);
+        pace.acted(ms(5200), ms(30), 0);
         pace.took(ms(5590), ms(5600), Some(false));
         assert!(pace.quick(), "what came before the second action does not count");
         pace.took(ms(5630), ms(5640), Some(false));
         assert!(!pace.quick());
-        pace.acted(ms(5645), Duration::ZERO, 0, false);
+        pace.acted(ms(5645), Duration::ZERO, 0);
         assert_eq!(pace.due(), ms(5645), "after a `wait` at once");
-    }
-
-    #[test]
-    fn the_first_picture_comes_as_soon_as_the_app_has_drawn() {
-        use crate::protocol::{encode, ev};
-        use crate::transport::{Incoming, mem_pair};
-        use serde_json::json;
-
-        // When the first picture after a click was taken, in ms, and how many
-        // came in 0.2 s. `draws`: what the screen says that long after it.
-        let run = |draws: fn(u128) -> Option<bool>| {
-            let (transport, mut brain) = mem_pair();
-            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
-            let mut cfg = ClientConfig::new("test");
-            cfg.mode = Mode::Background;
-            cfg.scope = CaptureScope::Private {
-                display: 1,
-                binding: FAKE_TARGET,
-                name: "Fixture".into(),
-            };
-            let mut c = Client::new(cfg, transport, backends);
-            let mut say = |kind, id, data: serde_json::Value| {
-                brain.send_text(encode(kind, Some("s_1"), 0.0, id, &data)).unwrap();
-            };
-            say(ev::SESSION_CREATED, 1, json!({"session": "s_1", "brain": "test"}));
-            c.start(Duration::from_secs(1)).unwrap();
-            c.capture_once().unwrap();
-            let click = json!({"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "background"});
-            say(ev::COMMANDS, 2, json!({ "cmds": [click] }));
-            let (start, mut clicked) = (Instant::now(), None);
-            let grabs = h.grabs.clone();
-            let _ = wait_for_task(&mut c, Duration::from_millis(200), || {
-                if !h.posted.borrow().is_empty() {
-                    let at = *clicked.get_or_insert_with(Instant::now);
-                    if *grabs.borrow() < 2 {
-                        *h.drawn.borrow_mut() = draws(at.elapsed().as_millis());
-                    }
-                }
-                start.elapsed()
-            });
-            let (mut at, mut taken) = (0.0, Vec::new());
-            while let Ok(Some(m)) = brain.recv(Duration::from_millis(1)) {
-                let Incoming::Text(t) = m else { continue };
-                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
-                if v["type"] == ev::COMMAND_RESULTS {
-                    at = v["data"]["results"][0]["at"].as_f64().unwrap();
-                } else if v["type"] == ev::FRAME_META {
-                    taken.push(v["data"]["captured"].as_f64().unwrap());
-                }
-            }
-            taken.retain(|t| *t > at);
-            (((taken[0] - at) * 1e3).round() as u64, taken.len())
-        };
-        let (first, n) = run(|ms| Some(ms >= 10));
-        assert!((10..25).contains(&first), "{first}");
-        assert!(n <= 6, "one early picture, the next 40 ms later: {n}");
-        // Nothing drawn, or not known: when most apps have drawn.
-        for draws in [|_| Some(false), |_| None] {
-            let (first, _) = run(draws);
-            assert!((30..60).contains(&first), "{first}");
-        }
-        // Drawn while the action was still going on: that may be the half of it.
-        let (first, _) = run(|_| Some(true));
-        assert!((30..60).contains(&first), "{first}");
     }
 
     #[test]

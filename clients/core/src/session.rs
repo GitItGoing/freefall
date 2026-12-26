@@ -412,11 +412,6 @@ impl<T: Transport> Client<T> {
         self.acted.take()
     }
 
-    /// Whether anything was drawn since the last picture. None: not known.
-    pub fn drawn(&mut self) -> Option<bool> {
-        self.b.capture.drawn(Duration::ZERO)
-    }
-
     pub fn sent_a_picture(&self) -> bool {
         self.seq > 0
     }
@@ -448,7 +443,7 @@ impl<T: Transport> Client<T> {
     /// picture (a clock that ticked while the model was thinking) goes out:
     /// the first picture after the action would show it as if the action had.
     fn capture_before(&mut self) -> Result<(), String> {
-        if self.drawn() == Some(false) {
+        if self.b.capture.drawn(Duration::ZERO) == Some(false) {
             return Ok(());
         }
         // Its elements are not read: the list of the next picture would wait
