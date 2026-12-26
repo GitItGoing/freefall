@@ -33,10 +33,11 @@ use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
 use x11rb::connection::Connection as _;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, ImageFormat, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    PropMode, Window, WindowClass,
+    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, ImageFormat, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    PropMode, Rectangle, Window, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -356,6 +357,56 @@ fn a_connection_without_file_handles_still_gives_pictures(plan: &CapturePlan) {
     assert_eq!((near.shares_memory(), far.shares_memory()), (true, false));
 }
 
+/// `Capture::drawn` looks at the screen, but a Private frame is read from the
+/// target's own pixmaps: what it draws behind another window counts too.
+fn drawing_behind_another_window_is_noticed(target: TargetBinding) {
+    let mut c = X11Capture::new(X11::connect().unwrap(), Some(target)).unwrap();
+    wait_for("a private frame", || private_canvas(&mut c, target).is_some());
+    let app = X11::connect().unwrap().list();
+    let app = app.iter().find(|w| w.pid == Some(target.pid) && w.viewable).unwrap();
+    let desk = Desk::new();
+    let [l, t, w, h] = app.rect;
+    let cover = desk.open(desk.root, [l - 5, t - 5, w + 10, h + 10], true, "");
+    // A compositor that does not paint what nobody sees: nothing is drawn on
+    // the screen for a window that is covered.
+    let manual = Redirect::MANUAL;
+    desk.conn.composite_query_version(0, 4).unwrap().reply().unwrap();
+    let redirected = desk.conn.composite_redirect_subwindows(desk.root, manual).unwrap();
+    redirected.check().unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let look = |c: &mut X11Capture| {
+        let plan = plan_capture(&scope, c.display_bounds(1).unwrap(), &c.windows()).unwrap();
+        c.grab_pixels(1, &plan).unwrap().unwrap().0
+    };
+    assert_eq!(c.drawn(Duration::ZERO), Some(true), "not known yet: look");
+    wait_for("a still screen", || {
+        look(&mut c);
+        c.drawn(Duration::from_millis(40)) == Some(false)
+    });
+    let before = look(&mut c);
+    let blue = desk.conn.generate_id().unwrap();
+    let paint = CreateGCAux::new().foreground(0x0000ff);
+    desk.conn.create_gc(blue, app.id, &paint).unwrap().check().unwrap();
+    let spot = Rectangle {
+        x: 5,
+        y: 5,
+        width: 40,
+        height: 40,
+    };
+    let filled = desk.conn.poly_fill_rectangle(app.id, blue, &[spot]).unwrap();
+    filled.check().unwrap();
+    let said = c.drawn(Duration::from_millis(200));
+    assert!(before != look(&mut c), "the frame shows it");
+    assert_ne!(said, Some(false), "and it was said");
+    let undone = desk.conn.composite_unredirect_subwindows(desk.root, manual).unwrap();
+    undone.check().unwrap();
+    desk.close(cover);
+}
+
 /// Its own display, closed at the end.
 fn another_display(more: &[&str]) -> (Child, String) {
     let mut xvfb = Command::new("Xvfb")
@@ -549,6 +600,7 @@ fn xvfb_end_to_end() {
     });
     a_connection_without_file_handles_still_gives_pictures(&plan);
     drawing_is_noticed_at_once(&mut full, &plan);
+    drawing_behind_another_window_is_noticed(target);
     each_monitor_has_its_own_pixels(&mut full, bounds);
 
     windows_that_come_and_go_are_listed_right(target);
