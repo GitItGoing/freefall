@@ -434,8 +434,9 @@ pub fn run_with_output(
     outcome
 }
 
-/// How long one keepalive read waits while the consent question is open.
-const KEEP_ALIVE_READ: Duration = Duration::from_millis(100);
+/// How long one keepalive read waits while the consent question is open: it
+/// only takes what is there, so the answer is not held up.
+const KEEP_ALIVE_READ: Duration = Duration::from_millis(1);
 
 /// How to set the model key the brain is missing. Only a plain variable name
 /// is printed; anything else the brain reports becomes a generic name.

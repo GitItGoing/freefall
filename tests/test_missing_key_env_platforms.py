@@ -63,3 +63,12 @@ def test_a_cloud_account_without_a_sign_in_names_no_variable(monkeypatch, vendor
     user the wrong way. The task's own error says what to do."""
     monkeypatch.setattr(Config, "can_sign_in", lambda self, v: False)
     assert "missing_key_env" not in created("linux", provider=f"{vendor}:test")
+
+
+@pytest.mark.parametrize("provider", ["gemini", "nosuch:model", "", "openrouter:"])
+def test_a_provider_nobody_can_use_still_gets_its_session(monkeypatch, provider):
+    """Its own error comes with the task, as before this field."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv(KEY, raising=False)
+    assert created("linux", provider=provider)["session"]
