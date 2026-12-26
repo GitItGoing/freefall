@@ -51,9 +51,10 @@ impl Args {
     }
 }
 
-/// `--seconds` when not given; drive waits for a person's answers too.
+/// `--seconds` when not given. In drive a little longer than the brain's own
+/// limit (max_seconds in config.py), which says more when it ends a task.
 const SECONDS: u64 = 30;
-const DRIVE_SECONDS: u64 = 600;
+const DRIVE_SECONDS: u64 = 1860;
 
 /// The arguments of a client without a drive consent step: drive is refused.
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
