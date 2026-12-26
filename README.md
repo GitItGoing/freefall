@@ -62,6 +62,26 @@ make app                      # Python brain in .venv + Freefall.app, one comman
 open app/build/Freefall.app
 ```
 
+<a id="linux-from-source"></a>**Linux, from this fork.** The downloads above come from the original project and do not have this fork's Linux work, so build the AppImage yourself. On Ubuntu 24.04 (Intel, AMD or ARM):
+
+```bash
+sudo apt install git make curl file build-essential clang libpipewire-0.3-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.1
+. ~/.cargo/env
+git clone https://github.com/GitItGoing/freefall && cd freefall
+make appimage-linux
+```
+
+Then name a model, give its key and say what to do. After the first line, paste the key and press Enter: it is not shown and stays out of your shell history.
+
+```bash
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+export FREEFALL_PROVIDER=anthropic:claude-opus-5-6
+.scratch/appimage/Freefall-$(uname -m).AppImage --mode drive --text "Open the text editor and type hello"
+```
+
+It says what it will do and share, and waits for your `yes`. Keep your hands off the mouse and keyboard while it works: on X11 a click or a key ends the task, and Esc twice stops everything. On Wayland neither does: press Super+Esc, or Ctrl+Super+Esc on GNOME. The [client's README](clients/README.md#linux-client) has the rest.
+
 **First open of the DMG.** Freefall is not signed with an Apple Developer ID yet, so macOS blocks the first open:
 
 1. Drag Freefall to Applications and open it once. macOS says it cannot check it.
