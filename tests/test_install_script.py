@@ -236,6 +236,7 @@ def test_missing_release_fails(tmp_path):
 
 
 def test_linux_good_hash_installs_the_appimage(tmp_path, linux_release):
+    linux_only()
     write_sums(linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE)})
     dest = tmp_path / "bin"
     r = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")

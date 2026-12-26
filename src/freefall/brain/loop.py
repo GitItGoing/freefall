@@ -382,6 +382,7 @@ class Early:
         self.request = request
         self.first_t: float | None = None  # when the reply began
         self.error: Exception | None = None  # what ended it, or came up as it was closed
+        self.unread: Callable[[Exception], None] = lambda exc: None  # told an error that nobody read from reply()
         self._clock = clock
         self._reply: asyncio.Queue[str | None] = asyncio.Queue()
         self.task = asyncio.create_task(self._read(stream))
@@ -400,13 +401,17 @@ class Early:
 
     async def reply(self) -> AsyncIterator[str]:
         """What the provider's stream would have given, its error too."""
+        raised = False
         try:
             while (chunk := await self._reply.get()) is not None:
                 yield chunk
             if self.error is not None:
+                raised = True
                 raise self.error
         finally:
             await self.close()
+            if self.error is not None and not raised:
+                self.unread(self.error)  # the user stopped the run just as it failed
 
     async def close(self) -> None:
         """Stop the request. A provider ends one at once; one that does not is
@@ -1595,6 +1600,7 @@ class Brain:
         self.early["saved_ms"] += saved
         left_out = self._left_out(early.request, now)
         self._log("early_kept", turn=now.turn, saved_ms=round(saved, 1), left_out=left_out)
+        early.unread = lambda exc: self._failed("failed as it was stopped", "stopped_error", exc)
         return replace(early.request, frame=now.frame, table=now.table)
 
     async def _drop_early(self, why: str) -> None:

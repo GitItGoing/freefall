@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import time
 
 import pytest
@@ -292,9 +293,11 @@ def test_a_socket_that_stops_taking_the_request_is_an_error_not_a_hang(monkeypat
     async def go():
         there = await Deaf(["w 1\n"]).serve()
         p = set_up(SPECS["openai"], there.url, monkeypatch, tmp_path, Config(send_only_new=["openai"])).provider
-        p.socket.write_timeout = 0.3
+        p.socket.write_timeout, p.socket.timeout = 0.3, 1.0
         large = Frame(os.urandom(12_000_000), 1280, 800, 0.0)  # more than the system's buffers take
-        with pytest.raises(ProviderError, match="did not take the whole request") as e:
+        # Windows takes one write of any size at once, so there only the silence after it can end the wait.
+        says = "did not take the whole request" + ("|sent nothing for" if sys.platform == "win32" else "")
+        with pytest.raises(ProviderError, match=says) as e:
             async with asyncio.timeout(20):
                 async for _ in p.stream([Message("user", "a", (large,), cache=True)]):
                     pass

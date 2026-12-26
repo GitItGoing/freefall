@@ -1,0 +1,5 @@
+# Made-up test values, not secrets: a fake key and two example tokens in tests.
+# One line per finding (commit:file:rule:line), so anything else is still reported.
+9498ca24cb59a3acfb54d8ec38558d2fff63af54:tests/fixtures/bedrock_oracle.json:generic-api-key:20
+9498ca24cb59a3acfb54d8ec38558d2fff63af54:tests/test_openai_reasoning.py:generic-api-key:22
+9498ca24cb59a3acfb54d8ec38558d2fff63af54:tests/test_cloud_providers.py:generic-api-key:1115

@@ -744,7 +744,7 @@ def test_a_turn_stopped_at_any_moment_is_interrupted_in_codex():
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)  # over one step of the clock of Windows (16 ms)
 
         methods = [m.get("method") for m in run_memory(turn, consume)[1].sent]
         assert methods.count("turn/start") == methods.count("turn/interrupt"), (steps, methods)

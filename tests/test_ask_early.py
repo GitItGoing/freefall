@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import traceback
 from dataclasses import replace
 
@@ -16,9 +17,10 @@ import pytest
 from PIL import Image, ImageDraw
 
 from freefall.act.executor import ExecResult
-from freefall.brain.loop import NOTHING_CHANGED, STILL_CHANGING, Brain
+from freefall.brain.loop import NOTHING_CHANGED, STILL_CHANGING, Brain, Early
 from freefall.capture.gate import encode_jpeg
 from freefall.capture.ring import FrameRing
+from freefall.clock import SessionClock
 from freefall.config import Config, load_config
 from freefall.elements import ElementStore, parse_table
 from freefall.providers import _http
@@ -40,8 +42,24 @@ def page(*marks):
 
 
 OLD, A, B, C = page(), page(1), page(2), page(3, 5)
+# How far off a measured time can be, one step of the clock at each end: nothing
+# on Linux and macOS, 31 ms by the clock of Windows.
+TICKS = 2 * time.get_clock_info("monotonic").resolution
 CLICK = "click 10 10\n"
 DONE = 'done "ok"\n'
+
+
+def untimed(body):
+    """A request without the seconds measured in it ("0.12 s after your last line"):
+    two runs do not take the same time, least of all by the clock of Windows,
+    which moves in steps of 16 ms."""
+    if isinstance(body, bytes):
+        return re.sub(rb"[\d.]+ s after your last line", b"N s after your last line", body)
+    messages, images = body
+    return [
+        (role, re.sub(r"[\d.]+ s after your last line", "N s after your last line", text), *rest)
+        for role, text, *rest in messages
+    ], images
 
 
 class Model:
@@ -81,6 +99,10 @@ class Model:
 
     def bodies(self, turn):
         return [body for t, _, body in self.asked if t == turn]
+
+    def said(self, turn):
+        """The same without the seconds measured, to compare with another run."""
+        return [untimed(body) for body in self.bodies(turn)]
 
 
 class Log:
@@ -185,8 +207,8 @@ def test_an_early_request_saves_the_time_the_screen_is_watched():
     assert on.counts == {"sent": 2, "kept": 2, "dropped": 0}
     assert len(on.model.asked) == len(off.model.asked) == 3
     # Off: a picture that equals the one before it, 40 ms later.
-    assert on.waited(1) < off.waited(1) - 0.02, (on.waited(1), off.waited(1))
-    assert 20 < on.log.of("early_kept")[0]["saved_ms"] < 120
+    assert on.waited(1) < off.waited(1) - 0.02 + TICKS, (on.waited(1), off.waited(1))
+    assert 20 - 1000 * TICKS < on.log.of("early_kept")[0]["saved_ms"] < 120
     assert on.log.of("run_done")[0]["ask_early"]["saved_ms"] == pytest.approx(
         sum(k["saved_ms"] for k in on.log.of("early_kept")), abs=1
     )
@@ -211,7 +233,7 @@ def test_a_click_that_changes_nothing_is_asked_about_before_the_wait_ends():
     on, off = Run([CLICK, "click 20 20\n", DONE], look, **slow)(), Run([CLICK, DONE], look, ask_early=False, **slow)()
     assert on.counts == {"sent": 2, "kept": 2, "dropped": 0}
     kept = on.log.of("early_kept")[0]
-    assert 200 < kept["saved_ms"] < 330 and kept["saved_ms"] < 1000 * 0.35
+    assert 200 - 1000 * TICKS < kept["saved_ms"] < 330 and kept["saved_ms"] < 1000 * 0.35
     # The note on it comes too late for the model; the log has it.
     assert [n.startswith(NOTHING_CHANGED) for n in kept["left_out"]] == [True]
     assert NOTHING_CHANGED in str(off.model.bodies(2)) and NOTHING_CHANGED not in str(on.model.asked)
@@ -231,7 +253,7 @@ def test_a_kept_request_is_the_one_the_next_turns_build_on():
     on, off = Run(replies, look, first_s=0.05)(), Run(replies, look, first_s=0.05, ask_early=False)()
     assert on.counts == {"sent": 3, "kept": 3, "dropped": 0}
     for turn in (1, 2, 3, 4):
-        assert on.model.bodies(turn) == off.model.bodies(turn), turn
+        assert on.model.said(turn) == off.model.said(turn), turn
 
 
 # ----------------------------------------------------------------- dropped
@@ -255,10 +277,10 @@ def test_a_dropped_request_leaves_nothing(first_s, pictures):
     assert on.ran == off.ran == ["click 10 10", "click 20 20", 'done "ok"']
     assert not asked and not on.brain.said
     assert on.counts["dropped"] == 2 and on.counts["sent"] == 2
-    assert on.model.bodies(1) == off.model.bodies(1)
+    assert on.model.said(1) == off.model.said(1)
     for turn in (2, 3):
-        early, again = on.model.bodies(turn)
-        assert [again] == off.model.bodies(turn), "the same as without the setting"
+        early, again = on.model.said(turn)
+        assert [again] == off.model.said(turn), "the same as without the setting"
         assert early != again
     # Nothing of it is said to the model or in the log.
     assert "wrong" not in str(on.model.asked) and "wrong" not in str(on.log.rows)
@@ -287,8 +309,8 @@ def test_a_zoom_goes_out_again_with_the_request_that_replaces_it():
     replies[1] = "click 20 20\n"
     off = Run(replies, drops, first_s=0.01, ask_early=False)()
     assert on.counts["dropped"] == 2
-    early, again = on.model.bodies(2)
-    assert [again] == off.model.bodies(2)
+    early, again = on.model.said(2)
+    assert [again] == off.model.said(2)
     assert again[0][-1][1].count("Zooms from the previous turn") == early[0][-1][1].count("Zooms from") == 1
 
 
@@ -571,6 +593,30 @@ def test_a_request_that_fails_as_the_user_stops_ends_as_stopped(ask_early):
     assert "reset by peer" in str(logged) and "Traceback" in str(logged)
 
 
+@pytest.mark.parametrize("read_on", [True, False])
+def test_an_error_nobody_read_is_told_once(read_on):
+    """The run is stopped between two lines of a reply that has already failed:
+    nobody is left to read the error, so it is told in another way."""
+
+    async def fails():
+        yield "click 1 1\n"
+        raise ConnectionError("reset by peer")
+
+    async def go():
+        early, unread = Early(None, fails(), SessionClock()), []
+        early.unread = unread.append
+        reply = early.reply()
+        assert await anext(reply) == "click 1 1\n"
+        await asyncio.wait({early.task})
+        if read_on:
+            with pytest.raises(ConnectionError):
+                await anext(reply)
+        await reply.aclose()
+        return [str(e) for e in unread]
+
+    assert asyncio.run(go()) == ([] if read_on else ["reset by peer"])
+
+
 def test_an_early_request_that_fails_is_tried_again_like_any_other():
     replies = [CLICK, [ProviderError("busy", status=503), DONE]]
     on, off = Run(replies, settles_at(30))(), Run(replies, settles_at(30), ask_early=False)()
@@ -578,7 +624,7 @@ def test_an_early_request_that_fails_is_tried_again_like_any_other():
     assert len(on.model.asked) == len(off.model.asked) == 3
     assert on.counts == {"sent": 1, "kept": 1, "dropped": 0}
     assert len(on.log.of("turn_retry")) == len(off.log.of("turn_retry")) == 1
-    assert on.model.bodies(2) == off.model.bodies(2)
+    assert on.model.said(2) == off.model.said(2)
 
 
 @pytest.mark.parametrize(
@@ -672,7 +718,8 @@ def test_the_body_is_the_same_and_a_drop_costs_no_new_connection(vendor, monkeyp
     assert plain.requests == [1, 1, 1, 1] and not plain.spares
     on, server = asyncio.run(go(drops))
     assert on.ran == off.ran and on.counts == {"sent": 3, "kept": 0, "dropped": 3}
-    assert [b for i, b in enumerate(server.bodies) if i in (0, 2, 4, 6)] == plain.bodies, "byte for byte"
+    sent = [untimed(b) for i, b in enumerate(server.bodies) if i in (0, 2, 4, 6)]
+    assert sent == [untimed(b) for b in plain.bodies], "byte for byte"
     # A dropped request closes its connection; the one after it is open already.
     first, again = server.requests[1::2], server.requests[2::2]
     assert first == [1, 2, 3] and again == [2, 3, 4]
@@ -684,7 +731,7 @@ def test_the_body_is_the_same_and_a_drop_costs_no_new_connection(vendor, monkeyp
     off, plain = asyncio.run(go(look, ask_early=False))
     on, server = asyncio.run(go(look))
     assert on.counts == {"sent": 3, "kept": 3, "dropped": 0}
-    assert server.bodies == plain.bodies
+    assert [untimed(b) for b in server.bodies] == [untimed(b) for b in plain.bodies]
     assert server.opened == 2, "the spare stays for the next time"
 
 
