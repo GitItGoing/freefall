@@ -794,7 +794,7 @@ mod tests {
         let mut monitors = vec![keys];
         add_stop_file(Some(d.join(stopfile::FILE)), false, &mut stops, &mut monitors);
         let (mut c, _brain) = background_client(require_monitor(Mode::Background, joined(monitors, &stops).0).unwrap());
-        let esc = monitor::from_raw(monitor::XI_RAW_KEY_PRESS, 9, 3, &[9], &[], 0.1).unwrap();
+        let esc = monitor::from_raw(monitor::XI_RAW_KEY_PRESS, 9, 3, &[9], &[50], &[], 0.1).unwrap();
         keys_tx.send(monitor::Signal::User(esc)).unwrap();
         keys_tx.send(monitor::Signal::User(esc)).unwrap();
         assert!(stops_within(&mut c), "Esc twice");

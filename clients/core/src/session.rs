@@ -227,6 +227,8 @@ pub struct Client<T: Transport> {
     answered: Option<Instant>,
     /// A request went out and its task has not ended.
     task_active: bool,
+    /// A line runs right now.
+    running: bool,
     /// When text was typed last, and `processor_waits` then.
     typed: Option<(Instant, Duration)>,
     /// `busy` of the last picture.
@@ -282,6 +284,7 @@ impl<T: Transport> Client<T> {
             asked_on: None,
             answered: None,
             task_active: false,
+            running: false,
             typed: None,
             busy: false,
             taken_over: false,
@@ -813,6 +816,9 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            // The label of a new session says that no task runs, and often
+            // comes after the request went out.
+            BrainEvent::TaskUpdated(t) if t.state == "active" && !self.taken_over => self.task_active = true,
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -916,12 +922,14 @@ impl<T: Transport> Client<T> {
             // Taken off first: a stop seen while it is checked reports the
             // rest of the queue, and this one reports itself.
             self.queue.pop_front();
+            self.running = true;
             let result = self.execute(&c);
             if !result.ok {
                 // The user may have broken it off: the brain hears of a stop
                 // or a takeover before the line that failed because of it.
                 self.poll_user()?;
             }
+            self.running = false;
             self.finished.push(result);
         }
         self.send_results()
@@ -1221,18 +1229,21 @@ impl<T: Transport> Client<T> {
     /// flight or the agent holds a key or button, and not in background or
     /// guide mode (the user keeps working elsewhere there). In drive a key, a
     /// click or a scroll takes over for as long as the task runs: between two
-    /// commands the agent decides on a screen the user is changing. Answering
+    /// commands the agent decides on a screen the user is changing. Shift, Ctrl,
+    /// Alt or Super alone changes nothing there: if it is still down at the next
+    /// line, the input backend refuses that one and the model hears why. Answering
     /// a question is no takeover. Esc twice applies in every mode. Both let go
     /// of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide) && self.asking.is_none();
         let moved = e.kind == UserEventKind::MouseMove;
         let answered = moved && self.answered.is_some_and(|t| t.elapsed() < ANSWER_GRACE);
+        let alone = e.kind == UserEventKind::ModifierDown && !self.running;
         let busy = interrupts
             && !answered
-            && (!self.queue.is_empty()
+            && ((!self.queue.is_empty() && !alone)
                 || !self.b.input.held().is_empty()
-                || (self.cfg.mode == Mode::Drive && self.task_active && !moved));
+                || (self.cfg.mode == Mode::Drive && self.task_active && !moved && !alone));
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),

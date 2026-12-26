@@ -1531,7 +1531,10 @@ pub fn start_monitor(tx: monitor::SignalTx, posted: Posted) -> Result<(), String
     if (v.major_version, v.minor_version) < (2, 0) {
         return Err("the X server lacks XInput 2".into());
     }
-    let escape: Vec<u32> = x.key_map()?.codes(keysyms::ESCAPE).into_iter().map(u32::from).collect();
+    let map = x.key_map()?;
+    let codes = |sym: u32| map.codes(sym).into_iter().map(u32::from);
+    let escape: Vec<u32> = codes(keysyms::ESCAPE).collect();
+    let modifiers: Vec<u32> = keysyms::MODIFIERS.into_iter().flat_map(codes).collect();
     let devices = x
         .conn
         .xinput_xi_query_device(0u16)
@@ -1580,7 +1583,7 @@ pub fn start_monitor(tx: monitor::SignalTx, posted: Posted) -> Result<(), String
                 let ours = |kind, detail, source| xtest.contains(&source) && posted.is_ours(kind, detail);
                 if let Some((kind, detail, source)) = raw
                     && let agent = if ours(kind, detail, source) { &xtest[..] } else { &[] }
-                    && let Some(u) = monitor::from_raw(kind, detail, source, &escape, agent, t)
+                    && let Some(u) = monitor::from_raw(kind, detail, source, &escape, &modifiers, agent, t)
                     && tx.send(monitor::Signal::User(u)).is_err()
                 {
                     return; // the session ended

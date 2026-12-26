@@ -54,7 +54,11 @@ impl KillSwitch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEventKind {
-    KeyDown { escape: bool },
+    KeyDown {
+        escape: bool,
+    },
+    /// Shift, Ctrl, Alt or Super alone (Linux; Windows says KeyDown).
+    ModifierDown,
     KeyUp,
     MouseDown,
     MouseUp,
@@ -110,7 +114,10 @@ impl InputArbiter {
             return Decision::Ignore;
         }
         match e.kind {
-            UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
+            UserEventKind::KeyDown { .. }
+            | UserEventKind::ModifierDown
+            | UserEventKind::MouseDown
+            | UserEventKind::Scroll => Decision::Interrupt,
             UserEventKind::MouseMove => {
                 self.moves.retain(|t| e.t - t <= 0.25);
                 self.moves.push(e.t);
