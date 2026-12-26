@@ -53,6 +53,11 @@ pub trait Capture {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
+    /// The same windows, topmost first, to find the monitor the target is on:
+    /// also one that `windows` does not count as on screen before it is drawn.
+    fn placed_windows(&self) -> Vec<WindowInfo> {
+        self.windows()
+    }
     /// On-screen windows of password managers (`privacy::is_password_manager`),
     /// `[x, y, w, h]` in global points: `grab` blacks them out when the plan
     /// lists them. Default: none, for a backend that cannot list windows

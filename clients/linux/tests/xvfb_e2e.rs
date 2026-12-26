@@ -36,7 +36,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, ImageFormat, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    PropMode, Window, WindowClass,
+    PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -284,6 +284,21 @@ impl Desk {
             .conn
             .change_property32(PropMode::REPLACE, self.root, list, AtomEnum::WINDOW, ids);
         set.unwrap().check().unwrap();
+    }
+    /// A minimized window of the app `pid`, below all others.
+    fn minimized(&self, at: [i32; 4], pid: u32) -> Window {
+        let id = self.open(self.root, at, false, "freefall-fixture");
+        let put = |name: &str, kind: AtomEnum, value: u32| {
+            let set = self
+                .conn
+                .change_property32(PropMode::REPLACE, id, self.atom(name), kind, &[value]);
+            set.unwrap().check().unwrap();
+        };
+        put("_NET_WM_PID", AtomEnum::CARDINAL, pid);
+        put("_NET_WM_STATE", AtomEnum::ATOM, self.atom("_NET_WM_STATE_HIDDEN"));
+        let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
+        self.conn.configure_window(id, &below).unwrap().check().unwrap();
+        id
     }
 }
 
@@ -699,7 +714,8 @@ fn xvfb_end_to_end() {
     });
 
     // 7. The whole client against the real brain (fake model), Private mode,
-    //    with the app on the second of two monitors.
+    //    with the app on the second of two monitors. Another window of it was
+    //    minimized on the first one.
     if let Ok(python) = std::env::var("FREEFALL_PYTHON") {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
         let fixture = PathBuf::from(std::env::var_os("FREEFALL_FIXTURE_STATUS").unwrap());
@@ -720,6 +736,7 @@ fn xvfb_end_to_end() {
         let port = line.trim().strip_prefix("PORT ").unwrap().to_string();
         let desk = Desk::new();
         let names = [([900, 380], true), ([0, 900], false)].map(|(at, primary)| desk.monitor(at, primary));
+        let minimized = desk.minimized([950, 100, 200, 200], target.pid);
         let real = freefall_linux::real_backends(Mode::DryRun, Some("freefall-fixture")).unwrap_or_else(|err| {
             let x11 = X11::connect().unwrap().candidates(&ProcProbe);
             let atspi = DbusSource::connect().map(|mut d| d.app_names()).unwrap_or_default();
@@ -755,6 +772,7 @@ fn xvfb_end_to_end() {
         for name in names {
             desk.no_monitor(name);
         }
+        desk.close(minimized);
         assert!(out[0].starts_with("session "), "{out:?}");
         assert!(!out.iter().any(|l| l.contains("timed out")), "{out:?}");
     }

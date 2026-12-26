@@ -129,9 +129,9 @@ fn picks_private_display(platform: Option<&str>) -> bool {
 }
 
 /// The display a `--private` session starts on when there are several: the
-/// one showing most of the bound app's top window. On X11 no window of the app
-/// counts as on screen at startup (the capture has only begun to watch it being
-/// drawn), so there its place decides, and display 1 when it has no window yet.
+/// one showing most of the bound app's top window (`Capture::placed_windows`).
+/// On Linux an app with only minimized windows starts where they were, and one
+/// with no window yet on display 1.
 /// That shows nothing: every frame still takes only windows that are on screen.
 /// Windows keeps refusing (None).
 fn startup_private_display(
@@ -330,7 +330,7 @@ pub fn run_with_output(
                     cfg.platform.as_deref(),
                     hooks.target,
                     displays,
-                    &backends.capture.windows(),
+                    &backends.capture.placed_windows(),
                 )
                 .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
             }

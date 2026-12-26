@@ -87,6 +87,14 @@ pub fn infos(owned: &[Owned]) -> Vec<WindowInfo> {
         .collect()
 }
 
+/// [`infos`], topmost first: which monitor the target is on. A minimized
+/// window is not on screen; one that is not drawn yet is.
+pub fn placed(owned: &[Owned]) -> Vec<WindowInfo> {
+    let mut out = infos(owned);
+    out.reverse();
+    out
+}
+
 /// The listing for Private mode: a window of `target` counts as on screen
 /// only when `painted(frame)` says the app drew all of it since its pixmap
 /// was made (see [`PaintTracker`]). Until then no frame shows it.
@@ -346,6 +354,32 @@ mod tests {
             vec![[0.0, 0.0, 400.0, 300.0]]
         );
         assert!(password_manager_rects(&covered, None, &names, &title, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn the_top_window_comes_first_and_a_minimized_one_is_not_on_screen() {
+        let w = |id: u32, viewable, hidden| Owned {
+            win: X11Window {
+                id,
+                frame: id,
+                pid: Some(10),
+                rect: [id as i32, 0, 10, 10],
+                offset: [0, 0],
+                viewable,
+                hidden,
+            },
+            owner: TargetBinding { pid: 10, start_time: 1 },
+        };
+        // Bottom to top.
+        let owned = [
+            w(1, true, true),
+            w(2, true, false),
+            w(3, true, false),
+            w(4, false, false),
+        ];
+        let seen: Vec<_> = placed(&owned).iter().map(|i| (i.rect[0], i.on_screen)).collect();
+        assert_eq!(seen, [(4.0, false), (3.0, true), (2.0, true), (1.0, false)]);
+        assert!(placed(&[]).is_empty());
     }
 
     #[test]

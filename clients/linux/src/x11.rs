@@ -1042,6 +1042,11 @@ impl Capture for X11Capture {
         windows::private_infos(&owned, self.target, |frame| tracked && paint.painted(frame))
     }
 
+    fn placed_windows(&self) -> Vec<WindowInfo> {
+        self.windows(); // asks the target to draw, so its first picture comes sooner
+        windows::placed(&self.owned())
+    }
+
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         self.x.password_manager_windows()
     }
