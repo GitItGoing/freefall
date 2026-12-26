@@ -16,7 +16,8 @@ import sys
 # pytest's error lines and summary, a Rust panic, a failed Rust test, a compiler error.
 SAYS = re.compile(r"^(E  |FAILED |ERROR |error|test .* FAILED$|    \S+$)|panicked at|Fatal|Timeout")
 AFTER = 4  # lines after a panic: its message
-LIMIT = 12_000  # characters, from the end
+LIMIT = 50_000  # characters; GitHub cuts a note at 64 KB
+NAMED = re.compile(r"^(FAILED |ERROR |test .* FAILED$)")
 
 
 def failures(text: str) -> str:
@@ -27,7 +28,12 @@ def failures(text: str) -> str:
         if left or SAYS.search(line):
             keep.append(line.rstrip())
         left = max(0, left - 1)
-    return ("\n".join(keep) or text.rstrip())[-LIMIT:]
+    # Every failed test by name first: the details after them may not all fit.
+    names = [line for line in keep if NAMED.search(line)]
+    details = [line for line in keep if not NAMED.search(line)]
+    if not keep:
+        return text.rstrip()[-LIMIT:]
+    return "\n".join(names + details)[:LIMIT]
 
 
 def note(title: str, text: str) -> str:

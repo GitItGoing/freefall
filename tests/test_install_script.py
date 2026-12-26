@@ -30,6 +30,13 @@ ENTRY = "ai.freefall.app.desktop"
 MARK = "X-Freefall-Installed-By=install.sh"
 
 
+def linux_only() -> None:
+    """The Linux part of the installer: stand-in tools on PATH, links and a
+    desktop entry, which the shell on a Windows runner does not have."""
+    if sys.platform == "win32":
+        pytest.skip("the Linux installer does not run on Windows")
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -139,6 +146,7 @@ def linux_release(tmp_path):
 @pytest.fixture
 def both_release(linux_release):
     """A release with an AppImage for each architecture."""
+    linux_only()
     (linux_release / APPIMAGE_ARM).write_bytes(b"\x7fELF fake arm64 appimage\n")
     write_sums(linux_release, {n: sha256(linux_release / n) for n in (APPIMAGE, APPIMAGE_ARM)})
     return linux_release
@@ -312,6 +320,7 @@ def test_linux_without_getconf_still_installs(tmp_path, both_release):
 def test_a_release_without_the_arm_file_keeps_the_existing_install(tmp_path, linux_release, listed):
     """v0.3.1 has no ARM AppImage: say so and change nothing. Also when
     SHA256SUMS names a file the release does not have."""
+    linux_only()
     write_sums(
         linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE), **({APPIMAGE_ARM: "a" * 64} if listed else {})}
     )
@@ -381,6 +390,7 @@ def test_linux_a_folder_named_freefall_is_refused(tmp_path, both_release):
 # ------------------------------------------------- FREEFALL_REPO (forks)
 def run_repo(tmp_path: Path, repo: str, **extra: str) -> tuple[subprocess.CompletedProcess, list[str]]:
     """Run with a curl that records its URLs and fails: nothing goes on the network."""
+    linux_only()
     log = tmp_path / "curl.log"
     path = fake_tool(tmp_path, "curl", f'for a; do echo "$a" >>"{log}"; done; exit 22')
     env = {"PATH": path, "HOME": str(tmp_path / "home"), "TMPDIR": str(tmp_path), "FREEFALL_REPO": repo}

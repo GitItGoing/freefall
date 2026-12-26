@@ -37,7 +37,16 @@ def test_a_rust_panic_is_said_with_its_message_on_one_line():
 
 def test_a_failure_nobody_recognises_still_says_the_end_of_the_output():
     _, notes, _ = run("print('x' * 50000); print('the last words'); raise SystemExit(1)")
-    assert notes[0].endswith("the last words") and len(notes[0]) < 13_000
+    assert notes[0].endswith("the last words") and len(notes[0]) < 51_000
+
+
+def test_every_failed_test_is_named_before_the_details():
+    code = (
+        "print('E   ' + 'x' * 60000); print('FAILED tests/a.py::one'); print('ERROR tests/b.py'); raise SystemExit(1)"
+    )
+    _, notes, _ = run(code)
+    assert notes[0].startswith("::error title=failed::FAILED tests/a.py::one%0AERROR tests/b.py%0AE   xxx")
+    assert len(notes[0]) < 51_000
 
 
 def test_output_that_is_not_text_does_not_break_it():

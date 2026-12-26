@@ -389,6 +389,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // these are Linux paths
     #[test]
     fn paths_open_files_and_folders_that_exist() {
         let root = std::env::temp_dir().join(format!("freefall-paths-{}", std::process::id()));
@@ -564,6 +565,7 @@ mod tests {
         assert_eq!(of("Name=x\n[Desktop Action a]\nExec=other\n"), ["org.gnome.calculator"]);
     }
 
+    #[cfg(unix)] // these are Linux paths
     #[test]
     fn menu_folders_come_from_the_desktop_and_keys_stay_here() {
         let dirs =
