@@ -215,6 +215,20 @@ def drive(monkeypatch, turns, answer, platform="linux", mode="drive"):
         ('open "Files"', "off_target_app", "limited to one app", False),
         ('open "a.pdf"', "bad_command: could not open it (gio: exit status: 2)", "another way", False),
         ('type "日本"', "bad_command: no free keycode for this character", "keyboard", True),
+        (  # Wayland, before the first letter
+            'type "日本"',
+            "bad_command: nothing was typed, because the keyboard layout in use has no key for some of these "
+            "characters (2 of them, such as an emoji, a curly quote or another alphabet)",
+            "cannot type that",
+            False,
+        ),
+        ('type "a\x07b"', "bad_command: control character in text", "cannot type that", False),
+        (  # type #N on something that is no field
+            'type "abc"',
+            "bad_command: the element takes no text through accessibility (no EditableText)",
+            "with the keyboard",
+            False,
+        ),
         ("click 10 10", "bad_command: the action was refused", "by its position", False),
         ("click 10 10", "element_disabled", "disabled right now", False),
     ],

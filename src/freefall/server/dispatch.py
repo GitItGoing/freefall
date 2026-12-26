@@ -383,7 +383,10 @@ LINUX_DRIVE_REFUSALS = {
     "bad_command: the action was refused": LINUX_NO_ACTION,
     "bad_command: focus was refused": LINUX_NO_ACTION,
     "bad_command: the field refused the text": LINUX_NO_ACTION,
+    "bad_command: the element takes no text": LINUX_NO_ACTION,
     "bad_command: no free keycode": LINUX_NO_KEY,
+    "bad_command: nothing was typed": LINUX_NO_KEY,  # Wayland, before the first letter
+    "bad_command: control character in text": LINUX_NO_KEY,  # the same
     "bad_command: this keyboard has no such modifier": LINUX_NO_KEY,
     **{code: RECOVERY_HINTS[code] for code in ("open_not_found", "off_target_app", "element_disabled")},
 }
