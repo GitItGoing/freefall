@@ -129,18 +129,22 @@ fn picks_private_display(platform: Option<&str>) -> bool {
 }
 
 /// The display a `--private` session starts on when there are several: the
-/// one showing most of the bound app's top window. On Linux a window may not
-/// count as on screen yet at startup (X11 marks a window it starts tracking
-/// as not painted until Damage reports it drawn), so with none found the
-/// session starts on display 1, as before; capture still checks the bound
-/// instance on every frame. Windows keeps refusing (None).
+/// one showing most of the bound app's top window. On X11 no window of the app
+/// counts as on screen at startup (the capture has only begun to watch it being
+/// drawn), so there its place decides, and display 1 when it has no window yet.
+/// That shows nothing: every frame still takes only windows that are on screen.
+/// Windows keeps refusing (None).
 fn startup_private_display(
     platform: Option<&str>,
     binding: TargetBinding,
     displays: &[DisplayInfo],
     windows: &[WindowInfo],
 ) -> Option<u32> {
-    private_display(binding, displays, windows).or_else(|| (platform == Some("linux")).then_some(1))
+    private_display(binding, displays, windows).or_else(|| {
+        let mut placed = windows.to_vec();
+        placed.iter_mut().for_each(|w| w.on_screen = true);
+        (platform == Some("linux")).then(|| private_display(binding, displays, &placed).unwrap_or(1))
+    })
 }
 
 pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
@@ -1188,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_private_mode_starts_on_display_one_while_no_window_is_painted() {
+    fn linux_private_mode_starts_on_the_apps_display_before_it_is_painted() {
         let app = TargetBinding {
             pid: 4242,
             start_time: 7,
@@ -1210,7 +1214,7 @@ mod tests {
         }];
         assert_eq!(
             startup_private_display(Some("linux"), app, &displays, &unpainted),
-            Some(1)
+            Some(2)
         );
         assert_eq!(startup_private_display(Some("linux"), app, &displays, &[]), Some(1));
         // Windows still refuses a target with no visible window.

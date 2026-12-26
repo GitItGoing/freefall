@@ -186,7 +186,7 @@ capture at once instead of after the 5 seconds.
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
 AT-SPI application name; two running instances are refused (use `pid:N`).
 With several monitors it starts on the one that shows most of the app's top
-window (X11; the first one while no window is drawn yet).
+window (X11; the first one when the app has no window yet).
 The client sends `platform: "linux"` in session.create (the core derives it
 from the client name).
 

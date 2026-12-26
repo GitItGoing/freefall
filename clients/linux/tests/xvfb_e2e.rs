@@ -252,6 +252,31 @@ impl Desk {
     fn close(&self, id: Window) {
         self.conn.destroy_window(id).unwrap().check().unwrap();
     }
+    /// A monitor over the full height, from `x` on and `width` wide.
+    fn monitor(&self, [x, width]: [u16; 2], primary: bool) -> u32 {
+        let name = self.atom(&format!("freefall-test-{x}"));
+        let monitor = MonitorInfo {
+            name,
+            primary,
+            automatic: false,
+            x: x as i16,
+            y: 0,
+            width,
+            height: 800,
+            width_in_millimeters: 0,
+            height_in_millimeters: 0,
+            outputs: vec![],
+        };
+        let set = self.conn.randr_set_monitor(self.root, monitor);
+        set.unwrap().check().unwrap();
+        name
+    }
+
+    fn no_monitor(&self, name: u32) {
+        let gone = self.conn.randr_delete_monitor(self.root, name);
+        gone.unwrap().check().unwrap();
+    }
+
     /// What a window manager says it manages.
     fn manage(&self, ids: &[Window]) {
         let list = self.atom("_NET_CLIENT_LIST_STACKING");
@@ -424,28 +449,7 @@ fn drawing_is_noticed_at_once(full: &mut X11Capture, plan: &CapturePlan) {
 /// Two monitors side by side: the picture of one is its own half.
 fn each_monitor_has_its_own_pixels(full: &mut X11Capture, bounds: [f64; 4]) {
     let desk = Desk::new();
-    let half = |x: i16| {
-        let name = desk.atom(&format!("freefall-test-{x}"));
-        let monitor = MonitorInfo {
-            name,
-            primary: false,
-            automatic: false,
-            x,
-            y: 0,
-            width: 640,
-            height: 800,
-            width_in_millimeters: 0,
-            height_in_millimeters: 0,
-            outputs: vec![],
-        };
-        desk.conn
-            .randr_set_monitor(desk.root, monitor)
-            .unwrap()
-            .check()
-            .unwrap();
-        name
-    };
-    let names = [0, 640].map(half);
+    let names = [0, 640].map(|x| desk.monitor([x, 640], false));
     let ids: Vec<u32> = full.displays().iter().map(|d| d.id).collect();
     let grab = |full: &mut X11Capture, area: [f64; 4]| {
         let id = ids.iter().find(|id| full.display_bounds(**id) == Some(area));
@@ -463,11 +467,7 @@ fn each_monitor_has_its_own_pixels(full: &mut X11Capture, bounds: [f64; 4]) {
         left != right && both == grab(full, bounds).rgb
     });
     for name in names {
-        desk.conn
-            .randr_delete_monitor(desk.root, name)
-            .unwrap()
-            .check()
-            .unwrap();
+        desk.no_monitor(name);
     }
 }
 
@@ -698,7 +698,8 @@ fn xvfb_end_to_end() {
             .any(|u| u.kind == UserEventKind::KeyDown { escape: true } && u.tag == 0)
     });
 
-    // 7. The whole client against the real brain (fake model), Private mode.
+    // 7. The whole client against the real brain (fake model), Private mode,
+    //    with the app on the second of two monitors.
     if let Ok(python) = std::env::var("FREEFALL_PYTHON") {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
         let fixture = PathBuf::from(std::env::var_os("FREEFALL_FIXTURE_STATUS").unwrap());
@@ -717,12 +718,16 @@ fn xvfb_end_to_end() {
             .read_line(&mut line)
             .unwrap();
         let port = line.trim().strip_prefix("PORT ").unwrap().to_string();
+        let desk = Desk::new();
+        let names = [([900, 380], true), ([0, 900], false)].map(|(at, primary)| desk.monitor(at, primary));
         let real = freefall_linux::real_backends(Mode::DryRun, Some("freefall-fixture")).unwrap_or_else(|err| {
             let x11 = X11::connect().unwrap().candidates(&ProcProbe);
             let atspi = DbusSource::connect().map(|mut d| d.app_names()).unwrap_or_default();
             panic!("{err}\nX11 candidates: {x11:?}\nAT-SPI apps: {atspi:?}")
         });
         assert_eq!(real.target, Some(target), "--private resolved to the fixture");
+        let shown = real.backends.capture.display_bounds(1).unwrap();
+        assert_eq!(shown, [900.0, 0.0, 380.0, 800.0], "the app is not on the first one");
         let args = Args {
             brain: format!("ws://127.0.0.1:{port}/v1/session"),
             text: Some("show me a dry run".into()),
@@ -747,6 +752,9 @@ fn xvfb_end_to_end() {
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());
         let _ = brain.wait();
+        for name in names {
+            desk.no_monitor(name);
+        }
         assert!(out[0].starts_with("session "), "{out:?}");
         assert!(!out.iter().any(|l| l.contains("timed out")), "{out:?}");
     }
