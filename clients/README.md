@@ -65,7 +65,7 @@ names this flag.
 | Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | not hidden: the portal hands over finished frames and lists no windows |
 | Accessibility | Private mode: AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only). Full-screen runs never touch AT-SPI | same |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
-| Drive mode | XTest (refused while the user holds a modifier); using the mouse or keyboard takes over | RemoteDesktop portal; using the mouse or keyboard does not stop it; refused with `--private` |
+| Drive mode | XTest (refused while the user holds a modifier); a click, a scroll or a key takes over during the whole task, moving the mouse alone only while a line runs. With `--private`, a key is sent only while the app is in front and has the keyboard | RemoteDesktop portal; using the mouse or keyboard does not stop it; refused with `--private` |
 | The model's questions (`pu(question)`) | desktop notification with Yes and No, else the terminal; the answer gives the keyboard back to the window that had it | same, but no program may bring a window forward |
 | Esc twice | XInput2 raw events; what drive mode itself presses through XTest is tagged as the agent's, other XTest input (x11vnc, Barrier, an on-screen keyboard) is the user's | GlobalShortcuts portal stop shortcut (default Super+Esc, on GNOME Ctrl+Super+Esc because GNOME keeps Super+Esc for itself), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
@@ -92,9 +92,12 @@ no RemoteDesktop portal, so drive needs an X11 session there.
   spare key. On Wayland the desktop types only what the layout has, accent keys
   included. The client reads the layout from Xwayland and refuses a text with
   any other character (an emoji, a curly quote, another alphabet) before it
-  types any of it. Two cases it can not see: without Xwayland, and with
-  several layouts set up while the one in use is not the text's, such
-  characters are missing from the text.
+  types any of it. The model is told and can try another way. Two cases it
+  can not see: without Xwayland, and with several layouts set up while the one
+  in use is not the text's, such characters are missing from the text.
+- Most lines that the client refuses go back to the model with the reason, and
+  the task goes on. It ends when a third one in a row is refused, and at once
+  when the app does not answer and nobody can tell what the line did.
 - `open "Name"` opens what the desktop's app menu lists, the usual folders of
   the home folder, a path (`/...`, `~/...`), or a link of any kind. On X11 an
   app that runs already comes to the front; on Wayland it may open a second
@@ -205,8 +208,12 @@ What has run where:
   ARM64 in a virtual machine: XFCE on X11, and GNOME 46 on Wayland (headless,
   one virtual monitor). Typing, clicking, opening apps, answering yes,
   no and not at all, and stop. A 4B model is too small to finish many tasks well.
-- Not yet run: tiled DMA-BUF frames from a real compositor and GPU, drive on KDE, more than one monitor or fractional scaling with
-  drive on Wayland, and hosted models with drive.
+- The AppImage on the XFCE machine above, with a scripted model: typing (also
+  other alphabets), questions, stops, takeover, `--private`, `ask_early`, a
+  client or brain killed in the middle of a task, and a recorded run played back.
+- Not yet run: tiled DMA-BUF frames from a real compositor and GPU, drive on
+  KDE, more than one monitor or fractional scaling with drive on Wayland, and
+  hosted models with drive.
 - Real Wayland, reported by the contributors of the first-frame fix (#967)
   on their branches: Hyprland 0.56.2 with PipeWire 1.6.8 (Arch/Omarchy),
   full-screen and window capture against a loopback stub; GNOME (Ubuntu), a
@@ -251,8 +258,9 @@ and `freefall-brain.cmd` run by hand do not add the flag.
 On Linux, if `--brain URL` selects an endpoint other than the default
 `ws://127.0.0.1:8765/v1/session`, the AppImage connects the client directly.
 Start the brain at that endpoint separately. `Freefall.AppImage client` never
-starts a brain; it waits up to about 10 s for one that is still loading. The client says that brain is
-not verified, as for any brain this launch did not start.
+starts a brain; it waits up to about 10 s for one that is still loading. The
+client says that brain is not verified, as for any brain this launch did not
+start.
 
 Consent before the first frame: a run without `--text` connects, prints
 "connected, no screen sent" and exits. It sends no frame, and the client
