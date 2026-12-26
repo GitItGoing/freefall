@@ -490,6 +490,8 @@ def test_early_requests_are_named_once_since_a_recording_cannot_tell_them_from_s
     caplog.clear()
     httpx.head(url + "/", trust_env=False)
     assert rep.problems == 1 and "FREEFALL_ASK_EARLY=0" in caplog.text
+    r = post(url)
+    assert r.status_code == 409 and "FREEFALL_ASK_EARLY=0" in r.text, "it stops before a line goes to the wrong step"
 
 
 def test_the_list_of_models_is_played_back_and_is_no_step(tool, run, tmp_path):

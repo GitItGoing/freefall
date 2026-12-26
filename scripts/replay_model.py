@@ -28,7 +28,8 @@ like the rest. OpenAI's WebSocket is not: this tool refuses it, Freefall says so
 and sends whole conversations over HTTP, so the upload is not what it would be.
 
 Leave ask_early off, for the recording and for the replay: it asks some steps
-twice, and which ones depends on the screen. The tool says so when it is on.
+twice, and which ones depends on the screen. The tool says so when it is on, and
+a replay stops.
 
 A recording is PRIVATE: it holds everything the model typed and small pictures
 of the screen. Never commit it (.scratch/ is ignored by git). It never holds
@@ -85,6 +86,10 @@ DIFFERS, DIFFERS_FAST = 0.5, 2.0
 DAY = 86400.0
 # How an answer ended.
 WHOLE, LEFT, CUT = "whole", "Freefall left", "cut off"
+EARLY = (
+    "ask_early is on: Freefall drops some requests and sends the step again, so an answer can go to the wrong step. "
+    "Start Freefall with FREEFALL_ASK_EARLY=0"
+)
 
 
 class BadFile(Exception):
@@ -255,10 +260,7 @@ class Model(ThreadingHTTPServer):
         with self.lock:
             told, self.told_early = self.told_early, True
         if not told:
-            self.problem(
-                "ask_early is on: Freefall drops some requests and sends the step again, so an answer can go to the "
-                "wrong step. Start Freefall with FREEFALL_ASK_EARLY=0"
-            )
+            self.problem(EARLY)
 
     def last_answer(self) -> None:
         """The last answer ends as the run does: give it a second."""
@@ -375,6 +377,10 @@ class Replayer(Model):
         self.differs: list[int] = []
         self.extra = 0
         self.stopped = ""
+
+    def early(self) -> None:
+        super().early()
+        self.stopped = self.stopped or f"replay: {EARLY}; stopped"
 
     def take(self, method: str, path: str, model: str) -> dict | None:
         """The next recorded answer to this kind of request: the planner and
