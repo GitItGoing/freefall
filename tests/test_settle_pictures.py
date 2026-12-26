@@ -289,6 +289,30 @@ def test_a_long_wait_remembers_the_change_after_its_picture_left_the_ring():
     assert asyncio.run(go()).t == 29 / 25
 
 
+def test_the_picture_before_a_line_is_not_its_answer():
+    """The client sends one before the first line of a reply, `busy` when the text
+    of the reply before is still being drawn. It may come after the line ran."""
+
+    async def go(changed_at):
+        ring, posted = FrameRing(32), (0.0, 0.0)
+        waits = [
+            asyncio.create_task(w)
+            for w in (ring.wait_settled(posted, posted, 0.07, 0.3, 5), ring.wait_answer(posted, posted, 0.3))
+        ]
+        await asyncio.sleep(0)
+        ring.push(Frame(b"", 1, 1, 0.01, changed=True, meta={"captured": -0.01, "busy": True}))
+        for i in range(1, 8):
+            t = 0.04 * i
+            ring.push(Frame(b"", 1, 1, t, changed=i == changed_at, meta={"captured": t}))
+            await asyncio.sleep(0)
+        return [round(f.t / 0.04) for f in await asyncio.gather(*waits)]
+
+    # Nothing changed: after 0.07 s, and 0.1 s for a request sent early.
+    assert asyncio.run(go(None)) == [2, 3]
+    # A change of its own: the next picture that equals it.
+    assert asyncio.run(go(1)) == [2, 1]
+
+
 def test_a_line_after_a_click_does_not_end_the_wait_for_the_click():
     for after in ("press tab\n", "move 20 20\n", "release shift\n"):
         took, shown, _ = run("click 10 10\n" + after, from_ms(200, b"page"))

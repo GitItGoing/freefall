@@ -26,8 +26,10 @@ from freefall.providers.base import ProviderError, StreamTiming
 from freefall.providers.gemini_live import GeminiLiveProvider
 from freefall.server.session import Session
 from freefall.types import Frame
+from brain_host import as_brain_host
 from test_brain import DISPLAY, make
 from test_connection_reuse import END, STREAM, VENDORS, planner, rest_read, serving, sse
+from test_server import client
 
 
 def page(*marks):
@@ -473,7 +475,102 @@ def test_what_is_said_while_a_request_is_dropped_is_not_lost():
     assert "full request: 'and the second thing'" in str(run.model.bodies(3)[-1])
 
 
+def test_text_that_is_still_being_drawn_on_a_busy_computer_is_waited_for():
+    """The early request goes out at the first letters, and the wait for the last
+    ones goes on longer than app_response_timeout_s (ring.BUSY)."""
+
+    def look(step, ms):
+        return OLD if not step else page(ms // 40 % 9) if ms < 1900 else C
+
+    run = Run(['type "%s"\n' % ("a" * 300), ["click 666 66\n", DONE]], look, pictures="full")
+    push = run.push
+
+    def busy(shot, before=None):
+        push(shot, before)
+        newest = run.brain.ring.newest()
+        newest.meta["busy"] = newest.changed
+
+    run.push = busy
+    run()
+    assert run.counts == {"sent": 1, "kept": 0, "dropped": 1} and run.result.summary == "ok"
+    early, again = run.model.bodies(2)
+    assert early[1] != [C] and again[1] == [C], "the picture with the last letters"
+    assert not any("click 666" in line for line in run.ran)
+
+
+@pytest.mark.parametrize("ask_early", [True, False])
+@pytest.mark.parametrize(
+    "error, told",
+    [
+        ("bad_command: release Shift, Ctrl, Alt, AltGr and Super before Freefall uses the keyboard or mouse", "holds"),
+        ("off_target_window: the app is no longer in front", "may have run in part"),
+    ],
+)
+def test_a_line_linux_refuses_in_drive_is_said_once_and_the_run_goes_on(monkeypatch, error, told, ask_early):
+    """No early request on a refusal: the next turn has to say what was refused."""
+    as_brain_host(monkeypatch, "linux")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")  # a task's start checks that one is set
+    replies = [CLICK, 'type "abc"\npress return\n', "click 20 20\n", DONE]
+    run = Run(replies, lambda step, ms: (OLD, A, A, B)[min(step, 3)], pictures="full")
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: run.model)
+    lines = []
+
+    async def go():
+        async with client("drive", platform="linux", drive_consent=True) as (_, s):
+            s.capabilities = {*s.capabilities, "frames.settle"}
+            s.cfg.provider, s.cfg.ask_early, s.cfg.pictures = "openrouter:test/planner", ask_early, "full"
+            run.brain = s.brain(planning=True)
+            run.brain.telemetry = run.log
+            run.push(OLD)
+
+            async def request(key, kind, timeout, *, cmds):
+                lines.append(cmds[0]["line"])
+                now = s.clock.now()
+                run.acted.append(now)
+                if run.job:
+                    run.job.cancel()
+                run.job = asyncio.create_task(run.pictures(len(run.acted), now))
+                refused = {"ok": False, "error": error} if lines[-1].startswith("type") else {"ok": True}
+                return {"at": now, **refused}
+
+            monkeypatch.setattr(s, "request", request)
+            result = await run.brain.run("save it")
+            run.job.cancel()
+            return result
+
+    result = asyncio.run(go())
+    assert (result.status, result.summary) == ("done", "ok")
+    assert lines == ["click 10 10", 'type "abc"', "click 20 20", 'done "ok"'], "no Return after half a text"
+    assert told in str(run.model.bodies(3)[0]) and len(run.model.bodies(3)) == 1
+    assert str(run.model.bodies(3)[0][0][-1]).count(told) == 1
+    assert run.brain.early["sent"] == (2 if ask_early else 0), "after the two clicks"
+
+
 # ------------------------------------------------------- errors, no answer
+@pytest.mark.parametrize("ask_early", [True, False])
+def test_a_request_that_fails_as_the_user_stops_ends_as_stopped(ask_early):
+    """Esc twice while the model decides: a kept early request ends the run like
+    any other, and its error is still logged."""
+    run = Run([CLICK, DONE], settles_at(30), ask_early=ask_early)
+    stream = run.model.stream
+
+    async def broken_by_the_stop(messages, **kw):
+        if run.model.asked:
+            run.model.asked.append((2, 0.0, None))
+            await asyncio.sleep(0.2)  # kept by then
+            run.brain.killswitch.trigger("Esc pressed twice")
+            raise ConnectionError("reset by peer")
+        async for chunk in stream(messages, **kw):
+            yield chunk
+
+    run.model.stream = broken_by_the_stop
+    run()
+    assert (run.result.status, run.result.summary, run.result.error) == ("stopped", "Esc pressed twice", None)
+    assert run.counts["kept"] == run.counts["sent"] == int(ask_early) and run.ran == ["click 10 10"]
+    logged = [f for t, f in run.log.rows if t in ("stopped_error", "early_error")]
+    assert "reset by peer" in str(logged) and "Traceback" in str(logged)
+
+
 def test_an_early_request_that_fails_is_tried_again_like_any_other():
     replies = [CLICK, [ProviderError("busy", status=503), DONE]]
     on, off = Run(replies, settles_at(30))(), Run(replies, settles_at(30), ask_early=False)()
