@@ -86,7 +86,6 @@ struct Egl {
     get_proc_address: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     query_string: unsafe extern "C" fn(EglDisplay, EglInt) -> *const c_char,
     initialize: unsafe extern "C" fn(EglDisplay, *mut EglInt, *mut EglInt) -> EglBoolean,
-    terminate: unsafe extern "C" fn(EglDisplay) -> EglBoolean,
     bind_api: unsafe extern "C" fn(u32) -> EglBoolean,
     create_context: unsafe extern "C" fn(EglDisplay, *mut c_void, EglContext, *const EglInt) -> EglContext,
     destroy_context: unsafe extern "C" fn(EglDisplay, EglContext) -> EglBoolean,
@@ -154,7 +153,6 @@ impl Gpu {
                 get_proc_address: sym(egl_lib, c"eglGetProcAddress")?,
                 query_string: sym(egl_lib, c"eglQueryString")?,
                 initialize: sym(egl_lib, c"eglInitialize")?,
-                terminate: sym(egl_lib, c"eglTerminate")?,
                 bind_api: sym(egl_lib, c"eglBindAPI")?,
                 create_context: sym(egl_lib, c"eglCreateContext")?,
                 destroy_context: sym(egl_lib, c"eglDestroyContext")?,
@@ -239,11 +237,6 @@ impl Gpu {
             // SAFETY: plain error query.
             return Err(format!("eglInitialize failed (0x{:x})", unsafe { (egl.get_error)() }));
         }
-        let done = |why: String| -> Result<Gpu, String> {
-            // SAFETY: display was initialized above.
-            unsafe { (egl.terminate)(display) };
-            Err(why)
-        };
         // SAFETY: display is initialized.
         let exts = unsafe { (egl.query_string)(display, EGL_EXTENSIONS) };
         for e in [
@@ -252,25 +245,25 @@ impl Gpu {
             "EGL_KHR_no_config_context",
         ] {
             if !has_ext(exts, e) {
-                return done(format!("{what} has no {e}"));
+                return Err(format!("{what} has no {e}"));
             }
         }
         // SAFETY: plain API selection.
         if unsafe { (egl.bind_api)(EGL_OPENGL_ES_API) } == 0 {
-            return done("eglBindAPI(GLES) failed".into());
+            return Err("eglBindAPI(GLES) failed".into());
         }
         let attrs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
         // SAFETY: no config (EGL_KHR_no_config_context), no share context.
         let context =
             unsafe { (egl.create_context)(display, std::ptr::null_mut(), std::ptr::null_mut(), attrs.as_ptr()) };
         if context.is_null() {
-            return done("eglCreateContext failed".into());
+            return Err("eglCreateContext failed".into());
         }
         // SAFETY: surfaceless make-current (EGL_KHR_surfaceless_context).
         if unsafe { (egl.make_current)(display, std::ptr::null_mut(), std::ptr::null_mut(), context) } == 0 {
             // SAFETY: context was made on display.
             unsafe { (egl.destroy_context)(display, context) };
-            return done("eglMakeCurrent failed".into());
+            return Err("eglMakeCurrent failed".into());
         }
         let what = format!("{what}, EGL {major}.{minor}");
         Ok(Gpu {
@@ -468,6 +461,8 @@ impl GpuReadback for Gpu {
 }
 
 impl Drop for Gpu {
+    /// Only our own context: EGL gives the whole process one display, so ending
+    /// it (eglTerminate) would break the reader of another stream.
     fn drop(&mut self) {
         // SAFETY: context and display were made in open() on this thread.
         unsafe {
@@ -478,7 +473,6 @@ impl Drop for Gpu {
                 std::ptr::null_mut(),
             );
             (self.egl.destroy_context)(self.display, self.context);
-            (self.egl.terminate)(self.display);
         }
     }
 }
@@ -612,6 +606,8 @@ mod tests {
         let fd = udmabuf(&bytes).expect("a udmabuf");
         let mut gpu = Gpu::open().expect("EGL");
         eprintln!("{}: XR24 modifiers {:x?}", gpu.what, gpu.modifiers(XR24));
+        // Another stream's reader that comes and goes takes nothing from this one.
+        std::thread::spawn(|| drop(Gpu::open().expect("EGL"))).join().unwrap();
         let frame = gpu
             .read(&DmaBufPlane {
                 fd: fd.as_raw_fd(),
