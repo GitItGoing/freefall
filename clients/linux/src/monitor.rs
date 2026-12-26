@@ -215,10 +215,12 @@ impl SignalTx {
                     )
             }
         };
+        // Sent first: who sees the count finds the reason in the channel.
+        let sent = self.tx.send(signal);
         if counts {
             self.count.fetch_add(1, Ordering::SeqCst);
         }
-        self.tx.send(signal)
+        sent
     }
 }
 

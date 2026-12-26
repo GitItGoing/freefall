@@ -228,6 +228,8 @@ pub struct Client<T: Transport> {
     /// A request went out and its task has not ended.
     task_active: bool,
     taken_over: bool,
+    /// They did it with Esc, which may have been the first of two.
+    by_escape: bool,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -277,6 +279,7 @@ impl<T: Transport> Client<T> {
             answered: None,
             task_active: false,
             taken_over: false,
+            by_escape: false,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -302,6 +305,12 @@ impl<T: Transport> Client<T> {
     /// task.
     pub fn taken_over(&self) -> bool {
         self.taken_over
+    }
+
+    /// Whether it was with Esc: the first press ends a task, so the second one
+    /// of "Esc twice" often comes after the end.
+    pub fn taken_over_by_escape(&self) -> bool {
+        self.taken_over && self.by_escape
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -885,6 +894,11 @@ impl<T: Transport> Client<T> {
             // rest of the queue, and this one reports itself.
             self.queue.pop_front();
             let result = self.execute(&c);
+            if !result.ok {
+                // The user may have broken it off: the brain hears of a stop
+                // or a takeover before the line that failed because of it.
+                self.poll_user()?;
+            }
             self.finished.push(result);
         }
         self.send_results()
@@ -1196,6 +1210,7 @@ impl<T: Transport> Client<T> {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => {
                 self.taken_over = true;
+                self.by_escape = e.kind == UserEventKind::KeyDown { escape: true };
                 NackScope::UserInput
             }
             Decision::KillAll => {

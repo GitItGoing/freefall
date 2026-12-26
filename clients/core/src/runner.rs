@@ -365,6 +365,8 @@ pub fn run_with_output(
     }
     if c.stopped() {
         output("stopped: you stopped it (Esc twice, or the stop command)".into());
+    } else if c.taken_over_by_escape() {
+        output("stopped: you pressed Esc, so Freefall let go".into());
     } else if c.taken_over() {
         output("stopped: you used the mouse or keyboard, so Freefall let go".into());
     }

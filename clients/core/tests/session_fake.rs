@@ -2082,6 +2082,56 @@ fn a_stop_or_a_click_during_the_read_before_a_line_keeps_the_line_back() {
     }
 }
 
+/// The brain stops the task on whichever comes first, and only the stop says
+/// why: a long text that the user broke off used to end as "command failed".
+#[test]
+fn a_line_the_user_broke_off_is_reported_after_what_they_did() {
+    for (during, scope, by_escape) in [
+        (vec![CLICK], "user-input", false),
+        (vec![esc(1.0)], "user-input", true),
+        (vec![esc(1.0), esc(1.2)], "user-input", true),
+    ] {
+        let (mut c, mut brain, h) = drive_session();
+        c.send_text("write it").unwrap();
+        brain.expect("input.text.append");
+        // Nothing when the line starts, then this while it types.
+        c.set_user_monitor(monitor(vec![vec![], during.clone()]));
+        *h.fail_after.borrow_mut() = Some(0);
+        brain.say(
+            "computer.commands",
+            json!({"cmds": [cmd("c1", "type \"abc\""), cmd("c2", "press a")]}),
+        );
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect("computer.input.nack")["scope"], json!(scope));
+        assert_eq!((c.taken_over(), c.taken_over_by_escape()), (true, by_escape));
+        assert_eq!(c.stopped(), during.len() == 2, "the second Esc counts when it is there");
+        let mut ids = Vec::new();
+        while ids.len() < 2 {
+            let (kind, data) = brain.next();
+            if kind == "computer.command.results" {
+                ids.extend(data["results"].as_array().unwrap().iter().map(|r| r["cmd_id"].clone()));
+            }
+        }
+        ids.sort_by_key(|id| id.to_string());
+        assert_eq!(ids, [json!("c1"), json!("c2")], "each once");
+    }
+}
+
+/// A line that failed by itself is no takeover.
+#[test]
+fn a_line_that_fails_by_itself_leaves_the_task_going() {
+    let (mut c, mut brain, h) = drive_session();
+    c.send_text("write it").unwrap();
+    brain.expect("input.text.append");
+    c.set_user_monitor(monitor(vec![vec![], vec![MOVE]]));
+    *h.fail_after.borrow_mut() = Some(0);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"abc\"")]));
+    assert_eq!(r[0]["ok"], json!(false));
+    assert!(!c.taken_over() && brain.idle());
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "type \"abc\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+}
+
 #[test]
 fn a_command_sent_before_the_brain_heard_of_the_takeover_never_runs() {
     let (mut c, mut brain, h) = drive_session();

@@ -176,6 +176,108 @@ def test_an_app_that_hangs_does_not_end_the_task(monkeypatch, mode, error):
     assert "press tab may have run or not" in seen[1][1] and "did not run" not in seen[1][1]
 
 
+SHIFT = "bad_command: release Shift, Ctrl, Alt, AltGr and Super before Freefall uses the keyboard or mouse"
+
+
+def drive(monkeypatch, turns, answer, platform="linux", mode="drive"):
+    """A whole run in Drive mode; answer(n, line) is the client's error for the
+    n-th line, or None. The result, the lines sent and what the model read."""
+    as_brain_host(monkeypatch, platform)
+    seen, lines = [], []
+    planner(monkeypatch, turns, seen)
+
+    async def request(key, kind, timeout, *, cmds):
+        lines.append(cmds[0]["line"])
+        error = answer(len(lines), lines[-1])
+        return {"ok": False, "error": error} if error else {"ok": True}
+
+    async def run():
+        async with client(mode, platform=platform, drive_consent=True) as (_, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            s.cfg.max_turns = 12
+            monkeypatch.setattr(s, "request", request)
+            return await s.brain(planning=True).run("save it")
+
+    return asyncio.run(run()), lines, [context for _, context in seen]
+
+
+@pytest.mark.parametrize(
+    ("line", "error", "told", "part"),
+    [
+        ("click 10 10", SHIFT, "holds Shift", False),
+        ('type "a long text"', SHIFT, "holds Shift", False),  # said before the first letter only
+        ("click 10 10", "off_target_window", "Click a part of its window", False),
+        ("press return", "off_target_window", "press #N", False),
+        ('type "abc"', "off_target_window: the app is no longer in front", "press #N", True),
+        ("drag 10 10 20 20", "off_target_window: the drag left the app", "press #N", True),
+        ('open "Mousepda"', "open_not_found", "no app or folder has that name", False),
+        ('open "Files"', "off_target_app", "limited to one app", False),
+        ('open "a.pdf"', "bad_command: could not open it (gio: exit status: 2)", "another way", False),
+        ('type "日本"', "bad_command: no free keycode for this character", "keyboard", True),
+        ("click 10 10", "bad_command: the action was refused", "by its position", False),
+        ("click 10 10", "element_disabled", "disabled right now", False),
+    ],
+)
+def test_a_line_linux_drive_refuses_goes_back_to_the_model(monkeypatch, line, error, told, part):
+    result, lines, seen = drive(
+        monkeypatch,
+        [[line, "press ctrl+s"], ["wait 1"], ['done "saved"']],
+        lambda n, _: error if n == 1 else None,
+    )
+    assert (result.status, result.summary) == ("done", "saved")
+    assert lines == [line, "wait 1", 'done "saved"'], "the rest of that reply did not run"
+    assert told in seen[1]
+    # Half a text typed twice is worse than none: the model must know which it is.
+    assert ("may have run in part" in seen[1]) is part and ("did not run" in seen[1]) is not part
+
+
+def test_a_key_the_user_holds_for_long_ends_the_task_with_that_reason(monkeypatch):
+    result, lines, _ = drive(monkeypatch, [["press a"], ["press b"]], lambda n, _: SHIFT)
+    assert len(lines) == MAX_RECOVERIES + 1
+    assert result.status == "stopped" and "release Shift" in result.summary, result.summary
+    # One that went through in between starts the count again.
+    result, lines, _ = drive(
+        monkeypatch,
+        [["press a"], ["press b"]] * 3 + [['done "ok"']],
+        lambda n, line: SHIFT if n % 3 and "done" not in line else None,
+    )
+    assert result.status == "done" and len(lines) == 7
+
+
+@pytest.mark.parametrize(
+    ("error", "why"),
+    [
+        ("interrupted: user input or a stop", "the user took over"),
+        ("bad_command: interrupted by the user", "the user took over"),
+        ("bad_command: stopped by the user", "the user stopped it"),
+        ("x11: broken pipe", "type failed: x11: broken pipe"),
+        ("could not let go of shift: x11: gone", "type failed: could not let go of shift: x11: gone"),
+        ("off_target_windows", "type failed: off_target_windows"),  # not one it knows
+        ("no acknowledgement", "type failed: no acknowledgement"),
+    ],
+)
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_a_stop_ends_the_task_at_once_and_names_the_reason(monkeypatch, platform, error, why):
+    result, lines, _ = drive(monkeypatch, [['type "abc"', "press a"], ["press b"]], lambda *_: error, platform=platform)
+    assert lines == ['type "abc"']
+    assert (result.status, result.summary) == ("stopped", why)
+
+
+def test_the_reason_is_one_short_line_without_a_key(monkeypatch):
+    key = "-".join(["sk", "test", "0123456789abcdef"])  # joined at runtime: not a literal for secret scanners
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    result, _, _ = drive(monkeypatch, [["press a"]], lambda *_: f"x11: {key}\nsecond line " + "x" * 5000)
+    assert key not in result.summary and "\n" not in result.summary and len(result.summary) < 300
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_other_systems_in_drive_stop_on_a_refusal_as_before(monkeypatch, platform):
+    for error in (SHIFT, "off_target_window", "open_not_found"):
+        result, lines, _ = drive(monkeypatch, [["press a"], ["press b"]], lambda *_, e=error: e, platform=platform)
+        assert lines == ["press a"] and result.status == "stopped" and error in result.summary
+
+
 def test_refusals_in_a_row_are_capped(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     seen = []
