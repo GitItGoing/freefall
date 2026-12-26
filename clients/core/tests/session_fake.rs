@@ -2175,6 +2175,18 @@ fn a_modifier_alone_takes_over_only_in_the_middle_of_a_line() {
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
     assert!(!c.taken_over());
 
+    // Nor while the picture before a line is taken: nothing of it ran yet. The
+    // input backend refuses the line if Shift is still down then.
+    *h.drawn.borrow_mut() = Some(true);
+    c.set_user_monitor(monitor(vec![vec![], vec![shift]]));
+    let next = json!([
+        {"cmd_id": "c3", "line": "press b", "frame_seq": 2, "mode": "drive"},
+        {"cmd_id": "c4", "line": "press c", "frame_seq": 2, "mode": "drive"},
+    ]);
+    let (pictures, _, r) = with_pictures(&mut brain, &mut c, next);
+    assert_eq!((pictures, c.taken_over()), (1, false));
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+
     *h.fail_after.borrow_mut() = Some(0);
     c.set_user_monitor(monitor(vec![vec![], vec![shift]]));
     brain.say("computer.commands", json!({"cmds": [cmd("c2", "type \"abc\"")]}));

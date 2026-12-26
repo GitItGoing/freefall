@@ -231,7 +231,7 @@ pub struct Client<T: Transport> {
     answered: Option<Instant>,
     /// A request went out and its task has not ended.
     task_active: bool,
-    /// A line runs right now.
+    /// A line runs right now; not yet while the picture before it is taken.
     running: bool,
     /// When text was typed last, and `processor_waits` then.
     typed: Option<(Instant, Duration)>,
@@ -976,7 +976,6 @@ impl<T: Transport> Client<T> {
             // Taken off first: a stop seen while it is checked reports the
             // rest of the queue, and this one reports itself.
             self.queue.pop_front();
-            self.running = true;
             let result = self.execute(&c);
             if !result.ok {
                 // The user may have broken it off: the brain hears of a stop
@@ -1062,6 +1061,7 @@ impl<T: Transport> Client<T> {
             self.acted_on = planned_on;
             self.capture_before()?;
         }
+        self.running = true;
         if line.is_element() {
             return self.run_element(c, &line);
         }
