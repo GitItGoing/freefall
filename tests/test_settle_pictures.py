@@ -29,6 +29,9 @@ TIMEOUT = 1.5
 FIRST, SECOND = (encode_jpeg(Image.new("RGB", (1280, 831), c)) for c in ("red", "blue"))
 ASIDE = 1000.0  # the client's clock is ahead of the brain's
 SLACK = 0.12  # a busy computer
+# How far off a measured time can be, one step of the clock at each end: nothing
+# on Linux and macOS, 31 ms by the clock of Windows.
+TICKS = 2 * time.get_clock_info("monotonic").resolution
 NOTHING = "No visible screen change"
 OLDER = "No new screenshot came after your last line"
 
@@ -140,26 +143,26 @@ LOOKS = ["move 10 10\n", "wait 1\n", "hold shift\nmove 10 10\nrelease shift\nwai
 @pytest.mark.parametrize("look", [always(b"old"), lambda ms: b"%d" % ms])
 def test_after_a_move_or_a_wait_one_picture_will_do(line, look):
     took, _, told = run(line, look)
-    assert 0.03 < took < 0.1 + SLACK, took
+    assert 0.03 - TICKS < took < 0.1 + SLACK, took
     assert NOTHING not in told
 
 
 @pytest.mark.parametrize("line", KEYS)
 def test_a_key_that_changes_nothing_waits_shortly(line):
     took, _, told = run(line, always(b"old"))
-    assert 0.07 <= took < 0.15 + SLACK, took
+    assert 0.07 - TICKS <= took < 0.15 + SLACK, took
     assert NOTHING not in told
 
 
 @pytest.mark.parametrize("line", CLICKS)
 def test_a_click_that_changes_nothing_waits_longer_and_the_model_hears_how_long(line):
     took, _, told = run(line, always(b"old"))
-    assert 0.35 <= took < 0.42 + SLACK, took
+    assert 0.35 - TICKS <= took < 0.42 + SLACK, took
     if line.startswith(("type", "drag")):
         assert NOTHING not in told
     else:
         watched = float(told.split(NOTHING)[1].split(" in ")[1].split(" s;")[0])
-        assert 0.35 <= watched <= took + 0.01, told
+        assert 0.35 - TICKS <= watched <= took + 0.01, told
 
 
 @pytest.mark.parametrize(
@@ -190,13 +193,13 @@ def test_every_line_has_a_limit_that_fits_it():
 def test_a_changed_screen_goes_out_with_the_first_picture_like_the_one_before(line):
     took, shown, told = run(line, always(b"new"))
     assert shown == b"new" and NOTHING not in told
-    assert 0.06 < took < 0.1 + SLACK, took
+    assert 0.06 - TICKS < took < 0.1 + SLACK, took
 
 
 def test_a_click_that_shows_a_little_later_is_not_missed():
     took, shown, told = run("click 10 10\n", from_ms(250, b"new"))
     assert shown == b"new" and NOTHING not in told
-    assert 0.28 < took < 0.36 + SLACK, took
+    assert 0.28 - TICKS < took < 0.36 + SLACK, took
 
 
 def test_a_change_after_the_wait_is_not_denied():
@@ -209,7 +212,7 @@ def test_a_change_after_the_wait_is_not_denied():
 def test_a_screen_that_keeps_changing_is_taken_as_it_is():
     for line in ("click 10 10\n", "press tab\n"):
         took, shown, _ = run(line, lambda ms: b"%d" % ms)
-        assert 0.13 <= took < 0.19 + SLACK, (line, took)
+        assert 0.13 - TICKS <= took < 0.19 + SLACK, (line, took)
         assert int(shown) >= 130, "not the first one"
 
 
@@ -230,10 +233,10 @@ def test_long_text_gets_time_until_its_last_letters_are_drawn():
 
     for line in ('type "%s"\n' % ("a" * 200), 'type "%s"\npress tab\n' % ("a" * 200)):
         took, shown, _ = run(line, drawn)
-        assert shown == b"25" and 0.6 < took < 0.7 + SLACK, (took, shown)
+        assert shown == b"25" and 0.6 - TICKS < took < 0.7 + SLACK, (took, shown)
     # A busy app pauses while it draws: two equal pictures are not the end yet.
     took, shown, _ = run('type "%s"\\n' % ("a" * 200), lambda ms: b"%d" % min(ms // 80, 5))
-    assert shown == b"5" and 0.5 <= took < 0.6 + SLACK, (took, shown)
+    assert shown == b"5" and 0.5 - TICKS <= took < 0.6 + SLACK, (took, shown)
     # Short text does not wait for that.
     took, _, _ = run('type "%s"\\n' % ("a" * 20), always(b"new"))
     assert took < 0.1 + SLACK, took
@@ -258,10 +261,10 @@ def test_text_that_shows_late_is_waited_for_only_while_no_processor_is_free():
         assert shown != b"50" and took < TIMEOUT + SLACK, (took, shown)
     # A short text on a busy computer: as soon as the screen stands still.
     took, shown, _ = run('type "%s"\n' % ("a" * 100), lambda ms: b"%d" % min(ms // 40, 20), busy=lambda ms: True)
-    assert shown == b"20" and 0.8 < took < 0.95 + SLACK, (took, shown)
+    assert shown == b"20" and 0.8 - TICKS < took < 0.95 + SLACK, (took, shown)
     # A video and a busy computer: not for ever.
     took, _, told = run(line, lambda ms: b"%d" % ms, busy=lambda ms: True)
-    assert 3 * TIMEOUT - 0.1 < took < 3 * TIMEOUT + SLACK and STILL_CHANGING in told, took
+    assert 3 * TIMEOUT - 0.1 - TICKS < took < 3 * TIMEOUT + SLACK and STILL_CHANGING in told, took
     # Not for a click, and not when nothing changes.
     took, _, _ = run("click 10 10\n", lambda ms: b"%d" % ms, busy=lambda ms: True)
     assert took < 0.19 + SLACK, took
@@ -316,7 +319,7 @@ def test_the_picture_before_a_line_is_not_its_answer():
 def test_a_line_after_a_click_does_not_end_the_wait_for_the_click():
     for after in ("press tab\n", "move 20 20\n", "release shift\n"):
         took, shown, _ = run("click 10 10\n" + after, from_ms(200, b"page"))
-        assert shown == b"page" and 0.25 < took < 0.32 + SLACK, (after, took)
+        assert shown == b"page" and 0.25 - TICKS < took < 0.32 + SLACK, (after, took)
     # The model waited itself: no more on top, and what it hears is true.
     took, _, told = run("click 10 10\nwait 200\n", always(b"old"), wait_s=0.2)
     assert took < 0.1 + SLACK, took
@@ -341,12 +344,12 @@ def test_late_pictures_are_judged_by_when_they_were_taken():
     # Each is 0.3 s on its way: run() checks that none from before the last
     # line is taken for one after it.
     took, _, _ = run("move 10 10\n", always(b"old"), late=0.3)
-    assert 0.32 < took < 0.4 + SLACK, took
+    assert 0.32 - TICKS < took < 0.4 + SLACK, took
     took, shown, _ = run("click 10 10\n", from_ms(90, b"new"), late=0.3)
-    assert shown == b"new" and 0.43 < took < 0.5 + SLACK, took
+    assert shown == b"new" and 0.43 - TICKS < took < 0.5 + SLACK, took
     # Metadata after the picture: only then is it known when it was taken.
     took, _, _ = run("move 10 10\n", always(b"old"), meta_s=0.05)
-    assert 0.07 < took < 0.15 + SLACK, took
+    assert 0.07 - TICKS < took < 0.15 + SLACK, took
 
 
 def test_a_change_from_before_the_click_is_not_its_answer():
@@ -371,7 +374,7 @@ def test_a_change_from_before_the_click_is_not_its_answer():
 
 def test_pictures_that_take_long_are_waited_for():
     took, _, told = run("click 10 10\n", always(b"old"), every=0.34, late=0.3)
-    assert 0.67 < took < 0.72 + SLACK and NOTHING in told, (took, told)
+    assert 0.67 - TICKS < took < 0.72 + SLACK and NOTHING in told, (took, told)
     took, shown, _ = run("press tab\n", always(b"new"), every=0.34, late=0.3)
     assert shown == b"new" and took < 0.72 + SLACK, took
 
@@ -381,16 +384,16 @@ def test_pictures_that_take_long_are_waited_for():
 def test_without_a_new_picture_nothing_is_said_about_the_screen(line, meta_s):
     # None can be taken, or the client never says when it took them.
     took, _, told = run(line, always(None if meta_s == 0.0 else b"new"), meta_s=meta_s)
-    assert TIMEOUT - 0.05 < took < TIMEOUT + SLACK, took
+    assert TIMEOUT - 0.05 - TICKS < took < TIMEOUT + SLACK, took
     assert OLDER in told and NOTHING not in told
 
 
 def test_a_few_missing_pictures_cost_only_their_time():
     took, _, told = run("click 10 10\n", lambda ms: None if ms < 500 else b"old")
-    assert 0.5 < took < 0.6 + SLACK and NOTHING in told, (took, told)
+    assert 0.5 - TICKS < took < 0.6 + SLACK and NOTHING in told, (took, told)
     # One came, too early to tell, and then no more: nothing is claimed.
     took, _, told = run("click 10 10\n", lambda ms: b"old" if ms < 90 else None)
-    assert TIMEOUT - 0.05 < took < TIMEOUT + SLACK, took
+    assert TIMEOUT - 0.05 - TICKS < took < TIMEOUT + SLACK, took
     assert NOTHING not in told and OLDER not in told
     # The change came and then no picture any more: the wait still ends.
     took, shown, _ = run("click 10 10\n", lambda ms: b"new" if ms < 60 else None)
@@ -413,7 +416,7 @@ def test_a_turn_without_actions_does_not_wait_for_an_older_action():
     )
     start = time.monotonic()
     assert asyncio.run(brain.run("test")).status == "done"
-    assert 0.45 < time.monotonic() - start < 0.95, "the click's wait, once"
+    assert 0.45 - TICKS < time.monotonic() - start < 0.95, "the click's wait, once"
 
 
 def test_only_the_capability_turns_it_on():
@@ -430,7 +433,7 @@ def test_a_client_that_leaves_out_unchanged_pictures_is_judged_as_before():
     took, _, _ = run("click 10 10\n", from_ms(90, b"new"), settles=False)
     assert took < 0.1 + SLACK, took
     took, _, told = run("press tab\n", always(None), settles=False)
-    assert TIMEOUT - 0.05 < took < TIMEOUT + SLACK, took
+    assert TIMEOUT - 0.05 - TICKS < took < TIMEOUT + SLACK, took
     assert OLDER not in told
 
 

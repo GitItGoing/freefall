@@ -9,7 +9,6 @@ import asyncio
 import json
 import logging
 import re
-import time
 import traceback
 from dataclasses import replace
 
@@ -32,6 +31,7 @@ from brain_host import as_brain_host
 from test_brain import DISPLAY, make
 from test_connection_reuse import END, STREAM, VENDORS, planner, rest_read, serving, sse
 from test_server import client
+from test_settle_pictures import TICKS
 
 
 def page(*marks):
@@ -42,9 +42,6 @@ def page(*marks):
 
 
 OLD, A, B, C = page(), page(1), page(2), page(3, 5)
-# How far off a measured time can be, one step of the clock at each end: nothing
-# on Linux and macOS, 31 ms by the clock of Windows.
-TICKS = 2 * time.get_clock_info("monotonic").resolution
 CLICK = "click 10 10\n"
 DONE = 'done "ok"\n'
 
