@@ -474,6 +474,24 @@ def test_two_requests_at_once_each_get_their_own_answer(tool, run, tmp_path):
     assert m["own_ms"] == [] and m["model_s"] == m["total_s"]
 
 
+def test_early_requests_are_named_once_since_a_recording_cannot_tell_them_from_steps(tool, run, tmp_path, caplog):
+    """ask_early: a step is asked once or twice, as the screen has it, so answers would go to the wrong step."""
+    path = tmp_path / "r.jsonl"
+    _, rec, url = recorder(tool, run, path, [ok(chat("a"))])
+    with httpx.Client(trust_env=False) as c:
+        for _ in range(2):  # what providers/_http.py _open_spare sends beside each early request
+            r = c.head(url + "/")
+            assert r.status_code == 200 and "close" not in r.headers.get("connection", "")
+        assert "a" in c.post(url + "/chat/completions", json={"model": "m"}).text
+    settled(rec)
+    assert rec.problems == 1 and caplog.text.count("FREEFALL_ASK_EARLY=0") == 1
+    assert len(tool.load(path)[2]) == 1, "it is no step"
+    rep, url = replayer(tool, run, path)
+    caplog.clear()
+    httpx.head(url + "/", trust_env=False)
+    assert rep.problems == 1 and "FREEFALL_ASK_EARLY=0" in caplog.text
+
+
 def test_the_list_of_models_is_played_back_and_is_no_step(tool, run, tmp_path):
     path = tmp_path / "r.jsonl"
     models = (200, {"Content-Type": "application/json"}, [(0, b'{"data":[]}')], True)

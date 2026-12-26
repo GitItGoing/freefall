@@ -27,6 +27,9 @@ With send_only_new, Anthropic's message threads are recorded and played back
 like the rest. OpenAI's WebSocket is not: this tool refuses it, Freefall says so
 and sends whole conversations over HTTP, so the upload is not what it would be.
 
+Leave ask_early off, for the recording and for the replay: it asks some steps
+twice, and which ones depends on the screen. The tool says so when it is on.
+
 A recording is PRIVATE: it holds everything the model typed and small pictures
 of the screen. Never commit it (.scratch/ is ignored by git). It never holds
 request headers, keys or cookies, and only you can read the file.
@@ -183,6 +186,13 @@ class Handler(BaseHTTPRequestHandler):
 
     do_GET = do_POST
 
+    def do_HEAD(self):
+        """Freefall gets a spare connection ready: ask_early is on (providers/_http.py)."""
+        self.server.early()
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def begin(self, status: int, headers: dict[str, str]) -> None:
         self.send_response(status)
         for name, value in headers.items():
@@ -235,10 +245,20 @@ class Model(ThreadingHTTPServer):
         self.full: tuple[int, int] | None = None  # the size of the first picture
         self.problems = 0
         self.open: list[dict] = []  # steps still being answered
+        self.told_early = False
 
     def problem(self, text: str) -> None:
         self.problems += 1
         log.error(text)
+
+    def early(self) -> None:
+        with self.lock:
+            told, self.told_early = self.told_early, True
+        if not told:
+            self.problem(
+                "ask_early is on: Freefall drops some requests and sends the step again, so an answer can go to the "
+                "wrong step. Start Freefall with FREEFALL_ASK_EARLY=0"
+            )
 
     def last_answer(self) -> None:
         """The last answer ends as the run does: give it a second."""
