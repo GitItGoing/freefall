@@ -727,6 +727,31 @@ def test_stopping_mid_turn_interrupts_codex():
     assert any(m.get("method") == "turn/interrupt" for m in t.sent)
 
 
+def test_a_turn_stopped_at_any_moment_is_interrupted_in_codex():
+    """Also before Codex said the turn's id: it works on a turn from the moment
+    it is asked, and an early request (ask_early) can be dropped that soon."""
+
+    async def turn(t):
+        pass  # thinking
+
+    started = 0
+    for steps in range(40):
+
+        async def consume(p, steps=steps):
+            task = asyncio.ensure_future(anext(p.stream(MSGS)))
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.01)
+
+        methods = [m.get("method") for m in run_memory(turn, consume)[1].sent]
+        assert methods.count("turn/start") == methods.count("turn/interrupt"), (steps, methods)
+        started += "turn/start" in methods
+    assert started > 2
+
+
 # ---------------------------------------------------------------- the stub process
 def test_stub_process_round_trip_is_locked_down_on_the_wire(codex):
     p = provider_for(codex)
