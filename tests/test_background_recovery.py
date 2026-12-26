@@ -22,6 +22,7 @@ from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
+from freefall.typed_text import scrub
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
 
@@ -265,10 +266,10 @@ def test_a_key_the_user_holds_for_long_ends_the_task_with_that_reason(monkeypatc
         ("interrupted: user input or a stop", "the user took over"),
         ("bad_command: interrupted by the user", "the user took over"),
         ("bad_command: stopped by the user", "the user stopped it"),
-        ("x11: broken pipe", "type failed: x11: broken pipe"),
-        ("could not let go of shift: x11: gone", "type failed: could not let go of shift: x11: gone"),
-        ("off_target_windows", "type failed: off_target_windows"),  # not one it knows
-        ("no acknowledgement", "type failed: no acknowledgement"),
+        ("x11: broken pipe", "the type line failed: x11: broken pipe"),
+        ("could not let go of shift: x11: gone", "the type line failed: could not let go of shift: x11: gone"),
+        ("off_target_windows", "the type line failed: off_target_windows"),  # not one it knows
+        ("no acknowledgement", "the type line failed: no acknowledgement"),
     ],
 )
 @pytest.mark.parametrize("platform", ["linux", "windows"])
@@ -276,6 +277,7 @@ def test_a_stop_ends_the_task_at_once_and_names_the_reason(monkeypatch, platform
     result, lines, _ = drive(monkeypatch, [['type "abc"', "press a"], ["press b"]], lambda *_: error, platform=platform)
     assert lines == ['type "abc"']
     assert (result.status, result.summary) == ("stopped", why)
+    assert scrub(result.summary) == result.summary, "in the logs and the terminal it is not taken for typed text"
 
 
 def test_the_reason_is_one_short_line_without_a_key(monkeypatch):

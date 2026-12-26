@@ -423,8 +423,9 @@ def user_stop(error):
 
 
 def stop_reason(cmd, error):
-    """Why the task ends on this line, in one short line for the user."""
-    return user_stop(error) or f"{cmd.verb} failed: {' '.join(redact(str(error)).split())}"[:200]
+    """Why the task ends on this line, in one short line for the user. It does
+    not begin with the verb: "type ..." is taken for typed text in the logs."""
+    return user_stop(error) or f"the {cmd.verb} line failed: {' '.join(redact(str(error)).split())}"[:200]
 
 
 def in_parts(cmd):

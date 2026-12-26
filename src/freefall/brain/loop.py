@@ -1139,8 +1139,8 @@ class Brain:
                 else f"{cmd.as_written} failed: {res.error}"
             )
             if self.stops_on_failed_line and (cmd.verb in MUTATING or cmd.verb == "release"):
-                why = "sent, no acknowledgement (it may have run)" if unknown else f"failed: {res.error}"
-                self.killswitch.trigger(f"{cmd.verb} {why}")
+                why = "was sent, no acknowledgement (it may have run)" if unknown else f"failed: {res.error}"
+                self.killswitch.trigger(f"the {cmd.verb} line {why}")  # "type ..." is starred out in the logs
         self._finish_timing(timing)
 
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
