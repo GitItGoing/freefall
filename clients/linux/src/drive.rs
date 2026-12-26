@@ -31,6 +31,8 @@ pub const DRAG_GAP: Duration = Duration::from_millis(12);
 pub const USER_HOLDS_MODIFIER: &str =
     "bad_command: release Shift, Ctrl, Alt, AltGr and Super before Freefall uses the keyboard or mouse";
 pub const INTERRUPTED: &str = "interrupted: user input or a stop";
+/// With ": " and more after it when part of the line went out (the brain's
+/// `ran_in_part`); alone when nothing did.
 pub const OFF_TARGET: &str = "off_target_window";
 
 /// What drive mode needs from the display server.
@@ -180,11 +182,10 @@ impl Driver {
 
     /// Between two characters or drag steps: still ours to go on?
     fn check(&self, os: &mut dyn DriveOs, before: u64) -> Result<(), String> {
-        if os.user_input() != before {
+        // None was held when the line began, so a modifier that is down now is
+        // the user's input too, seen before the monitor told of it.
+        if os.user_input() != before || os.user_holds_modifier(&self.held_keysyms())? {
             return Err(INTERRUPTED.into());
-        }
-        if os.user_holds_modifier(&self.held_keysyms())? {
-            return Err(USER_HOLDS_MODIFIER.into());
         }
         Ok(())
     }
@@ -236,7 +237,7 @@ impl Driver {
             if let Some(app) = target
                 && !os.point_on_target(x, y, app)?
             {
-                return Err(OFF_TARGET.into());
+                return Err(format!("{OFF_TARGET}: the drag left the app"));
             }
             os.send(&Op::Motion { x, y })?;
         }
@@ -324,10 +325,15 @@ mod tests {
         /// The user touches something after this many operations.
         touch_after: Option<usize>,
         modifier: bool,
+        /// The user presses a modifier after this many operations, and the
+        /// monitor has not told of it yet.
+        modifier_after: Option<usize>,
         saw_agent: Vec<Vec<u32>>,
         pointer: (f64, f64),
         /// Private mode: x below this is the app; keys go to it.
         app_width: f64,
+        /// Another window covers the app between these x.
+        covered: Option<(f64, f64)>,
         in_front: bool,
         /// The app loses the front after this many operations.
         front_until: Option<usize>,
@@ -360,7 +366,7 @@ mod tests {
         }
         fn user_holds_modifier(&mut self, agent: &[u32]) -> Result<bool, String> {
             self.saw_agent.push(agent.to_vec());
-            Ok(self.modifier)
+            Ok(self.modifier || self.modifier_after.is_some_and(|n| self.sent.len() >= n))
         }
         fn prepare(&mut self, k: &[u32]) -> Result<(), String> {
             self.prepared = k.to_vec();
@@ -373,7 +379,7 @@ mod tests {
             Ok(self.pointer)
         }
         fn point_on_target(&mut self, x: f64, _y: f64, _t: TargetBinding) -> Result<bool, String> {
-            Ok(x < self.app_width)
+            Ok(x < self.app_width && !self.covered.is_some_and(|(from, to)| from < x && x < to))
         }
         fn keys_on_target(&mut self, _t: TargetBinding) -> Result<bool, String> {
             Ok(self.in_front && self.front_until.is_none_or(|n| self.sent.len() < n))
@@ -465,6 +471,13 @@ mod tests {
         os.touch_after = Some(6); // three characters, down and up
         assert_eq!(line(&mut d, &mut os, r#"type "abcdefgh""#).unwrap_err(), INTERRUPTED);
         assert_eq!(os.sent.len(), 6, "{:?}", os.sent);
+        // Shift was up when the line began, so this is the user's input as well.
+        let mut os = Fake {
+            modifier_after: Some(6),
+            ..Default::default()
+        };
+        assert_eq!(line(&mut d, &mut os, r#"type "abcdefgh""#).unwrap_err(), INTERRUPTED);
+        assert_eq!(os.sent.len(), 6, "{:?}", os.sent);
         // A monitor that died can stop nothing, so nothing is posted.
         let mut os = Fake {
             input: u64::MAX,
@@ -511,6 +524,13 @@ mod tests {
             OFF_TARGET
         );
         assert!(os.sent.is_empty());
+        // A window over the way there: the brain must hear that it began.
+        os.covered = Some((150.0, 200.0));
+        let left = private(&mut d, &mut os, "drag 100 100 250 100").unwrap_err();
+        assert!(left.starts_with("off_target_window: "), "{left}");
+        assert!(d.held().is_empty());
+        os.covered = None;
+        os.sent.clear();
         os.front_until = Some(4); // another window comes up after two characters
         assert!(
             private(&mut d, &mut os, r#"type "secret""#)

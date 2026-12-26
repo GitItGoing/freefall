@@ -227,7 +227,15 @@ pub struct Client<T: Transport> {
     answered: Option<Instant>,
     /// A request went out and its task has not ended.
     task_active: bool,
+    /// A line runs right now.
+    running: bool,
+    /// When text was typed last, and `processor_waits` then.
+    typed: Option<(Instant, Duration)>,
+    /// `busy` of the last picture.
+    busy: bool,
     taken_over: bool,
+    /// They did it with Esc, which may have been the first of two.
+    by_escape: bool,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -284,7 +292,11 @@ impl<T: Transport> Client<T> {
             asked_on: None,
             answered: None,
             task_active: false,
+            running: false,
+            typed: None,
+            busy: false,
             taken_over: false,
+            by_escape: false,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -327,6 +339,12 @@ impl<T: Transport> Client<T> {
     /// task.
     pub fn taken_over(&self) -> bool {
         self.taken_over
+    }
+
+    /// Whether it was with Esc: the first press ends a task, so the second one
+    /// of "Esc twice" often comes after the end.
+    pub fn taken_over_by_escape(&self) -> bool {
+        self.taken_over && self.by_escape
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -440,6 +458,21 @@ impl<T: Transport> Client<T> {
         self.changed
     }
 
+    /// Whether the last picture is of an app that may still be drawing what was
+    /// typed, because no processor is free.
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Only for a picture that changed after typing: the others end the wait.
+    fn is_busy(&self) -> bool {
+        let Some((at, waits)) = self.typed.filter(|_| self.changed) else {
+            return false;
+        };
+        let since = self.b.capture.processor_waits().map(|now| now.saturating_sub(waits));
+        since.is_some_and(|waited| waited > at.elapsed() / 2)
+    }
+
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.task_active = true;
         self.taken_over = false;
@@ -536,6 +569,7 @@ impl<T: Transport> Client<T> {
             Some(p) => self.sent.as_ref().is_none_or(|(_, last)| last != p),
             None => frame.jpeg != self.jpeg,
         };
+        self.busy = self.is_busy();
         self.whole = false;
         self.sent = pixels.map(|p| (seq, p));
         self.jpeg = frame.jpeg;
@@ -550,6 +584,7 @@ impl<T: Transport> Client<T> {
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
+            busy: self.busy.then_some(true),
         };
         self.send(ev::FRAME_META, &meta)?;
         let region = plan.region;
@@ -810,6 +845,9 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            // The label of a new session says that no task runs, and often
+            // comes after the request went out.
+            BrainEvent::TaskUpdated(t) if t.state == "active" && !self.taken_over => self.task_active = true,
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
@@ -913,7 +951,14 @@ impl<T: Transport> Client<T> {
             // Taken off first: a stop seen while it is checked reports the
             // rest of the queue, and this one reports itself.
             self.queue.pop_front();
+            self.running = true;
             let result = self.execute(&c);
+            if !result.ok {
+                // The user may have broken it off: the brain hears of a stop
+                // or a takeover before the line that failed because of it.
+                self.poll_user()?;
+            }
+            self.running = false;
             self.finished.push(result);
         }
         self.send_results()
@@ -961,11 +1006,13 @@ impl<T: Transport> Client<T> {
         if self.taken_over && !matches!(line, Line::Release { .. }) {
             return Err(INTERRUPTED.into());
         }
+        let typed = match &line {
+            Line::Type { text } | Line::TypeElement { text, .. } => text.chars().count(),
+            _ => 0,
+        };
         if !self.cfg.mode.posts_nothing() {
-            let typed = match &line {
-                Line::Type { text } | Line::TypeElement { text, .. } => text.chars().count(),
-                _ => 0,
-            };
+            // As long as the brain counts a line and the text before it as one.
+            self.typed = self.typed.filter(|(at, _)| at.elapsed() < Duration::from_secs(1));
             self.acted = Some((FIRST, typed + self.acted.map_or(0, |a| a.1)));
             self.moving_since = None;
         }
@@ -1014,6 +1061,9 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
         let via = self.post(&c.cmd_id, &events, target)?;
+        if typed > 0 {
+            self.typed = self.b.capture.processor_waits().map(|waits| (Instant::now(), waits));
+        }
         Ok(json!({ "via": via }))
     }
 
@@ -1213,23 +1263,27 @@ impl<T: Transport> Client<T> {
     /// flight or the agent holds a key or button, and not in background or
     /// guide mode (the user keeps working elsewhere there). In drive a key, a
     /// click or a scroll takes over for as long as the task runs: between two
-    /// commands the agent decides on a screen the user is changing. Answering
+    /// commands the agent decides on a screen the user is changing. Shift, Ctrl,
+    /// Alt or Super alone changes nothing there: if it is still down at the next
+    /// line, the input backend refuses that one and the model hears why. Answering
     /// a question is no takeover. Esc twice applies in every mode. Both let go
     /// of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide) && self.asking.is_none();
         let moved = e.kind == UserEventKind::MouseMove;
         let answered = moved && self.answered.is_some_and(|t| t.elapsed() < ANSWER_GRACE);
+        let alone = e.kind == UserEventKind::ModifierDown && !self.running;
         let busy = interrupts
             && !answered
-            && (!self.queue.is_empty()
+            && ((!self.queue.is_empty() && !alone)
                 || !self.b.input.held().is_empty()
-                || (self.cfg.mode == Mode::Drive && self.task_active && !moved));
+                || (self.cfg.mode == Mode::Drive && self.task_active && !moved && !alone));
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => {
                 self.taken_over = true;
+                self.by_escape = e.kind == UserEventKind::KeyDown { escape: true };
                 NackScope::UserInput
             }
             Decision::KillAll => {

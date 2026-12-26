@@ -92,6 +92,11 @@ pub trait Capture {
     fn drawn(&mut self, _limit: Duration) -> Option<bool> {
         None
     }
+    /// For how long, since the computer started, some program has had to wait
+    /// for a free processor. None: the system does not say.
+    fn processor_waits(&self) -> Option<Duration> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

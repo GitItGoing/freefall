@@ -46,13 +46,15 @@ def run(
     settles=True,
     first=b"old",
     pictures="full",
+    busy=lambda ms: None,
 ):
     """Seconds from the last action of `turn` to the next request, and what
     that request showed and said. `look(ms)`: the screen that long after the
     first action, None when no picture could be taken. `late`: how long each
     picture is on its way, `meta_s`: how long after it its metadata comes
     (None: never). `fail`: this verb is refused. `reply_s`: how long the model
-    goes on after its last line. `wait_s`: how long a `wait` line takes."""
+    goes on after its last line. `wait_s`: how long a `wait` line takes.
+    `busy(ms)`: what the client says of the picture taken then."""
     brain, provider, _, _ = make(
         [turn, 'done "ok"\n'], dry_run=False, app_response_timeout_s=TIMEOUT, frames_settle=settles, pictures=pictures
     )
@@ -70,11 +72,12 @@ def run(
 
     def tell(f, captured):
         f.meta.update(captured=captured + ASIDE, meta_received=True)
+        f.meta["busy"] = f.changed and busy((captured - seen["first"]) * 1000)  # as the client says it
         brain.ring.notify()
 
     async def take():
         at = 0.03
-        while at < 2.5:
+        while at < 5.5:
             await asyncio.sleep(max(0, seen["first"] + at - brain.clock.now()))
             shot, captured = look(round((brain.clock.now() - seen["first"]) * 1000)), brain.clock.now()
             if shot is not None:
@@ -239,6 +242,51 @@ def test_long_text_gets_time_until_its_last_letters_are_drawn():
     assert 1.1 <= took < 1.2 + SLACK, took
     took, _, _ = run('type "%s"\nwait 1\n' % ("a" * 200), lambda ms: b"%d" % ms)
     assert took < 0.1 + SLACK, took
+
+
+def test_text_that_shows_late_is_waited_for_only_while_no_processor_is_free():
+    line = 'type "%s"\n' % ("a" * 300)
+
+    def drawn(ms):  # done after 2 s, with a pause of 0.1 s before the end
+        return b"%d" % min(43 if 1720 <= ms < 1820 else ms // 40, 50)
+
+    took, shown, _ = run(line, drawn, busy=lambda ms: True)
+    assert shown == b"50" and 2.1 < took < 2.25 + SLACK, (took, shown)
+    # On any other computer the wait is what it was.
+    for no in (lambda ms: None, lambda ms: False, lambda ms: "yes", lambda ms: ms < 1000):
+        took, shown, _ = run(line, drawn, busy=no)
+        assert shown != b"50" and took < TIMEOUT + SLACK, (took, shown)
+    # A short text on a busy computer: as soon as the screen stands still.
+    took, shown, _ = run('type "%s"\n' % ("a" * 100), lambda ms: b"%d" % min(ms // 40, 20), busy=lambda ms: True)
+    assert shown == b"20" and 0.8 < took < 0.95 + SLACK, (took, shown)
+    # A video and a busy computer: not for ever.
+    took, _, told = run(line, lambda ms: b"%d" % ms, busy=lambda ms: True)
+    assert 3 * TIMEOUT - 0.1 < took < 3 * TIMEOUT + SLACK and STILL_CHANGING in told, took
+    # Not for a click, and not when nothing changes.
+    took, _, _ = run("click 10 10\n", lambda ms: b"%d" % ms, busy=lambda ms: True)
+    assert took < 0.19 + SLACK, took
+    took, _, _ = run(line, always(b"old"), busy=lambda ms: True)
+    assert took < 0.15 + SLACK, took
+
+
+def test_a_long_wait_remembers_the_change_after_its_picture_left_the_ring():
+    """Text that is drawn with pauses: once the ring forgot the first pictures, an
+    unchanged one of the pause looked like a screen that never changed."""
+
+    async def go():
+        ring = FrameRing(8)
+        waiting = asyncio.create_task(ring.wait_settled((0.0, 0.0), (0.0, 0.0), 0.07, 0.5, 300))
+        await asyncio.sleep(0)
+        for i in range(1, 25):  # every third one is new: 120 ms are no standstill of 150 ms
+            ring.push(Frame(b"", 1, 1, i / 25, changed=i % 3 == 1, meta={"captured": i / 25}))
+            await asyncio.sleep(0)
+        assert not waiting.done(), waiting
+        for i in range(25, 32):  # the end: the screen stands still from 1 s on
+            ring.push(Frame(b"", 1, 1, i / 25, changed=i == 25, meta={"captured": i / 25}))
+            await asyncio.sleep(0)
+        return await waiting
+
+    assert asyncio.run(go()).t == 29 / 25
 
 
 def test_a_line_after_a_click_does_not_end_the_wait_for_the_click():

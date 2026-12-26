@@ -420,6 +420,8 @@ pub fn run_with_output(
     }
     if c.stopped() {
         output("stopped: you stopped it (Esc twice, or the stop command)".into());
+    } else if c.taken_over_by_escape() {
+        output("stopped: you pressed Esc, so Freefall let go".into());
     } else if c.taken_over() {
         output("stopped: you used the mouse or keyboard, so Freefall let go".into());
     }
@@ -492,6 +494,11 @@ const TYPED: Duration = Duration::from_millis(5);
 /// The same while no picture can be taken: the brain gives up after as long
 /// (app_response_timeout_s).
 const NO_PICTURE: Duration = Duration::from_millis(1500);
+/// While no processor is free after typing (`Client::busy`), the pictures go on
+/// until the screen stood still for as long as the brain asks (STILL_S), at
+/// most this many times NO_PICTURE (BUSY).
+const STILL: Duration = Duration::from_micros(500);
+const BUSY: u32 = 3;
 
 /// When the next picture is due: soon after an action and then often, for as
 /// long as the brain may wait for one.
@@ -536,12 +543,16 @@ impl Pace {
     }
 
     /// A picture was sent, and whether it differs from the one before it;
-    /// `None`: it could not be taken.
-    fn took(&mut self, began: Duration, now: Duration, sent: Option<bool>) {
+    /// `None`: it could not be taken. `busy`: see `Client::busy`.
+    fn took(&mut self, began: Duration, now: Duration, sent: Option<bool>, busy: bool) {
         (self.began, self.taken) = (began, now);
         if sent == Some(true) && self.quick() && !self.changed {
             self.changed = true;
             self.until = Some(now + (CHANGING + TYPED * self.typed as u32).min(NO_PICTURE));
+        }
+        if busy && let Some(until) = self.until {
+            let still = now + CHANGING + STILL * self.typed as u32;
+            self.until = Some(until.max(still.min(self.acted + BUSY * NO_PICTURE)));
         }
         let over = match sent {
             Some(_) => self.until.is_some_and(|t| began >= t),
@@ -625,7 +636,7 @@ fn wait_for_task<T: Transport>(
                 }
                 Err(e) => return Err(e),
             };
-            pace.took(now, elapsed(), sent);
+            pace.took(now, elapsed(), sent, sent.is_some() && c.busy());
         }
     }
     Err(TASK_TIMEOUT.into())
@@ -1373,12 +1384,12 @@ mod tests {
         let ms = Duration::from_millis;
         // The last slow picture was just before the action.
         let (mut pace, mut at) = (Pace::default(), Vec::new());
-        pace.took(ms(990), ms(995), Some(false));
+        pace.took(ms(990), ms(995), Some(false), false);
         pace.acted(ms(1000), ms(30), 0);
         while pace.due() < ms(3600) {
             let t = pace.due().as_millis() as u64 - 1000;
             at.push(t);
-            pace.took(ms(1000 + t), ms(1000 + t + cost), sent(t));
+            pace.took(ms(1000 + t), ms(1000 + t + cost), sent(t), false);
         }
         at
     }
@@ -1399,10 +1410,30 @@ mod tests {
         let mut pace = Pace::default();
         pace.acted(ms(1000), ms(30), 100);
         pace.acted(ms(1010), ms(30), 0); // Return
-        pace.took(ms(1040), ms(1050), Some(true));
-        pace.took(ms(1690), ms(1695), Some(true));
+        pace.took(ms(1040), ms(1050), Some(true), false);
+        pace.took(ms(1690), ms(1695), Some(true), false);
         assert!(pace.quick());
-        pace.took(ms(1700), ms(1705), Some(false));
+        pace.took(ms(1700), ms(1705), Some(false), false);
+        assert!(!pace.quick());
+        // No processor is free: until the text stands still, 0.2 s here, as
+        // the brain waits for that.
+        pace.acted(ms(9000), ms(30), 100);
+        for t in (9040..11000).step_by(40) {
+            pace.took(ms(t), ms(t + 5), Some(true), true);
+            assert!(pace.quick(), "{t}");
+        }
+        for t in (11000..11160).step_by(40) {
+            pace.took(ms(t), ms(t + 5), Some(false), false);
+            assert!(pace.quick(), "{t}");
+        }
+        pace.took(ms(11200), ms(11205), Some(false), false);
+        assert!(!pace.quick());
+        // A video that never stands still: 4.5 s after the action it is over.
+        pace.acted(ms(20000), ms(30), 100_000);
+        pace.took(ms(20030), ms(20035), Some(true), true);
+        pace.took(ms(24490), ms(24495), Some(true), true);
+        assert!(pace.quick());
+        pace.took(ms(24500), ms(24505), Some(true), true);
         assert!(!pace.quick());
         // A slow capture still leaves a pause for commands in between, and
         // the last one still began late enough.
@@ -1428,11 +1459,11 @@ mod tests {
         assert_eq!(pace.due(), ms(5030), "however long ago the last picture was");
         pace.acted(ms(5025), ms(30), 0);
         assert_eq!(pace.due(), ms(5055));
-        pace.took(ms(5055), ms(5080), Some(true));
+        pace.took(ms(5055), ms(5080), Some(true), false);
         pace.acted(ms(5200), ms(30), 0);
-        pace.took(ms(5590), ms(5600), Some(false));
+        pace.took(ms(5590), ms(5600), Some(false), false);
         assert!(pace.quick(), "what came before the second action does not count");
-        pace.took(ms(5630), ms(5640), Some(false));
+        pace.took(ms(5630), ms(5640), Some(false), false);
         assert!(!pace.quick());
         pace.acted(ms(5645), Duration::ZERO, 0);
         assert_eq!(pace.due(), ms(5645), "after a `wait` at once");

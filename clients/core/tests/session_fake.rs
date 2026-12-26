@@ -2120,6 +2120,170 @@ fn a_stop_or_a_click_during_the_read_before_a_line_keeps_the_line_back() {
     }
 }
 
+/// The brain sends the label of a new session, which says that no task runs.
+/// The request is often out already when it arrives, and the click was ignored.
+#[test]
+fn a_takeover_counts_when_the_first_label_came_after_the_request() {
+    let (mut c, mut brain, _h, _user) = asking_session();
+    c.send_text("do it").unwrap();
+    brain.expect("input.text.append");
+    let label = |text: &str| ("computer.label.updated", json!({ "label": text }));
+    let task = |state: &str| {
+        let data = json!({"task_id": "1", "title": "do it", "state": state, "notes": [], "duration_s": 0.0});
+        ("task.updated", data)
+    };
+    let mut hear = |c: &mut Client<_>, (kind, data): (&str, Value)| {
+        brain.say(kind, data);
+        c.pump(T).unwrap();
+    };
+    for said in [label("Listening"), task("active"), label("Thinking")] {
+        hear(&mut c, said);
+    }
+    c.set_user_monitor(monitor(vec![vec![CLICK], vec![CLICK]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+    assert!(c.taken_over());
+    // What the brain wrote before it heard of that starts nothing again.
+    hear(&mut c, task("active"));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+
+    // After the end of a task a click is only a click.
+    c.send_text("again").unwrap();
+    for said in [task("active"), task("done"), label("Listening")] {
+        hear(&mut c, said);
+    }
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    assert!(!c.taken_over());
+}
+
+/// Shift alone changes nothing on the screen: if it is still down at the next
+/// line, that line is refused and the model hears why. In the middle of a line
+/// it ends the line and the task, as any key does.
+#[test]
+fn a_modifier_alone_takes_over_only_in_the_middle_of_a_line() {
+    let shift = UserEvent {
+        kind: UserEventKind::ModifierDown,
+        ..CLICK
+    };
+    let (mut c, mut brain, h) = drive_session();
+    c.send_text("write it").unwrap();
+    brain.expect("input.text.append");
+    c.set_user_monitor(monitor(vec![vec![shift], vec![shift], vec![shift]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Ignore);
+    // Before a line, and while one runs that takes no notice.
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "press a")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert!(!c.taken_over());
+
+    *h.fail_after.borrow_mut() = Some(0);
+    c.set_user_monitor(monitor(vec![vec![], vec![shift]]));
+    brain.say("computer.commands", json!({"cmds": [cmd("c2", "type \"abc\"")]}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("user-input"));
+    assert!(c.taken_over() && !c.taken_over_by_escape());
+
+    // With another key it is the user at work.
+    c.send_text("again").unwrap();
+    let copy = UserEvent {
+        kind: UserEventKind::KeyDown { escape: false },
+        ..CLICK
+    };
+    c.set_user_monitor(monitor(vec![vec![shift, copy]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+}
+
+/// The brain stops the task on whichever comes first, and only the stop says
+/// why: a long text that the user broke off used to end as "command failed".
+#[test]
+fn a_line_the_user_broke_off_is_reported_after_what_they_did() {
+    for (during, scope, by_escape) in [
+        (vec![CLICK], "user-input", false),
+        (vec![esc(1.0)], "user-input", true),
+        (vec![esc(1.0), esc(1.2)], "user-input", true),
+    ] {
+        let (mut c, mut brain, h) = drive_session();
+        c.send_text("write it").unwrap();
+        brain.expect("input.text.append");
+        // Nothing when the line starts, then this while it types.
+        c.set_user_monitor(monitor(vec![vec![], during.clone()]));
+        *h.fail_after.borrow_mut() = Some(0);
+        brain.say(
+            "computer.commands",
+            json!({"cmds": [cmd("c1", "type \"abc\""), cmd("c2", "press a")]}),
+        );
+        c.pump(T).unwrap();
+        assert_eq!(brain.expect("computer.input.nack")["scope"], json!(scope));
+        assert_eq!((c.taken_over(), c.taken_over_by_escape()), (true, by_escape));
+        assert_eq!(c.stopped(), during.len() == 2, "the second Esc counts when it is there");
+        let mut ids = Vec::new();
+        while ids.len() < 2 {
+            let (kind, data) = brain.next();
+            if kind == "computer.command.results" {
+                ids.extend(data["results"].as_array().unwrap().iter().map(|r| r["cmd_id"].clone()));
+            }
+        }
+        ids.sort_by_key(|id| id.to_string());
+        assert_eq!(ids, [json!("c1"), json!("c2")], "each once");
+    }
+}
+
+/// A picture after typing says when no processor was free, so that the brain
+/// gives the app longer to draw the text.
+#[test]
+fn a_changed_picture_after_typing_says_that_no_processor_is_free() {
+    let (mut c, mut brain, h) = drive_session();
+    let waits = |s: u64| *h.processor_waits.borrow_mut() = Some(Duration::from_secs(s));
+    let mut next = 0;
+    let mut busy = |c: &mut Client<MemTransport>, brain: &mut Brain, changed: bool| {
+        next += u8::from(changed);
+        *h.pictures.borrow_mut() = vec![Ok(vec![next])].into();
+        assert!(c.capture_quick().unwrap());
+        brain.expect("media");
+        let told = brain.expect("media.frame.meta").get("busy").cloned();
+        assert_eq!(told.is_some(), c.busy());
+        told
+    };
+    waits(100);
+    assert_eq!(busy(&mut c, &mut brain, true), None, "nothing was typed");
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"abc\"")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(
+        busy(&mut c, &mut brain, true),
+        None,
+        "what was before the text does not count"
+    );
+    waits(200);
+    assert_eq!(busy(&mut c, &mut brain, true), Some(json!(true)));
+    assert_eq!(busy(&mut c, &mut brain, false), None, "the screen stands still");
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "press return")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(busy(&mut c, &mut brain, true), Some(json!(true)), "part of the text");
+    // The count went back, or the system does not say (any more).
+    waits(1);
+    assert_eq!(busy(&mut c, &mut brain, true), None);
+    *h.processor_waits.borrow_mut() = None;
+    assert_eq!(busy(&mut c, &mut brain, true), None);
+    let r = command(&mut brain, &mut c, json!([cmd("c3", "type \"abc\"")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    waits(900);
+    assert_eq!(busy(&mut c, &mut brain, true), None, "unknown at the start");
+}
+
+/// A line that failed by itself is no takeover.
+#[test]
+fn a_line_that_fails_by_itself_leaves_the_task_going() {
+    let (mut c, mut brain, h) = drive_session();
+    c.send_text("write it").unwrap();
+    brain.expect("input.text.append");
+    c.set_user_monitor(monitor(vec![vec![], vec![MOVE]]));
+    *h.fail_after.borrow_mut() = Some(0);
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "type \"abc\"")]));
+    assert_eq!(r[0]["ok"], json!(false));
+    assert!(!c.taken_over() && brain.idle());
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "type \"abc\"")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+}
+
 #[test]
 fn a_command_sent_before_the_brain_heard_of_the_takeover_never_runs() {
     let (mut c, mut brain, h) = drive_session();

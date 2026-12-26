@@ -433,3 +433,150 @@ fn drive_end_to_end() {
     let after = x.key_map().unwrap();
     assert_eq!(after.spare(), keyboard.spare(), "every borrowed key was given back");
 }
+
+const LENDS: &str = "FREEFALL_E2E_LENDS";
+
+/// The other side of the next test: a Freefall that types `$FREEFALL_E2E_LENDS`
+/// and then waits to be killed.
+#[test]
+fn a_client_that_is_killed() {
+    let Ok(text) = std::env::var(LENDS) else { return };
+    let (monitor, _user) = ChannelMonitor::new();
+    let mut input = XTestInput::new(X11::connect().unwrap(), monitor.input_count(), Posted::default()).unwrap();
+    go(&mut input, &format!("type {}", serde_json::to_string(&text).unwrap()));
+    println!("\nTYPED");
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// Type `text` in a client of its own and kill it as the kernel does.
+fn killed_after(text: &str) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_client_that_is_killed", "--nocapture"])
+        .env(LENDS, text)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let typed = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .any(|line| line.unwrap() == "TYPED");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(typed);
+}
+
+#[test]
+fn keys_a_killed_client_borrowed_are_taken_back() {
+    if std::env::var("FREEFALL_LINUX_E2E").as_deref() != Ok("1") {
+        eprintln!("skipped: run clients/linux/scripts/e2e.sh (sets FREEFALL_LINUX_E2E=1)");
+        return;
+    }
+    let x = X11::connect().unwrap();
+    let (conn, _) = x11rb::connect(None).unwrap();
+    let spare = || x.key_map().unwrap().spare();
+    let chars = |from: u32, n: u32| -> String { (from..from + n).map(|c| char::from_u32(c).unwrap()).collect() };
+    let new = || {
+        let (monitor, user) = ChannelMonitor::new();
+        let input = XTestInput::new(X11::connect().unwrap(), monitor.input_count(), Posted::default()).unwrap();
+        (input, user)
+    };
+    let types = |input: &mut XTestInput, text: &str| go(input, &format!("type \"{text}\""));
+    let syms = |code: u8| {
+        let map = x.key_map().unwrap();
+        let per = usize::from(map.per_keycode);
+        let at = usize::from(code - map.min_keycode) * per;
+        map.syms[at..at + per].to_vec()
+    };
+    let assign = |code: u8, syms: &[u32]| {
+        conn.change_keyboard_mapping(1, code, syms.len() as u8, syms)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    // Two keys the user made with xmodmap: a character of their own, and one
+    // that Freefall borrows as well.
+    let before = spare();
+    let (own, same) = (before[0], before[1]);
+    assign(own, &[0x0100_4e2d]);
+    assign(same, &[0xe9]);
+    let (own_syms, same_syms) = (syms(own), syms(same));
+    let start = spare();
+    let few = start.len() as u32 / 2;
+
+    // Killed again and again: without help the third finds no free keycode.
+    for i in 0..4 {
+        killed_after(&chars(0x5000 + i * 100, start.len() as u32));
+        assert!(spare().len() < 3, "a killed client gives nothing back: {:?}", spare());
+    }
+    eprintln!("{} spare keys, left behind: {:x?}", start.len(), syms(start[0]));
+    let (mut input, _user) = new();
+    types(&mut input, &chars(0x6000, 2 * start.len() as u32));
+    drop(input);
+    assert_eq!(spare(), start, "all taken back");
+    // One that types nothing takes them back as well.
+    killed_after(&chars(0x5000, few));
+    assert_eq!(spare().len(), start.len() - few as usize);
+    drop(new());
+    assert_eq!(spare(), start);
+
+    // The keys of a Freefall that still runs stay its own.
+    let (mut first, _user) = new();
+    types(&mut first, &chars(0x5000, few));
+    let (mut second, _user) = new();
+    types(&mut second, &chars(0x6000, few));
+    assert_eq!(spare().len(), start.len() - 2 * few as usize);
+    drop(second);
+    assert_eq!(spare().len(), start.len() - few as usize);
+    types(&mut first, &chars(0x5000, few));
+    drop(first);
+    assert_eq!(spare(), start);
+
+    // Since the kill the user gave one of the keys a character of their own.
+    killed_after(&chars(0x5000, few));
+    let left = *start.iter().find(|c| !spare().contains(c)).unwrap();
+    assign(left, &[0x0100_5b57]);
+    drop(new());
+    assert_eq!(syms(left)[0], 0x0100_5b57);
+    assert_eq!(spare().len(), start.len() - 1);
+    assign(left, &[0]);
+    // A new layout writes the whole map: what is on it is the user's.
+    killed_after(&chars(0x5000, few));
+    setxkbmap(&["-layout", "de"]);
+    let german = x.key_map().unwrap().syms;
+    drop(new());
+    assert!(x.key_map().unwrap().syms == german);
+    setxkbmap(&["-layout", "us"]);
+    assign(own, &[0x0100_4e2d]);
+    assign(same, &[0xe9]);
+
+    // A list that is no list.
+    let list = conn
+        .intern_atom(false, b"_FREEFALL_LENT_KEYS")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let root = conn.setup().roots[0].root;
+    let junk = [&[9999, 1, 2, 0, 0, 0, 38, 0x62, 0x42, u32::from(own), 0, 0][..], &[7]].concat();
+    conn.change_property32(PropMode::REPLACE, root, list, AtomEnum::CARDINAL, &junk)
+        .unwrap()
+        .check()
+        .unwrap();
+    let whole = x.key_map().unwrap().syms;
+    drop(new());
+    assert!(x.key_map().unwrap().syms == whole);
+    assert_eq!((syms(own), syms(same)), (own_syms, same_syms), "the user's own keys");
+    let mut took: Vec<Duration> = (0..21)
+        .map(|_| {
+            let x = X11::connect().unwrap();
+            let (monitor, _user) = ChannelMonitor::new();
+            let start = Instant::now();
+            let _input = XTestInput::new(x, monitor.input_count(), Posted::default()).unwrap();
+            start.elapsed()
+        })
+        .collect();
+    took.sort();
+    eprintln!("a start takes {:?}, at most {:?}", took[10], took[20]);
+    assign(own, &[0]);
+    assign(same, &[0]);
+    assert_eq!(spare(), before);
+}

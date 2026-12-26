@@ -783,6 +783,10 @@ class Session:
                             and cap <= ts
                         ):
                             f.meta["captured"] = float(cap)
+                        # Typed text may still be on its way to the screen
+                        # (ring.wait_settled).
+                        if d.get("busy") is True:
+                            f.meta["busy"] = True
                         # The JPEG comes first: until this arrives, _settle
                         # cannot tell whether the frame says when it was captured.
                         f.meta["meta_received"] = True

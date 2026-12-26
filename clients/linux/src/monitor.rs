@@ -32,9 +32,19 @@ pub const XI_RAW_BUTTON_RELEASE: u16 = 16;
 pub const XI_RAW_MOTION: u16 = 17;
 
 /// One raw XI2 event to a user event. `escape` are the keycodes that carry
-/// the Escape keysym; `xtest` the XTest slave device ids.
-pub fn from_raw(evtype: u16, detail: u32, sourceid: u16, escape: &[u32], xtest: &[u16], t: f64) -> Option<UserEvent> {
+/// the Escape keysym; `modifiers` those of Shift, Ctrl, Alt and Super; `xtest`
+/// the XTest slave device ids.
+pub fn from_raw(
+    evtype: u16,
+    detail: u32,
+    sourceid: u16,
+    escape: &[u32],
+    modifiers: &[u32],
+    xtest: &[u16],
+    t: f64,
+) -> Option<UserEvent> {
     let kind = match evtype {
+        XI_RAW_KEY_PRESS if modifiers.contains(&detail) && !escape.contains(&detail) => UserEventKind::ModifierDown,
         XI_RAW_KEY_PRESS => UserEventKind::KeyDown {
             escape: escape.contains(&detail),
         },
@@ -211,14 +221,19 @@ impl SignalTx {
                 e.tag != EVENT_TAG
                     && matches!(
                         e.kind,
-                        UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll
+                        UserEventKind::KeyDown { .. }
+                            | UserEventKind::ModifierDown
+                            | UserEventKind::MouseDown
+                            | UserEventKind::Scroll
                     )
             }
         };
+        // Sent first: who sees the count finds the reason in the channel.
+        let sent = self.tx.send(signal);
         if counts {
             self.count.fetch_add(1, Ordering::SeqCst);
         }
-        self.tx.send(signal)
+        sent
     }
 }
 
@@ -434,28 +449,32 @@ mod tests {
     #[test]
     fn raw_events_map_and_xtest_is_tagged() {
         let esc = [9];
-        let key = from_raw(XI_RAW_KEY_PRESS, 9, 3, &esc, &[4, 5], 1.0).unwrap();
+        let key = from_raw(XI_RAW_KEY_PRESS, 9, 3, &esc, &[50], &[4, 5], 1.0).unwrap();
         assert_eq!((key.kind, key.tag), (UserEventKind::KeyDown { escape: true }, 0));
-        let ours = from_raw(XI_RAW_KEY_PRESS, 9, 5, &esc, &[4, 5], 1.0).unwrap();
+        let ours = from_raw(XI_RAW_KEY_PRESS, 9, 5, &esc, &[50], &[4, 5], 1.0).unwrap();
         assert_eq!(ours.tag, EVENT_TAG);
         assert_eq!(
-            from_raw(XI_RAW_KEY_PRESS, 38, 3, &esc, &[], 1.0).unwrap().kind,
+            from_raw(XI_RAW_KEY_PRESS, 38, 3, &esc, &[50], &[], 1.0).unwrap().kind,
             UserEventKind::KeyDown { escape: false }
         );
         assert_eq!(
-            from_raw(XI_RAW_BUTTON_PRESS, 4, 3, &esc, &[], 1.0).unwrap().kind,
+            from_raw(XI_RAW_BUTTON_PRESS, 4, 3, &esc, &[50], &[], 1.0).unwrap().kind,
             UserEventKind::Scroll
         );
-        assert_eq!(from_raw(XI_RAW_BUTTON_RELEASE, 5, 3, &esc, &[], 1.0), None);
+        assert_eq!(from_raw(XI_RAW_BUTTON_RELEASE, 5, 3, &esc, &[50], &[], 1.0), None);
         assert_eq!(
-            from_raw(XI_RAW_BUTTON_PRESS, 1, 3, &esc, &[], 1.0).unwrap().kind,
+            from_raw(XI_RAW_BUTTON_PRESS, 1, 3, &esc, &[50], &[], 1.0).unwrap().kind,
             UserEventKind::MouseDown
         );
         assert_eq!(
-            from_raw(XI_RAW_MOTION, 0, 3, &esc, &[], 1.0).unwrap().kind,
+            from_raw(XI_RAW_MOTION, 0, 3, &esc, &[50], &[], 1.0).unwrap().kind,
             UserEventKind::MouseMove
         );
-        assert_eq!(from_raw(2, 0, 3, &esc, &[], 1.0), None);
+        let shift = |detail| from_raw(XI_RAW_KEY_PRESS, detail, 3, &esc, &[50, 9], &[], 1.0).unwrap();
+        assert_eq!(shift(50).kind, UserEventKind::ModifierDown);
+        assert_eq!(shift(38).kind, UserEventKind::KeyDown { escape: false });
+        assert_eq!(shift(9).kind, UserEventKind::KeyDown { escape: true }, "a stop first");
+        assert_eq!(from_raw(2, 0, 3, &esc, &[50], &[], 1.0), None);
         assert!(is_xtest_device("Virtual core XTEST keyboard"));
         assert!(!is_xtest_device("AT Translated Set 2 keyboard"));
     }
@@ -486,7 +505,7 @@ mod tests {
     fn a_stop_or_a_dead_thread_is_esc_twice_to_the_core() {
         let (mut m, tx) = ChannelMonitor::new();
         assert!(m.drain().is_empty());
-        let user = from_raw(XI_RAW_KEY_PRESS, 38, 3, &[9], &[], 0.1).unwrap();
+        let user = from_raw(XI_RAW_KEY_PRESS, 38, 3, &[9], &[50], &[], 0.1).unwrap();
         tx.send(Signal::User(user)).unwrap();
         assert_eq!(m.drain(), vec![user]);
         // A single real Esc earlier does not change the outcome.
@@ -517,7 +536,7 @@ mod tests {
         let mut m = ChannelMonitor::join(vec![keys, file]).unwrap();
         assert!(m.drain().is_empty());
         // Esc twice from the X11 side still stops through the core arbiter.
-        let esc = from_raw(XI_RAW_KEY_PRESS, 9, 3, &[9], &[], 0.1).unwrap();
+        let esc = from_raw(XI_RAW_KEY_PRESS, 9, 3, &[9], &[50], &[], 0.1).unwrap();
         keys_tx.send(Signal::User(esc)).unwrap();
         keys_tx.send(Signal::User(esc)).unwrap();
         assert!(kills(&m.drain(), &mut InputArbiter::new()), "Esc twice");
@@ -637,6 +656,8 @@ mod tests {
         keys_tx.send(user(UserEventKind::Scroll, 0)).unwrap();
         file_tx.send(Signal::Stop).unwrap();
         assert_eq!(count.get(), 3);
+        keys_tx.send(user(UserEventKind::ModifierDown, 0)).unwrap();
+        assert_eq!(count.get(), 4, "Shift in the middle of a text");
         drop(file_tx);
         assert_eq!(count.get(), u64::MAX, "one of the stops is gone");
         assert_eq!(InputCount::default().get(), 0);

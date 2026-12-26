@@ -27,6 +27,7 @@ with the code `bad_event` it sends the next one whole. With the capability
 `frames.settle` it sends one soon after every line that can change the screen
 and then one every 40 ms or so for a short time, unchanged ones too, and an
 `ax.elements` for the newest: `unchanged` while the picture stays the same.
+It says `busy` on a changed frame while no processor is free to draw typed text.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.

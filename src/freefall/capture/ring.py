@@ -23,6 +23,10 @@ CHANGING_S = 0.1
 # with pauses, so the screen must also stand still for STILL_S per character.
 TYPED_S = 0.005
 STILL_S = 0.0005
+# The time for changes, and the whole wait, are this many times as long when no
+# processor was free at the last change (`busy` in its frame's metadata): the
+# letters come, but late.
+BUSY = 3
 
 
 class FrameRing:
@@ -139,10 +143,14 @@ class FrameRing:
         line that should change the screen; None: any such frame will do. The
         screen changed after it: the first frame equal to the one before, or
         CHANGING_S after the first change; both later when `typed` characters
-        went out. Nothing changed: `limit` s after it.
+        went out, and that one much later while the computer is `busy`. Nothing
+        changed: `limit` s after it.
 
         All by when frames were captured, so a slow or late one is not taken
         for what it does not show. None: no such frame came within `timeout`."""
+
+        # When, and whether `busy`; the ring forgets frames before a long wait ends.
+        changed: dict[float, bool] = {}
 
         def settled(f: Frame) -> bool:
             if age(f, last) <= 0:
@@ -150,14 +158,20 @@ class FrameRing:
             if awaited is None:
                 return True
             now = age(f, awaited)
-            changes = [c for g in self._frames if g.changed and 0 < (c := age(g, awaited)) <= now]
+            for g in self._frames:
+                if g.changed and (c := age(g, awaited)) > 0:
+                    changed[c] = typed > 0 and g.meta.get("busy") is True
+            changes = [c for c in changed if c <= now]
             if not changes:
                 return now >= limit
-            return now - changes[0] >= CHANGING_S + TYPED_S * typed or (
-                not f.changed and now - changes[-1] >= STILL_S * typed
-            )
+            changing = (CHANGING_S + TYPED_S * typed) * (BUSY if changed[max(changes)] else 1)
+            return now - min(changes) >= changing or (not f.changed and now - max(changes) >= STILL_S * typed)
 
-        return await self.wait_for(settled, timeout)
+        frame = await self.wait_for(settled, timeout)
+        # The newest one's metadata may still be on its way.
+        if frame is None and any(changed[c] for c in sorted(changed)[-3:]):
+            frame = await self.wait_for(settled, timeout * (BUSY - 1))
+        return frame
 
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
         """First frame marked changed that shows the screen after an action.

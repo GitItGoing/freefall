@@ -1082,6 +1082,10 @@ impl Capture for X11Capture {
             .as_ref()?
             .wait(limit)
     }
+
+    fn processor_waits(&self) -> Option<Duration> {
+        crate::proc::processor_waits()
+    }
 }
 
 // ------------------------------------------------------------------ drive-mode input
@@ -1095,6 +1099,17 @@ const TYPE_GAP: Duration = Duration::from_millis(4);
 const MAP_SETTLE: Duration = Duration::from_millis(80);
 /// How long a busy app may take to read what was typed.
 const APP_WAIT: Duration = Duration::from_secs(5);
+
+/// The list of lent keycodes on the root window: keycode, plain keysym, Shift
+/// keysym. The keyboard map outlives a client that is killed, and so does this.
+/// The selection of the same name belongs to the Freefall that writes the list:
+/// the server takes it away when that client is gone, however it ended.
+const LENT_KEYS: &[u8] = b"_FREEFALL_LENT_KEYS";
+/// More than all keycodes there are, in 32-bit values.
+const LENT_KEYS_MAX: u32 = 4096;
+
+/// The two columns on each lent keycode.
+type Lent = HashMap<u8, [u32; 2]>;
 
 /// A key that is down, and the Shift pressed with it to type its character.
 #[derive(Debug, Clone, Copy)]
@@ -1113,15 +1128,59 @@ struct XTest {
     /// Characters the layout lacks, on keycodes no key uses: the two columns
     /// of each.
     borrowed: Vec<([u32; 2], u8)>,
-    /// Every keycode that still carries something of ours: not in `map`, and
-    /// given back when the session ends.
-    lent: HashMap<u8, [u32; 2]>,
+    /// Every keycode that still carries something of ours, or of an earlier
+    /// client that was killed: not in `map`, and given back when the session
+    /// ends.
+    lent: Lent,
+    /// Where `lent` is written down for the client after this one. None:
+    /// another Freefall that runs has it.
+    list: Option<u32>,
     /// The keys of the line in progress, so a long one borrows many at a time.
     line: Vec<u32>,
     down: HashMap<u32, Down>,
 }
 
+/// The list of lent keys, taken over: its name, and what an earlier client left
+/// in the map. None and nothing while another Freefall has it: its keys are in
+/// use.
+fn take_list(x: &X11, map: &KeyMap) -> Result<(Option<u32>, Lent), String> {
+    let c = &x.conn;
+    let list = c.intern_atom(false, LENT_KEYS).map_err(e)?.reply().map_err(e)?.atom;
+    let owner = c.get_selection_owner(list).map_err(e)?;
+    let left = c.get_property(false, x.root, list, AtomEnum::CARDINAL, 0, LENT_KEYS_MAX);
+    if owner.reply().map_err(e)?.owner != x11rb::NONE {
+        return Ok((None, Lent::new()));
+    }
+    let left = left.map_err(e)?.reply().map_err(e)?;
+    c.set_selection_owner(x.root, list, x11rb::CURRENT_TIME)
+        .map_err(e)?
+        .check()
+        .map_err(e)?;
+    let left = words(Some(&left))
+        .chunks_exact(3)
+        .filter_map(|key| Some((u8::try_from(key[0]).ok()?, [key[1], key[2]])))
+        // What carries another character by now is the user's.
+        .filter(|(code, pair)| *pair != [0, 0] && map.carries(*code, *pair))
+        .collect();
+    Ok((Some(list), left))
+}
+
 impl XTest {
+    /// Write down what `lent` and `next` say, before the map changes.
+    fn write_list(&self, next: &[([u32; 2], u8)]) -> Result<(), String> {
+        let Some(list) = self.list else { return Ok(()) };
+        let lent = self.lent.iter().map(|(code, pair)| (*pair, *code));
+        let keys: Vec<u32> = lent
+            .chain(next.iter().copied())
+            .flat_map(|([low, high], code)| [u32::from(code), low, high])
+            .collect();
+        self.x
+            .conn
+            .change_property32(xproto::PropMode::REPLACE, self.x.root, list, AtomEnum::CARDINAL, &keys)
+            .map_err(e)?;
+        Ok(())
+    }
+
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {
         // The monitor must know it as the agent's before it can arrive.
         match kind {
@@ -1235,7 +1294,9 @@ impl XTest {
                 keep
             });
         }
-        for (pair, code) in missing.into_iter().zip(free) {
+        let next: Vec<([u32; 2], u8)> = missing.into_iter().zip(free).collect();
+        self.write_list(&next)?;
+        for (pair, code) in next {
             // Remembered first: a change that failed half way is given back.
             self.borrowed.push((pair, code));
             self.lent.insert(code, pair);
@@ -1308,6 +1369,9 @@ impl XTest {
             }
         }
         self.borrowed.clear();
+        if let Some(list) = self.list {
+            let _ = self.x.conn.delete_property(self.x.root, list);
+        }
         let _ = self.x.conn.sync();
     }
 }
@@ -1417,6 +1481,7 @@ impl XTestInput {
             .map_err(e)?
             .ok_or("the X server lacks XTest")?;
         let map = x.key_map()?;
+        let (list, lent) = take_list(&x, &map)?;
         Ok(XTestInput {
             os: XTest {
                 x,
@@ -1424,7 +1489,8 @@ impl XTestInput {
                 posted,
                 map,
                 borrowed: Vec::new(),
-                lent: HashMap::new(),
+                lent,
+                list,
                 line: Vec::new(),
                 down: HashMap::new(),
             },
@@ -1491,7 +1557,10 @@ pub fn start_monitor(tx: monitor::SignalTx, posted: Posted) -> Result<(), String
     if (v.major_version, v.minor_version) < (2, 0) {
         return Err("the X server lacks XInput 2".into());
     }
-    let escape: Vec<u32> = x.key_map()?.codes(keysyms::ESCAPE).into_iter().map(u32::from).collect();
+    let map = x.key_map()?;
+    let codes = |sym: u32| map.codes(sym).into_iter().map(u32::from);
+    let escape: Vec<u32> = codes(keysyms::ESCAPE).collect();
+    let modifiers: Vec<u32> = keysyms::MODIFIERS.into_iter().flat_map(codes).collect();
     let devices = x
         .conn
         .xinput_xi_query_device(0u16)
@@ -1540,7 +1609,7 @@ pub fn start_monitor(tx: monitor::SignalTx, posted: Posted) -> Result<(), String
                 let ours = |kind, detail, source| xtest.contains(&source) && posted.is_ours(kind, detail);
                 if let Some((kind, detail, source)) = raw
                     && let agent = if ours(kind, detail, source) { &xtest[..] } else { &[] }
-                    && let Some(u) = monitor::from_raw(kind, detail, source, &escape, agent, t)
+                    && let Some(u) = monitor::from_raw(kind, detail, source, &escape, &modifiers, agent, t)
                     && tx.send(monitor::Signal::User(u)).is_err()
                 {
                     return; // the session ended

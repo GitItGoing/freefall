@@ -3,6 +3,7 @@
 import base64
 import math
 import os
+import re
 import traceback
 from io import BytesIO
 
@@ -305,8 +306,8 @@ class WireSink(Executor):
 
 # Client refusals the planner can work around. Nothing was posted for any of
 # them, so another turn is safe. A failed post or anything unknown still
-# stops the task, and so does every refusal in Drive mode, where
-# the real pointer and keyboard are in play.
+# stops the task, and so does every refusal in Drive mode, where the real
+# pointer and keyboard are in play, but for LINUX_DRIVE_REFUSALS.
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 
@@ -364,6 +365,63 @@ def hangs(error, cmd):
         f"{cmd.as_written} may have run or not, or in part: the app does not answer. "
         "Wait with w MS and look at the screen before you try again."
     )
+
+
+# What the Linux client refuses in Drive mode, and what the model can do about
+# it. Nothing of the line ran, except where `ran_in_part` says so. Anything else
+# (the X server is gone, a key that could not be let go) stops the task.
+LINUX_NO_ACTION = "that element cannot be used that way. Click it by its position, or type with the keyboard."
+LINUX_NO_KEY = "this keyboard cannot type that. Use other keys or characters."
+LINUX_DRIVE_REFUSALS = {
+    "bad_command: release Shift": "the user holds Shift, Ctrl, Alt, AltGr or Super, which would change what your "
+    "keys and clicks do. Wait with w MS and look at the screen before you try again.",
+    "off_target_window": "the app of this session is not in front there, and nothing may reach another app. Click a "
+    "part of its window that can be seen, use a listed element (press #N, type #N), or ask the user with say to "
+    "bring the window back.",
+    "bad_command: could not open it": "it did not open. Reach it another way, or tell the user with say.",
+    "bad_command: the element has no": LINUX_NO_ACTION,
+    "bad_command: the action was refused": LINUX_NO_ACTION,
+    "bad_command: focus was refused": LINUX_NO_ACTION,
+    "bad_command: the field refused the text": LINUX_NO_ACTION,
+    "bad_command: no free keycode": LINUX_NO_KEY,
+    "bad_command: this keyboard has no such modifier": LINUX_NO_KEY,
+    **{code: RECOVERY_HINTS[code] for code in ("open_not_found", "off_target_app", "element_disabled")},
+}
+
+
+def ran_in_part(error):
+    """Whether the Linux client says this only in the middle of a text or a drag."""
+    return error.startswith(("off_target_window:", "bad_command: no free keycode"))
+
+
+def refused_in_drive(error, cmd, session):
+    """The feedback for a line the Linux client refused in Drive mode, else None."""
+    if not isinstance(error, str) or session.mode != "drive" or session.platform != "linux":
+        return None
+    hint = next((h for text, h in LINUX_DRIVE_REFUSALS.items() if re.match(re.escape(text) + r"\b", error)), None)
+    if hint is None:
+        return None
+    if ran_in_part(error):
+        return f"{cmd.as_written} may have run in part, so look at the screen before you try again: {hint}"
+    return f"{cmd.as_written} did not run: {hint}"
+
+
+# What a client answers when the user broke the line off or stopped the task.
+USER_STOPS = {
+    "interrupted:": "the user took over",
+    "bad_command: interrupted by the user": "the user took over",
+    "bad_command: stopped by the user": "the user stopped it",
+}
+
+
+def user_stop(error):
+    """The words for a line that the user's own input or a stop ended, else None."""
+    return next((why for text, why in USER_STOPS.items() if str(error).startswith(text)), None)
+
+
+def stop_reason(cmd, error):
+    """Why the task ends on this line, in one short line for the user."""
+    return user_stop(error) or f"{cmd.verb} failed: {' '.join(redact(str(error)).split())}"[:200]
 
 
 def in_parts(cmd):
@@ -491,7 +549,9 @@ class SessionBrain(Brain):
             self._done_summary = None
             self._refused_turn = True
             self.interrupt("command rejected")
-            if held_back(error, s, frame):
+            if user_stop(error):
+                self.killswitch.trigger(stop_reason(cmd, error))
+            elif held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
@@ -507,6 +567,10 @@ class SessionBrain(Brain):
                 self._recoveries += 1
                 self.feedback.append(why)
                 self._refused_may_have_run = True
+            elif (why := refused_in_drive(error, cmd, s)) and self._recoveries < MAX_RECOVERIES:
+                self._recoveries += 1
+                self.feedback.append(why)
+                self._refused_may_have_run = ran_in_part(error)
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
@@ -515,7 +579,7 @@ class SessionBrain(Brain):
             elif error == NO_ACKNOWLEDGEMENT:
                 self.killswitch.trigger("the app did not answer, so the last line may have run")
             else:
-                self.killswitch.trigger("command failed")
+                self.killswitch.trigger(stop_reason(cmd, error))
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
@@ -550,7 +614,7 @@ class SessionBrain(Brain):
             self._recoveries += 1
             self.feedback.append(why)
         else:
-            self.killswitch.trigger("command failed")
+            self.killswitch.trigger("the model kept writing texts too long for one type line")
         return True
 
     async def report(self, timing):
