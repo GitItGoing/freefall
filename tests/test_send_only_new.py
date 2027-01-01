@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 from fake_vendor import Vendor
@@ -318,16 +319,69 @@ def test_a_connection_that_closed_before_the_task_is_opened_again(monkeypatch, t
     warmed(monkeypatch, tmp_path, work)
 
 
-def test_a_connection_opened_for_no_task_closes_again(monkeypatch, tmp_path):
-    monkeypatch.setattr(_http, "LIMITS", _http.httpx.Limits(keepalive_expiry=0.05))
+def test_it_outlasts_a_pause_but_a_conversation_does_not(monkeypatch, tmp_path):
+    monkeypatch.setattr(_http, "LIMITS", _http.httpx.Limits(keepalive_expiry=0.1))
 
     async def work(there, provider, brain):
         await provider.warm()
-        assert there.open == 1
-        await asyncio.sleep(0.2)
-        assert there.open == 0 and not there.asked
+        await asyncio.sleep(0.3)
+        assert there.open == 1 and not there.asked
+        assert (await brain.run("check")).status == "done"
+        await provider.warm()  # may still go on: left alone
+        assert there.opened == 1
+        await asyncio.sleep(0.3)
+        assert there.open == 0, "nothing of the screen stays in the vendor's memory"
+        await provider.warm()
+        assert there.open == 1 and there.opened == 2
 
     warmed(monkeypatch, tmp_path, work)
+
+
+def test_it_is_renewed_before_openai_ends_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(_openai_socket, "FRESH_S", 0.1)
+
+    async def work(there, provider, brain):
+        await provider.warm()
+        await asyncio.sleep(0.2)
+        assert there.open == 0
+        await provider.warm()
+        await asyncio.sleep(0.05)
+        assert there.open == 1 and there.opened == 2
+
+    warmed(monkeypatch, tmp_path, work)
+
+
+def test_a_dead_ones_timer_does_not_end_the_next(monkeypatch, tmp_path):
+    monkeypatch.setattr(_openai_socket, "FRESH_S", 0.3)
+
+    async def work(there, provider, brain):
+        await provider.warm()
+        [ws] = [ws for (url, _), (ws, *_) in _openai_socket._idle.items() if url == provider.socket.url]
+        ws.transport.abort()
+        await asyncio.sleep(0.2)
+        await provider.warm()
+        await asyncio.sleep(0.2)
+        assert there.open == 1 and there.opened == 2
+
+    warmed(monkeypatch, tmp_path, work)
+
+
+def test_no_second_one_opens_during_a_task(monkeypatch, tmp_path):
+    """It would take the place of the one the conversation goes on with."""
+
+    async def work(there, provider, brain):
+        async def warm_all_the_time():
+            while True:
+                await provider.warm()
+                await asyncio.sleep(0.002)
+
+        keeper = asyncio.create_task(warm_all_the_time())
+        await asyncio.sleep(0.05)
+        assert (await brain.run("check")).status == "done"
+        keeper.cancel()
+        assert there.opened == 1 and [is_new(a) for a in there.asked] == [False, *[True] * (len(LINES) - 1)]
+
+    warmed(monkeypatch, tmp_path, work, LINES, think=lambda: 0.03)
 
 
 def test_an_opening_that_fails_leaves_the_task_as_before(monkeypatch, tmp_path):
@@ -352,31 +406,77 @@ def test_nothing_opens_without_a_key_or_with_it_off(monkeypatch, tmp_path):
     warmed(monkeypatch, tmp_path, work)
 
 
-@pytest.mark.parametrize("there_at_all", [True, False])
-def test_the_brain_opens_it_when_it_starts(there_at_all, monkeypatch, tmp_path, capsys):
-    """Before any session: the client still asks its user. An OpenAI that is
-    not there stops nothing."""
+def test_the_brain_keeps_one_open_while_it_runs(monkeypatch, tmp_path):
+    """Before any session: the client still asks its user."""
     monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    stay = server._stay_connected
+    monkeypatch.setattr(server, "_stay_connected", lambda cfg: stay(cfg, every=0.05))
 
     async def go():
         there = await Vendor([]).serve()
-        if not there_at_all:
-            there.listener.close()
         cfg = Config(provider=SPECS["openai"], send_only_new=["openai"], base_urls={"openai": there.url})
         up = asyncio.Event()
         brain = asyncio.create_task(server.serve("127.0.0.1", 0, cfg, on_listening=up.set))
         async with asyncio.timeout(10):
             await up.wait()
-            await asyncio.sleep(0.3)
-        assert there.opened == there_at_all and not brain.done()
+            await asyncio.sleep(0.4)
+            assert there.opened == there.open == 1
+            [ws] = [ws for (url, _), (ws, *_) in _openai_socket._idle.items() if there.url[4:] in url]
+            ws.transport.abort()  # the computer slept
+            await asyncio.sleep(0.4)
+            assert there.opened == 2 and there.open == 1 and not brain.done()
         brain.cancel()
         await asyncio.gather(brain, return_exceptions=True)
         await _http.aclose_all()
         there.listener.close()
 
     asyncio.run(go())
+
+
+def test_after_sleep_the_old_one_is_not_trusted(monkeypatch, tmp_path):
+    clock = iter([0, 5, 5, 3605, 3605, 3610, 3610, 3615])  # the computer slept for an hour in the second pause
+    monkeypatch.setattr(server, "time", SimpleNamespace(time=lambda: next(clock)))
+    said = []
+
+    async def work(there, provider, brain):
+        class Watched:
+            async def warm(self, slept):
+                said.append(slept)
+                await provider.warm(slept)
+                await asyncio.sleep(0.02)
+                assert there.open == 1
+
+        monkeypatch.setattr(server, "get_provider", lambda *a: Watched())
+        keeper = asyncio.create_task(server._stay_connected(Config(), every=0.01))
+        while len(said) < 4:
+            await asyncio.sleep(0.01)
+        keeper.cancel()
+        assert said == [False, False, True, False] and there.opened == 2
+
+    warmed(monkeypatch, tmp_path, work)
+
+
+def test_offline_it_tries_less_often_and_says_so_once(monkeypatch, capsys):
+    tries = []
+
+    class Offline:
+        async def warm(self, slept):
+            tries.append(time.monotonic())
+            if len(tries) != 5:  # online for a moment
+                raise _openai_socket.NoSocket("no network " + KEY)
+
+    monkeypatch.setattr(server, "get_provider", lambda *a: Offline())
+
+    async def go():
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.8):
+                await server._stay_connected(Config(), every=0.02, longest=0.1)
+
+    asyncio.run(go())
+    gaps = [b - a for a, b in zip(tries, tries[1:])]
+    assert gaps[1] > 0.07 and gaps[3] > 0.09 and gaps[4] < 0.07 and 8 <= len(tries) <= 14, gaps
     out = "".join(capsys.readouterr())
-    assert ("ahead of the first task: NoSocket" in out) is not there_at_all and KEY not in out
+    assert out.count("no connection to OpenAI ahead of the next task: NoSocket") == 2 and KEY not in out
 
 
 def test_no_websocket_there_means_http_from_then_on(plain, monkeypatch, tmp_path, caplog):

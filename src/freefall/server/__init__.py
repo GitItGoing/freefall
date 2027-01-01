@@ -19,6 +19,7 @@ import secrets
 import struct
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
@@ -299,13 +300,22 @@ def ws_logger() -> logging.Logger:
     return log
 
 
-async def _connect_ahead(cfg):
-    """Open the connection to OpenAI while the client still asks its user. Only
-    the key goes out. The first request reports a failure, as before."""
-    try:
-        await get_provider(cfg.provider, cfg).warm()
-    except Exception as exc:
-        log(f"no connection to OpenAI ahead of the first task: {type(exc).__name__}")
+async def _stay_connected(cfg, every=5.0, longest=300.0):
+    """Keep a connection to OpenAI open for the next task while the brain runs.
+    Only the key goes out; one that has seen a screen still closes (see Socket).
+    Offline it tries less and less often, and says so once."""
+    wait, slept = every, False
+    while True:
+        try:
+            await get_provider(cfg.provider, cfg).warm(slept)
+            wait = every
+        except Exception as exc:
+            if wait == every:
+                log(f"no connection to OpenAI ahead of the next task: {type(exc).__name__}")
+            wait = min(2 * wait, longest)
+        began = time.time()  # not monotonic: that one stands still while the computer sleeps
+        await asyncio.sleep(wait)
+        slept = time.time() - began > wait + 10
 
 
 async def serve(host, port, cfg, on_listening=None):
@@ -326,7 +336,7 @@ async def serve(host, port, cfg, on_listening=None):
                 # Not when a session opens: a task can come right after that, and
                 # one that needs no model must use no network.
                 if split_spec(cfg.provider)[0] == "openai":
-                    warming = asyncio.create_task(_connect_ahead(cfg))
+                    warming = asyncio.create_task(_stay_connected(cfg))
                 await asyncio.Future()
             finally:
                 if warming:

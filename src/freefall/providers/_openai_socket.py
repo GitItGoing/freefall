@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import ssl
+from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable
 
@@ -29,6 +30,8 @@ log = logging.getLogger(__name__)
 quiet = logging.getLogger(__name__ + ".websockets")
 quiet.setLevel(logging.INFO)
 
+# A socket that has seen no task may wait this long: OpenAI ends each at 60 minutes.
+FRESH_S = 50 * 60
 # This socket cannot go on with the conversation: open another and send it all.
 LOST = frozenset({"previous_response_not_found", "websocket_connection_limit_reached"})
 
@@ -38,6 +41,8 @@ LOST = frozenset({"previous_response_not_found", "websocket_connection_limit_rea
 _idle: dict[tuple[str, str], tuple[ClientConnection, Kept | None, asyncio.TimerHandle]] = {}
 # (address, key) -> a socket being opened before the first step (Socket.warm).
 _opening: dict[tuple[str, str], asyncio.Task[ClientConnection]] = {}
+# (address, key) -> how many steps are being asked now.
+_asking: Counter[tuple[str, str]] = Counter()
 
 
 class NoSocket(Exception):
@@ -78,7 +83,7 @@ class Socket:
             return None, None
         return ws, kept
 
-    def _put_back(self, key: str, ws: ClientConnection, kept: Kept | None) -> None:
+    def _put_back(self, key: str, ws: ClientConnection, kept: Kept | None, for_s: float | None = None) -> None:
         name = self.url, key
         if name in _idle and _idle[name][0].loop is ws.loop:
             _drop(ws)
@@ -89,7 +94,7 @@ class Socket:
                 del _idle[name]
             _drop(ws)
 
-        _idle[name] = ws, kept, ws.loop.call_later(_http.LIMITS.keepalive_expiry, expire)
+        _idle[name] = ws, kept, ws.loop.call_later(for_s or _http.LIMITS.keepalive_expiry, expire)
 
     async def _connect(self, key: str) -> ClientConnection:
         try:
@@ -106,16 +111,18 @@ class Socket:
         _http.sockets.add(ws)
         return ws
 
-    async def warm(self, key: str) -> None:
-        """Open the socket now, so the first step does not wait for it: that
-        takes 0.2 to 1.7 s. Only the key goes out. Raises NoSocket; the first
-        step then tries again itself."""
-        ws, kept = self._take(key)
-        if ws:
-            return self._put_back(key, ws, kept)
-        name = self.url, key
-        task = _opening.get(name)
-        if task and task.get_loop() is asyncio.get_running_loop():
+    async def warm(self, key: str, slept: bool = False) -> None:
+        """Have a socket open for the next task, so its first step does not
+        wait 0.2 to 1.7 s for one. Only the key goes out. Nothing to do while a
+        step runs, or while the last task's socket may still go on. Raises
+        NoSocket; the first step then tries again itself. `slept`: the computer did, so the one
+        that waits may be dead without showing it."""
+        name, loop = (self.url, key), asyncio.get_running_loop()
+        if _asking[name] or (name in _opening and _opening[name].get_loop() is loop):
+            return
+        if slept and (ws := self._take(key)[0]):
+            _drop(ws)
+        if name in _idle and _idle[name][0].loop is loop and _idle[name][0].state is State.OPEN:
             return
         task = _opening[name] = asyncio.create_task(self._connect(key))
         try:
@@ -129,7 +136,8 @@ class Socket:
             if ours:
                 del _opening[name]
         if ours:
-            self._put_back(key, task.result(), None)
+            self._take(key)  # a closed one's timer must not end this one
+            self._put_back(key, task.result(), None, FRESH_S)
 
     async def _open(self, key: str) -> ClientConnection:
         task = _opening.pop((self.url, key), None)
@@ -163,6 +171,7 @@ class Socket:
         reply's events. Left before the last one, the socket closes at once."""
         ws, kept = self._take(key)
         whole = False
+        _asking[self.url, key] += 1
         try:
             while True:
                 reused = ws is not None
@@ -206,6 +215,7 @@ class Socket:
 
             yield events()
         finally:
+            _asking[self.url, key] -= 1
             if ws and whole:
                 self._put_back(key, ws, kept)
             elif ws:
