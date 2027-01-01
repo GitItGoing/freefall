@@ -24,10 +24,11 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
-from ..config import ConfigError
+from ..config import ConfigError, split_spec
+from ..providers import get_provider
 from ..redact import redact
 from .dispatch import DryRunOnly, MissingKey
-from .session import Session
+from .session import Session, log
 
 
 def socket_path(port):
@@ -298,6 +299,15 @@ def ws_logger() -> logging.Logger:
     return log
 
 
+async def _connect_ahead(cfg):
+    """Open the connection to OpenAI while the client still asks its user. Only
+    the key goes out. The first request reports a failure, as before."""
+    try:
+        await get_provider(cfg.provider, cfg).warm()
+    except Exception as exc:
+        log(f"no connection to OpenAI ahead of the first task: {type(exc).__name__}")
+
+
 async def serve(host, port, cfg, on_listening=None):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
@@ -307,12 +317,19 @@ async def serve(host, port, cfg, on_listening=None):
         else:
             control = await asyncio.start_unix_server(hub.control, path)
         async with control:
+            warming = None
             try:
                 # Only now is the port really ours: saying so earlier printed
                 # "listening" before a port already in use failed the bind (#1048).
                 if on_listening is not None:
                     on_listening()
+                # Not when a session opens: a task can come right after that, and
+                # one that needs no model must use no network.
+                if split_spec(cfg.provider)[0] == "openai":
+                    warming = asyncio.create_task(_connect_ahead(cfg))
                 await asyncio.Future()
             finally:
+                if warming:
+                    warming.cancel()
                 # Before the control server closes: it would wait for them.
                 await hub.cancel_control()

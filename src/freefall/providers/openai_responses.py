@@ -76,6 +76,12 @@ class OpenAIResponses:
         self.headroom = 0 if default is None else THINKING_HEADROOM
         self.socket = Socket(self.base_url, lambda messages: inputs(messages, ())) if only_new else None
 
+    async def warm(self) -> None:
+        """Open the connection before the first step (send_only_new)."""
+        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        if self.socket and key:
+            await self.socket.warm(key)
+
     @asynccontextmanager
     async def _ask(self, key, body, messages):
         """The events of the reply, None for a [DONE]. Refused: there is none."""

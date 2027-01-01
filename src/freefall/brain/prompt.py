@@ -69,7 +69,7 @@ _SHORTCUTS = {
 _NO_OPEN = {"macos": " p cmdspace opens Spotlight.", "windows": "", "linux": " p win opens the app search."}
 
 _HOW = """
-- Write every step you are sure of in one reply, for example click, type, return. Stop after a step whose result you must see: the next screenshot is taken at once. End with w MS when it needs time to load.
+- Write every step you are sure of in one reply, for example click, type, return. Stop after a step whose result you must see: the next screenshot is taken by itself once the screen has answered, so do not add a wait. w MS is only for an app or page that is still loading.
 - t takes no quotes and no escapes. A new line is p return on its own line.
 - Without a yes to pu the lines after it do not run. A reply with only say waits for the user.
 - To draw a curve in an app: h mouse, m X Y for each point, u mouse.

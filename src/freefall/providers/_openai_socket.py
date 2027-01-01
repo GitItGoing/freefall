@@ -36,6 +36,8 @@ LOST = frozenset({"previous_response_not_found", "websocket_connection_limit_rea
 # (address, key) -> the open socket of the step before, what OpenAI has on it,
 # and the timer that closes it. Not in the adapter: each task makes a new one.
 _idle: dict[tuple[str, str], tuple[ClientConnection, Kept | None, asyncio.TimerHandle]] = {}
+# (address, key) -> a socket being opened before the first step (Socket.warm).
+_opening: dict[tuple[str, str], asyncio.Task[ClientConnection]] = {}
 
 
 class NoSocket(Exception):
@@ -104,6 +106,37 @@ class Socket:
         _http.sockets.add(ws)
         return ws
 
+    async def warm(self, key: str) -> None:
+        """Open the socket now, so the first step does not wait for it: that
+        takes 0.2 to 1.7 s. Only the key goes out. Raises NoSocket; the first
+        step then tries again itself."""
+        ws, kept = self._take(key)
+        if ws:
+            return self._put_back(key, ws, kept)
+        name = self.url, key
+        task = _opening.get(name)
+        if task and task.get_loop() is asyncio.get_running_loop():
+            return
+        task = _opening[name] = asyncio.create_task(self._connect(key))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if _opening.get(name) is task and not task.cancel() and not task.cancelled() and not task.exception():
+                _drop(task.result())
+            raise
+        finally:
+            ours = _opening.get(name) is task  # else a step took it
+            if ours:
+                del _opening[name]
+        if ours:
+            self._put_back(key, task.result(), None)
+
+    async def _open(self, key: str) -> ClientConnection:
+        task = _opening.pop((self.url, key), None)
+        if task and task.get_loop() is asyncio.get_running_loop():
+            return await task
+        return await self._connect(key)
+
     async def _send(self, ws: ClientConnection, create: dict[str, Any]) -> None:
         # websockets has no limit of its own here, and its pings wait behind this.
         try:
@@ -134,7 +167,7 @@ class Socket:
             while True:
                 reused = ws is not None
                 if ws is None:
-                    ws = await self._connect(key)
+                    ws = await self._open(key)
                 new = kept.rest(messages) if kept else None
                 create = {"type": "response.create", **body, "input": self.inputs(new or messages)}
                 if new:
