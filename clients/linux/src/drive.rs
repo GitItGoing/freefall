@@ -35,6 +35,12 @@ pub const DRAG_GAP: Duration = Duration::from_millis(12);
 /// sent at once, the first letters come before the click and are lost.
 pub const CLICK_GAP: Duration = Duration::from_millis(60);
 
+/// And for the keys before a click: WebKit gives the page one key at a time, and
+/// a click at once, so a click sent too soon overtakes the last letters, and the
+/// next field gets them. Per key, on top of `CLICK_GAP`, and never more than `TYPED_MOST`.
+pub const TYPED_GAP: Duration = Duration::from_millis(10);
+pub const TYPED_MOST: Duration = Duration::from_secs(2);
+
 pub const USER_HOLDS_MODIFIER: &str =
     "bad_command: release Shift, Ctrl, Alt, AltGr and Super before Freefall uses the keyboard or mouse";
 pub const INTERRUPTED: &str = "interrupted: user input or a stop";
@@ -75,10 +81,21 @@ pub trait DriveOs {
     fn after_click(&mut self, ago: Duration) {
         self.sleep(CLICK_GAP.saturating_sub(ago));
     }
+    /// A click goes out next, and the last of `keys` keys did so long ago: wait
+    /// until the app has them, or had the time.
+    fn after_keys(&mut self, ago: Duration, keys: u32) {
+        self.sleep(after_keys(keys).saturating_sub(ago));
+    }
     /// The usual pause between typed characters.
     fn type_gap(&self) -> Duration {
         TYPE_GAP
     }
+}
+
+/// How long a click waits after the last of `keys` keys, where nothing tells
+/// that the app has them.
+pub fn after_keys(keys: u32) -> Duration {
+    (CLICK_GAP + TYPED_GAP.saturating_mul(keys)).min(TYPED_MOST)
 }
 
 /// The pause between characters for a line of `chars`: the usual one, less
@@ -93,6 +110,8 @@ pub struct Driver {
     held: Held,
     /// When the last click went out, until keys or another click follow it.
     clicked: Option<Instant>,
+    /// When the last key went out, and how many did, until a click follows them.
+    typed: Option<(Instant, u32)>,
 }
 
 impl Driver {
@@ -164,6 +183,14 @@ impl Driver {
                 return Err(INTERRUPTED.into());
             }
         }
+        if events.iter().any(|e| matches!(e, PlannedEvent::MouseDown { .. }))
+            && let Some((at, keys)) = self.typed.take()
+        {
+            os.after_keys(at.elapsed(), keys);
+            if os.user_input() != before {
+                return Err(INTERRUPTED.into());
+            }
+        }
         if !releases_only {
             if os.user_holds_modifier(&self.held_keysyms())? {
                 return Err(USER_HOLDS_MODIFIER.into());
@@ -210,7 +237,12 @@ impl Driver {
                 }
             }
         }
-        os.sync()
+        os.sync()?;
+        if !typed.is_empty() {
+            let keys = self.typed.map_or(0, |(_, n)| n).saturating_add(typed.len() as u32);
+            self.typed = Some((Instant::now(), keys));
+        }
+        Ok(())
     }
 
     fn dragging(&self) -> bool {
@@ -509,13 +541,8 @@ mod tests {
     fn keys_and_clicks_wait_for_the_click_before_them_once() {
         for next in ["type \"a\"", "press ctrl+a", "hold shift", "click 20 20"] {
             let (mut d, mut os) = (Driver::default(), Fake::default());
-            line(&mut d, &mut os, "press a").unwrap();
             line(&mut d, &mut os, "double 10 10").unwrap();
-            assert_eq!(
-                os.slept,
-                Duration::ZERO,
-                "no click before these, and a double click is one"
-            );
+            assert_eq!(os.slept, Duration::ZERO, "nothing before it, and a double click is one");
             line(&mut d, &mut os, "move 15 15").unwrap();
             assert_eq!(os.slept, Duration::ZERO, "a move waits for nothing");
             line(&mut d, &mut os, next).unwrap();
@@ -526,6 +553,46 @@ mod tests {
                 assert_eq!(os.slept, once, "only the first after {next} waits");
             }
         }
+    }
+
+    #[test]
+    fn a_click_waits_for_the_keys_before_it_once() {
+        for next in ["click 20 20", "double 20 20", "drag 20 20 60 60", "hold mouse"] {
+            let (mut d, mut os) = (Driver::default(), Fake::default());
+            line(&mut d, &mut os, "press a").unwrap();
+            line(&mut d, &mut os, r#"type "bcd""#).unwrap();
+            let typing = os.slept;
+            line(&mut d, &mut os, "move 15 15").unwrap();
+            assert_eq!(os.slept, typing, "a move waits for nothing");
+            line(&mut d, &mut os, next).unwrap();
+            let drag = DRAG_GAP * if next.starts_with("drag") { DRAG_STEPS + 1 } else { 0 };
+            let waited = os.slept - typing - drag;
+            assert!(waited > after_keys(3) && waited <= after_keys(4), "{next}: {waited:?}");
+            line(&mut d, &mut os, "release mouse").unwrap();
+            let before = os.slept;
+            line(&mut d, &mut os, "click 20 20").unwrap();
+            assert!(os.slept - before <= CLICK_GAP, "only the first after them waits");
+        }
+        assert_eq!(after_keys(u32::MAX), TYPED_MOST, "however long the text was");
+    }
+
+    #[test]
+    fn a_click_long_after_keys_does_not_wait() {
+        let (mut d, mut os) = (Driver::default(), Fake::default());
+        line(&mut d, &mut os, "press a").unwrap();
+        std::thread::sleep(after_keys(1));
+        line(&mut d, &mut os, "click 10 10").unwrap();
+        assert_eq!(os.slept, Duration::ZERO);
+    }
+
+    #[test]
+    fn user_input_while_a_click_waits_for_keys_sends_no_click() {
+        let (mut d, mut os) = (Driver::default(), Fake::default());
+        line(&mut d, &mut os, "press a").unwrap();
+        os.sent.clear();
+        os.touch_asleep = true;
+        assert_eq!(line(&mut d, &mut os, "click 10 10").unwrap_err(), INTERRUPTED);
+        assert!(os.sent.is_empty(), "{:?}", os.sent);
     }
 
     #[test]

@@ -494,6 +494,23 @@ fn drawing_is_noticed_at_once(full: &mut X11Capture, plan: &CapturePlan) {
         full.grab_pixels(1, plan).unwrap();
         full.drawn(Duration::from_millis(5)) == Some(false)
     });
+    // And when it was: the first of them, however many follow.
+    let watch = Drawn::watch(None).unwrap();
+    wait_for("a screen that stands still", || {
+        watch.reset();
+        watch.wait(Duration::from_millis(40)) == Some(false)
+    });
+    assert_eq!(watch.first(), None);
+    let before = Instant::now();
+    draw(&desk);
+    assert_eq!(watch.wait(Duration::from_secs(5)), Some(true));
+    let (first, after) = (watch.first().unwrap(), Instant::now());
+    assert!(before <= first && first <= after);
+    std::thread::sleep(Duration::from_millis(20));
+    draw(&desk);
+    desk.conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(watch.first(), Some(first));
     desk.close(window);
 
     // A server without Damage: not offered. One that goes away: not any more.

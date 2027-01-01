@@ -1115,10 +1115,18 @@ const TYPE_GAP: Duration = Duration::from_millis(4);
 const MAP_SETTLE: Duration = Duration::from_millis(80);
 /// How long keys or a click wait for the first drawing after the click before
 /// them. It comes 25 to 80 ms after a click in a web page, and after the page
-/// has the click; one that changes nothing on the screen costs all of it.
+/// has the click; one that changes nothing on the screen costs all of it. And
+/// at least `drive::CLICK_GAP`: it may be something else that moved, such as the
+/// text cursor of the field before.
 const CLICK_DRAWN: Duration = Duration::from_millis(150);
-/// And at least: something else on the screen may move all the time.
-const CLICK_LEAST: Duration = Duration::from_millis(30);
+/// A click waits until the screen stood still for this long after the keys
+/// before it, or for twice the longest pause before a drawing: a slow page
+/// draws one letter at a time. `CLICK_DRAWN` while none of them is drawn yet.
+const KEYS_STILL: Duration = Duration::from_millis(60);
+/// And at most this, and per key that longest pause or `KEYS_DRAWN`: something
+/// else may move all the time.
+const KEYS_LEAST: Duration = Duration::from_millis(150);
+const KEYS_DRAWN: Duration = Duration::from_millis(20);
 /// How long a busy app may take to read what was typed.
 const APP_WAIT: Duration = Duration::from_secs(5);
 
@@ -1162,9 +1170,11 @@ struct XTest {
     down: HashMap<u32, Down>,
     /// Private mode: the app, and the windows in front when it had the keyboard.
     front: Option<(TargetBinding, [Window; 2])>,
-    /// Tells when an app has drawn something for a click. None: this server
-    /// cannot.
+    /// Tells when an app has drawn something for a click or a key. None: this
+    /// server cannot.
     drawn: Option<Drawn>,
+    /// When the keys of the last line that had any began to go out.
+    keys_from: Instant,
 }
 
 /// The list of lent keys, taken over: its name, and what an earlier client left
@@ -1488,7 +1498,10 @@ impl DriveOs for XTest {
         let ours: Vec<u8> = lent.keys().copied().collect();
         self.map.blank(&ours);
         self.line = wanted.to_vec();
-        self.borrow(wanted)
+        self.borrow(wanted)?;
+        self.before_click(); // for the first drawing of these keys
+        self.keys_from = Instant::now();
+        Ok(())
     }
 
     fn user_input(&self) -> u64 {
@@ -1504,11 +1517,37 @@ impl DriveOs for XTest {
     fn after_click(&mut self, ago: Duration) {
         let start = Instant::now();
         let left = CLICK_DRAWN.saturating_sub(ago);
-        let least = match self.drawn.as_ref().and_then(|d| d.wait(left)) {
-            Some(_) => CLICK_LEAST,
-            None => drive::CLICK_GAP,
-        };
-        self.sleep(least.saturating_sub(ago + start.elapsed()));
+        if let Some(drawn) = &self.drawn {
+            drawn.wait(left);
+        }
+        self.sleep(drive::CLICK_GAP.saturating_sub(ago + start.elapsed()));
+    }
+
+    fn after_keys(&mut self, ago: Duration, keys: u32) {
+        // Long ago: the brain saw the screen stand still since.
+        if ago >= KEYS_LEAST + KEYS_DRAWN * keys {
+            return;
+        }
+        let start = Instant::now();
+        // How long the page took to draw the first of them, or has taken so far.
+        let last = start.checked_sub(ago).unwrap_or(start);
+        let first = self.drawn.as_ref().and_then(Drawn::first);
+        let mut still = if first.is_some() { KEYS_STILL } else { CLICK_DRAWN };
+        let mut pause = first.unwrap_or(last).saturating_duration_since(self.keys_from);
+        loop {
+            let most = (KEYS_LEAST + pause.max(KEYS_DRAWN) * keys).min(drive::TYPED_MOST);
+            let left = most.saturating_sub(ago + start.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            self.before_click(); // from here on
+            let asked = Instant::now();
+            match self.drawn.as_ref().and_then(|d| d.wait(still.max(pause * 2).min(left))) {
+                Some(true) => (still, pause) = (KEYS_STILL, pause.max(asked.elapsed())),
+                Some(false) => return,
+                None => return self.sleep(drive::after_keys(keys).saturating_sub(ago + start.elapsed())),
+            }
+        }
     }
 
     fn type_gap(&self) -> Duration {
@@ -1575,6 +1614,7 @@ impl XTestInput {
                 down: HashMap::new(),
                 front: None,
                 drawn: Drawn::watch(None),
+                keys_from: Instant::now(),
             },
             driver: Driver::default(),
         })

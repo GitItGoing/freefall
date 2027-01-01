@@ -35,7 +35,8 @@ ANSWER_S = 0.1
 class FrameRing:
     def __init__(self, size: int = 8):
         self._frames: deque[Frame] = deque(maxlen=size)
-        self._lock = threading.Lock()
+        # RLock: a check given to wait_for runs under it and may read the ring.
+        self._lock = threading.RLock()
         self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._seq = 0
         self.last_changed_t: float | None = None

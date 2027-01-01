@@ -7,7 +7,7 @@
 //! draws behind others may never reach the screen: `follow` watches it too.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection as _, RequestConnection as _, SequenceNumber};
 use x11rb::protocol::Event;
@@ -18,6 +18,8 @@ use x11rb::rust_connection::RustConnection;
 struct Seen {
     /// Whether anything was drawn since `reset`. None: the server is gone.
     drawn: Option<bool>,
+    /// When the first of it was.
+    at: Instant,
     /// The request that `reset` sent: a report from before it is an old one.
     since: SequenceNumber,
 }
@@ -51,6 +53,7 @@ impl Drawn {
         conn.damage_create(damage, root, level).ok()?.check().ok()?;
         let seen = Seen {
             drawn: Some(true),
+            at: Instant::now(),
             since: 0,
         };
         let (conn, state) = (Arc::new(conn), Arc::new((Mutex::new(seen), Condvar::new())));
@@ -62,7 +65,12 @@ impl Drawn {
                     let event = events.wait_for_event_with_sequence();
                     let mut seen = lock(&tell);
                     match event {
-                        Ok((Event::DamageNotify(_), at)) if at >= seen.since => seen.drawn = Some(true),
+                        Ok((Event::DamageNotify(_), at)) if at >= seen.since => {
+                            if seen.drawn == Some(false) {
+                                seen.at = Instant::now();
+                            }
+                            seen.drawn = Some(true);
+                        }
                         Ok(_) => continue,
                         Err(_) => seen.drawn = None,
                     }
@@ -121,6 +129,12 @@ impl Drawn {
         if !emptied.is_ok_and(|asked| asked.check().is_ok()) {
             lock(&self.state).drawn = None;
         }
+    }
+
+    /// When the first drawing since `reset` was, if there was one.
+    pub fn first(&self) -> Option<Instant> {
+        let seen = lock(&self.state);
+        (seen.drawn == Some(true)).then_some(seen.at)
     }
 
     /// Whether anything was drawn since `reset`, waiting up to `limit` for it.
