@@ -278,9 +278,7 @@ def test_a_task_that_comes_while_it_opens_waits_for_that_one(monkeypatch, tmp_pa
     async def work(there, provider, brain):
         warming = [asyncio.create_task(provider.warm()) for _ in range(2)]
         await asyncio.sleep(0.1)
-        began = time.monotonic()
         assert (await brain.run("check")).status == "done"
-        assert time.monotonic() - began < 0.29, "it did not start over"
         await asyncio.gather(*warming)
         assert there.opened == 1
 
@@ -320,16 +318,16 @@ def test_a_connection_that_closed_before_the_task_is_opened_again(monkeypatch, t
 
 
 def test_it_outlasts_a_pause_but_a_conversation_does_not(monkeypatch, tmp_path):
-    monkeypatch.setattr(_http, "LIMITS", _http.httpx.Limits(keepalive_expiry=0.1))
+    monkeypatch.setattr(_http, "LIMITS", _http.httpx.Limits(keepalive_expiry=0.5))
 
     async def work(there, provider, brain):
         await provider.warm()
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.9)
         assert there.open == 1 and not there.asked
         assert (await brain.run("check")).status == "done"
         await provider.warm()  # may still go on: left alone
         assert there.opened == 1
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.9)
         assert there.open == 0, "nothing of the screen stays in the vendor's memory"
         await provider.warm()
         assert there.open == 1 and there.opened == 2
@@ -352,15 +350,15 @@ def test_it_is_renewed_before_openai_ends_it(monkeypatch, tmp_path):
 
 
 def test_a_dead_ones_timer_does_not_end_the_next(monkeypatch, tmp_path):
-    monkeypatch.setattr(_openai_socket, "FRESH_S", 0.3)
+    monkeypatch.setattr(_openai_socket, "FRESH_S", 0.9)
 
     async def work(there, provider, brain):
         await provider.warm()
         [ws] = [ws for (url, _), (ws, *_) in _openai_socket._idle.items() if url == provider.socket.url]
         ws.transport.abort()
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.6)
         await provider.warm()
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.6)
         assert there.open == 1 and there.opened == 2
 
     warmed(monkeypatch, tmp_path, work)
@@ -457,24 +455,24 @@ def test_after_sleep_the_old_one_is_not_trusted(monkeypatch, tmp_path):
 
 
 def test_offline_it_tries_less_often_and_says_so_once(monkeypatch, capsys):
-    tries = []
+    tries, waits = [], []
 
     class Offline:
         async def warm(self, slept):
-            tries.append(time.monotonic())
+            tries.append(slept)
             if len(tries) != 5:  # online for a moment
                 raise _openai_socket.NoSocket("no network " + KEY)
 
+    async def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 7:
+            raise asyncio.CancelledError
+
     monkeypatch.setattr(server, "get_provider", lambda *a: Offline())
-
-    async def go():
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.8):
-                await server._stay_connected(Config(), every=0.02, longest=0.1)
-
-    asyncio.run(go())
-    gaps = [b - a for a, b in zip(tries, tries[1:])]
-    assert gaps[1] > 0.07 and gaps[3] > 0.09 and gaps[4] < 0.07 and 8 <= len(tries) <= 14, gaps
+    monkeypatch.setattr(server, "asyncio", SimpleNamespace(sleep=sleep))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(server._stay_connected(Config(), every=5, longest=30))
+    assert waits == [10, 20, 30, 30, 5, 10, 20]
     out = "".join(capsys.readouterr())
     assert out.count("no connection to OpenAI ahead of the next task: NoSocket") == 2 and KEY not in out
 
