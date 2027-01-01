@@ -95,7 +95,7 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// How often the session looks for the answer to an open question.
 const ANSWER_POLL: Duration = Duration::from_millis(50);
 /// The longest a question stays open, whatever the brain asks for.
-const MAX_QUESTION: Duration = Duration::from_secs(120);
+const MAX_QUESTION: Duration = Duration::from_secs(60 * 60);
 /// After an answer the user's hand still moves away from the button: pointer
 /// moves (only those) are no takeover for this long.
 const ANSWER_GRACE: Duration = Duration::from_secs(1);

@@ -1992,7 +1992,7 @@ fn a_question_with_a_strange_countdown_stays_open_a_while() {
         let (mut c, mut brain, _h, _user) = asking_session();
         question(&mut brain, &mut c, 1, countdown);
         c.pump(Duration::ZERO).unwrap();
-        assert!(c.asking(), "at most two minutes, never a crash");
+        assert!(c.asking(), "at most an hour, never a crash");
         assert!(brain.idle());
     }
 }

@@ -165,7 +165,7 @@ def test_the_client_shows_the_question_word_for_word(monkeypatch, approved):
         async with client() as (ws, s):
             await send(ws, "input.text.append", text="Tidy up.")
             d = await until(ws, "confirm.request")
-            assert d["summary"] == 'Delete "old" (3)?' and d["countdown_s"] == 60
+            assert d["summary"] == 'Delete "old" (3)?' and d["countdown_s"] == 3600, "time to fetch a code"
             await send(ws, "confirm.reply", confirm_id=d["confirm_id"], approved=approved)
             return d
 

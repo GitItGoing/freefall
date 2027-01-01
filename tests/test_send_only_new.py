@@ -484,6 +484,47 @@ def test_no_websocket_there_means_http_from_then_on(plain, monkeypatch, tmp_path
     assert "no WebSocket" in caplog.text and "426" in caplog.text
 
 
+@both
+@pytest.mark.parametrize("gone", ["kept", "expired", "refused", "down"])
+def test_a_run_goes_on_from_where_it_was_after_a_long_wait_for_the_user(vendor, gone, monkeypatch, tmp_path):
+    """While the user fetches a code the vendor may drop the conversation
+    ("expired"), then not take it again whole ("refused"), or be away ("down")."""
+    if gone != "kept":
+        monkeypatch.setattr(_http, "LIMITS", _http.httpx.Limits(keepalive_expiry=0.05))
+    no = {"refused": (400, {"message": "too long"}), "down": (503, {"message": "away"})}.get(gone)
+
+    def ready(there, brain):
+        async def answer(question):
+            await asyncio.sleep(0.3)
+            if gone == "expired":
+                there.trouble[2] = "lose"
+            return "yes"
+
+        brain.ask_user = answer
+        brain._blip_sleep = lambda s: asyncio.sleep(0)
+
+    lines = ["w 1\n", "pu(Type the code, then yes)\nw 2\n", "w 3\n", "w 4\n", "done ok\n"]
+    if no:
+        lines.insert(2, "never said\n")
+    there, brain, result, _ = run(
+        vendor, monkeypatch, tmp_path, lines=lines, trouble={2: no} if no else {}, brain_ready=ready
+    )
+    assert result.status == "done", brain.printed
+    assert [c.split("  ")[1] for c in ran(brain)] == [
+        "wait 1",
+        "pu(Type the code, then yes)",
+        "wait 2",
+        "wait 3",
+        "wait 4",
+        "done ok",
+    ]
+    after = [a for a in there.asked if a.get("whole")][-3]  # the step that said "w 3"
+    read = json.dumps(after["whole"])
+    assert "check the totals" in read and "the user said yes" in read
+    # Kept or sent again: with every reply before it. Else from this screen on, with the task.
+    assert read.count('"role": "assistant"') == (0 if no else 2)
+
+
 def test_the_socket_closes_when_no_step_comes(monkeypatch, tmp_path):
     monkeypatch.setattr(_http, "LIMITS", _http.httpx.Limits(keepalive_expiry=0.05))
 

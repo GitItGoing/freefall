@@ -85,7 +85,7 @@ no RemoteDesktop portal, so drive needs an X11 session there.
   closing. The only question is one the model asks with `pu(question)`, a
   desktop notification with the model's words. Without notification buttons it
   comes up in the terminal instead: type y or n. Only Yes means yes: No,
-  closing it, no answer within 60 s, or nowhere to ask all mean no. The lines
+  closing it, no answer within an hour, or nowhere to ask all mean no. The lines
   after the question wait for the answer. A Yes within half a second of it
   appearing shows the question again.
 - Text: on X11 a character that the keyboard layout lacks is typed with a

@@ -97,11 +97,13 @@ NO_ACKNOWLEDGEMENT = "sent_without_acknowledgement"
 # What a question of the model (`pu`) can come back with. Only YES runs the
 # lines after it.
 YES, NO, NO_ANSWER, NOBODY = "yes", "no", "no answer", "nobody"
-ANSWER_TIMEOUT_S = 60
+# The user may have to fetch a code first, and the run loses nothing meanwhile:
+# what the vendor no longer has of the conversation is sent again.
+ANSWER_TIMEOUT_S = 60 * 60
 ANSWERS = {
     YES: "the user said yes",
     NO: "the user said no",
-    NO_ANSWER: f"nobody answered within {ANSWER_TIMEOUT_S} s, so it counts as no",
+    NO_ANSWER: f"nobody answered within {ANSWER_TIMEOUT_S // 60} minutes, so it counts as no",
     NOBODY: "nobody could be asked, so it counts as no",
 }
 # Told after an app opened in Background mode (the client said `open: app`).
