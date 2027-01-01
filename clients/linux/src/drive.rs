@@ -8,10 +8,11 @@
 //!   itself do not count. Letting go is always allowed;
 //! - text goes out one character at a time and drags in small steps, and user
 //!   input or a stop between two of them ends the line there;
+//! - keys and clicks wait until the app had time to get the click before them;
 //! - in Private mode the pointer stays on the bound app's windows and keys go
 //!   out only while it is in front, checked again for every character.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
@@ -27,6 +28,12 @@ pub const TYPE_BUDGET: Duration = Duration::from_secs(20);
 /// only after they saw the pointer move with the button down.
 pub const DRAG_STEPS: u32 = 16;
 pub const DRAG_GAP: Duration = Duration::from_millis(12);
+
+/// How long an app gets for a click before the keys or the click after it,
+/// where nothing tells that it has it. Web engines hand the page a click only once it is
+/// done with the pointer's move there, and do not hold back keys meanwhile:
+/// sent at once, the first letters come before the click and are lost.
+pub const CLICK_GAP: Duration = Duration::from_millis(60);
 
 pub const USER_HOLDS_MODIFIER: &str =
     "bad_command: release Shift, Ctrl, Alt, AltGr and Super before Freefall uses the keyboard or mouse";
@@ -61,6 +68,13 @@ pub trait DriveOs {
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);
     }
+    /// A mouse button goes down next.
+    fn before_click(&mut self) {}
+    /// Keys or a click go out next, and the last click did so long ago: wait
+    /// until the app has it, or had the time.
+    fn after_click(&mut self, ago: Duration) {
+        self.sleep(CLICK_GAP.saturating_sub(ago));
+    }
     /// The usual pause between typed characters.
     fn type_gap(&self) -> Duration {
         TYPE_GAP
@@ -77,6 +91,8 @@ pub fn type_gap(usual: Duration, chars: usize) -> Duration {
 #[derive(Debug, Default)]
 pub struct Driver {
     held: Held,
+    /// When the last click went out, until keys or another click follow it.
+    clicked: Option<Instant>,
 }
 
 impl Driver {
@@ -134,6 +150,20 @@ impl Driver {
         if before == u64::MAX {
             return Err(INTERRUPTED.into());
         }
+        let presses = |e: &PlannedEvent| {
+            matches!(
+                e,
+                PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } | PlannedEvent::MouseDown { .. }
+            )
+        };
+        if events.iter().any(presses)
+            && let Some(at) = self.clicked.take()
+        {
+            os.after_click(at.elapsed());
+            if os.user_input() != before {
+                return Err(INTERRUPTED.into());
+            }
+        }
         if !releases_only {
             if os.user_holds_modifier(&self.held_keysyms())? {
                 return Err(USER_HOLDS_MODIFIER.into());
@@ -165,11 +195,17 @@ impl Driver {
                     if !releases {
                         self.held.apply(e);
                     }
+                    if matches!(e, PlannedEvent::MouseDown { .. }) {
+                        os.before_click();
+                    }
                     for op in input::ops(std::slice::from_ref(e))? {
                         os.send(&op)?;
                     }
                     if releases {
                         self.held.apply(e);
+                    }
+                    if matches!(e, PlannedEvent::MouseUp { .. }) {
+                        self.clicked = Some(Instant::now());
                     }
                 }
             }
@@ -342,6 +378,8 @@ mod tests {
         fail: Option<(usize, usize)>,
         tried: usize,
         slept: Duration,
+        /// The user touches something during the next pause.
+        touch_asleep: bool,
         prepared: Vec<u32>,
     }
 
@@ -387,6 +425,7 @@ mod tests {
         }
         fn sleep(&mut self, d: Duration) {
             self.slept += d;
+            self.input += u64::from(std::mem::take(&mut self.touch_asleep));
         }
     }
 
@@ -464,6 +503,48 @@ mod tests {
         assert_eq!(os.sent, [key(0xffe1, false)]);
         assert_eq!(line(&mut d, &mut os, "click 5 5").unwrap_err(), USER_HOLDS_MODIFIER);
         assert_eq!(os.sent.len(), 1, "nothing was clicked");
+    }
+
+    #[test]
+    fn keys_and_clicks_wait_for_the_click_before_them_once() {
+        for next in ["type \"a\"", "press ctrl+a", "hold shift", "click 20 20"] {
+            let (mut d, mut os) = (Driver::default(), Fake::default());
+            line(&mut d, &mut os, "press a").unwrap();
+            line(&mut d, &mut os, "double 10 10").unwrap();
+            assert_eq!(
+                os.slept,
+                Duration::ZERO,
+                "no click before these, and a double click is one"
+            );
+            line(&mut d, &mut os, "move 15 15").unwrap();
+            assert_eq!(os.slept, Duration::ZERO, "a move waits for nothing");
+            line(&mut d, &mut os, next).unwrap();
+            let once = os.slept;
+            assert!(once > CLICK_GAP / 2 && once <= CLICK_GAP, "{next}: {once:?}");
+            if !next.starts_with("click") {
+                line(&mut d, &mut os, "press a").unwrap();
+                assert_eq!(os.slept, once, "only the first after {next} waits");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_long_after_a_click_do_not_wait() {
+        let (mut d, mut os) = (Driver::default(), Fake::default());
+        line(&mut d, &mut os, "click 10 10").unwrap();
+        std::thread::sleep(CLICK_GAP);
+        line(&mut d, &mut os, "type \"a\"").unwrap();
+        assert_eq!(os.slept, Duration::ZERO);
+    }
+
+    #[test]
+    fn user_input_while_keys_wait_for_a_click_sends_none_of_them() {
+        let (mut d, mut os) = (Driver::default(), Fake::default());
+        line(&mut d, &mut os, "click 10 10").unwrap();
+        os.sent.clear();
+        os.touch_asleep = true;
+        assert_eq!(line(&mut d, &mut os, "type \"abc\"").unwrap_err(), INTERRUPTED);
+        assert!(os.sent.is_empty(), "{:?}", os.sent);
     }
 
     #[test]

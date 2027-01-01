@@ -95,6 +95,10 @@ no RemoteDesktop portal, so drive needs an X11 session there.
   types any of it. The model is told and can try another way. Two cases it
   can not see: without Xwayland, and with several layouts set up while the one
   in use is not the text's, such characters are missing from the text.
+- After a click, the next key or click waits until the app has drawn something
+  (on X11, at least 30 and at most 150 ms after the click) or 60 ms (on
+  Wayland). Otherwise a web page can get the first letters before the click,
+  and they are lost. Time that has passed anyway counts.
 - Most lines that the client refuses go back to the model with the reason, and
   the task goes on. It ends when a third one in a row is refused, and at once
   when the app does not answer and nobody can tell what the line did.

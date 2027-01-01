@@ -127,7 +127,8 @@ def planner(vendor, url, monkeypatch):
     monkeypatch.setenv(KEYS.get(vendor, f"{name}_API_KEY"), "k" * 12)
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-project")
-    return get_provider(spec, Config())
+    # These servers speak plain HTTP; test_send_only_new.py has the WebSocket.
+    return get_provider(spec, Config(send_only_new=[]))
 
 
 async def step(provider):

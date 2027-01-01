@@ -97,7 +97,9 @@ def set_up(spec, url, monkeypatch, tmp_path, config=None):
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-project")
     cloud_auth.forget()
-    brain = brain_for(get_provider(spec, config or Config()), frame(screen()))
+    # The whole conversation on every step, unless a test asks for less.
+    config = config or Config(send_only_new=[])
+    brain = brain_for(get_provider(spec, config), frame(screen()))
     brain.telemetry = Telemetry(tmp_path, SessionClock())
     brain.printed = []
     brain.print = brain.printed.append

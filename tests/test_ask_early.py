@@ -853,14 +853,16 @@ def test_the_setting(monkeypatch, tmp_path, capsys):
     (tmp_path / "freefall.toml").write_text("ask_early = true\n")
     assert not load_config().ask_early, "a cloned repo must not spend the user's money"
 
-    def brains(**cfg):
-        session = Session(Config(provider="fake:demo", ask_early=True, **cfg))
+    def brains(provider, **cfg):
+        session = Session(Config(provider=provider, ask_early=True, **cfg))
         return [session.brain(planning=True).cfg.ask_early for _ in range(2)]
 
-    assert brains() == [True, True]
-    capsys.readouterr()
-    assert brains(send_only_new=["openai"]) == [False, False]
-    assert capsys.readouterr().err.count("ask_early does nothing while send_only_new is set") == 1
+    told = "ask_early does nothing while send_only_new has openai"
+    assert brains("fake:demo") == brains("anthropic:claude-opus-5-6") == [True, True], "only the vendor in use counts"
+    assert brains("openai:gpt-6-luna", send_only_new=[]) == [True, True]
+    assert told not in capsys.readouterr().err
+    assert brains("openai:gpt-6-luna") == [False, False]
+    assert capsys.readouterr().err.count(told) == 1
 
 
 @pytest.mark.parametrize("fails", [False, True])

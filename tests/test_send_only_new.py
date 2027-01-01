@@ -377,20 +377,25 @@ def test_only_the_same_conversation_goes_on():
         assert kept.rest([*same[:n], other, *same[n + 1 :], c]) is None
 
 
-def test_it_is_off_unless_the_user_asks(monkeypatch):
-    assert Config().send_only_new == []
-    monkeypatch.setenv("FREEFALL_SEND_ONLY_NEW", "openai, anthropic")
-    monkeypatch.setattr(config_module, "CONFIG_PATHS", [])
-    assert load_config().send_only_new == ["openai", "anthropic"]
+def test_it_is_on_for_openai_and_the_user_decides(monkeypatch, tmp_path):
+    assert Config().send_only_new == ["openai"]
+    mine = tmp_path / "config.toml"
+    monkeypatch.setattr(config_module, "CONFIG_PATHS", [mine])
+    for raw, want in [("openai, anthropic", ["openai", "anthropic"]), ("anthropic", ["anthropic"]), (",", [])]:
+        monkeypatch.setenv("FREEFALL_SEND_ONLY_NEW", raw)
+        assert load_config().send_only_new == want
+    monkeypatch.delenv("FREEFALL_SEND_ONLY_NEW")
+    mine.write_text("send_only_new = []\n", encoding="utf-8")
+    assert load_config().send_only_new == [], "off in the user's own file"
     monkeypatch.setenv("FREEFALL_SEND_ONLY_NEW", "opnai")
     with pytest.raises(ConfigError, match="opnai"):
         load_config()
 
 
-def test_a_cloned_repo_cannot_turn_it_on(tmp_path, monkeypatch, capsys):
+def test_a_cloned_repo_cannot_change_it(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("FREEFALL_SEND_ONLY_NEW", raising=False)
-    (tmp_path / "freefall.toml").write_text('send_only_new = ["openai"]\n', encoding="utf-8")
+    (tmp_path / "freefall.toml").write_text('send_only_new = ["openai", "anthropic"]\n', encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config_module, "CONFIG_PATHS", [config_module.CWD_CONFIG])
-    assert load_config().send_only_new == []
+    assert load_config().send_only_new == ["openai"]
     assert "send_only_new" in capsys.readouterr().err

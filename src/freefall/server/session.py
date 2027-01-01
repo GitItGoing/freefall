@@ -1017,9 +1017,11 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sync_held(sink.held, self.state.get("held", []))
         guide = self.mode == "guide"
-        if cfg.ask_early and cfg.send_only_new and not self.told_not_early:
+        vendor = split_spec(provider or cfg.provider)[0]
+        ask_early = cfg.ask_early and vendor not in cfg.send_only_new
+        if cfg.ask_early and not ask_early and not self.told_not_early:
             self.told_not_early = True
-            log("ask_early does nothing while send_only_new is set")
+            log(f"ask_early does nothing while send_only_new has {vendor}")
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=None,
@@ -1055,7 +1057,7 @@ class Session:
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
                 frames_settle="frames.settle" in self.capabilities and not self.local,
-                ask_early=cfg.ask_early and not cfg.send_only_new,
+                ask_early=ask_early,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":

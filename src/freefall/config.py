@@ -219,11 +219,12 @@ class Config:
     # with its screenshots, between steps, in memory only: OpenAI until the
     # connection closes (55 seconds after the last step), Anthropic up to 1
     # hour after the last step, also for an account with zero data retention.
-    # Off: not tried with a real account yet.
-    send_only_new: list[str] = field(default_factory=list)
+    # On for OpenAI, tried with a real account. Not yet for Anthropic: not tried.
+    send_only_new: list[str] = field(default_factory=lambda: ["openai"])
     # Ask the model while the screen may still change, and once more when it
     # did. A request that is dropped can still be billed. For clients with
-    # `frames.settle` (Linux, Windows); does nothing with send_only_new.
+    # `frames.settle` (Linux, Windows); does nothing for a vendor in
+    # send_only_new.
     ask_early: bool = False
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000

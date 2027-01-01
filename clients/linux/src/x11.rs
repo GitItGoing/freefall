@@ -36,7 +36,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::x11_utils::TryParse;
 
 use crate::drawn::Drawn;
-use crate::drive::{DriveOs, Driver, OFF_TARGET_NOW};
+use crate::drive::{self, DriveOs, Driver, OFF_TARGET_NOW};
 use crate::input::{self, Op};
 use crate::keysyms::{self, KeyMap};
 use crate::monitor::{self, InputCount, Posted};
@@ -1113,6 +1113,12 @@ const TYPE_GAP: Duration = Duration::from_millis(4);
 /// How long apps get to read a changed keyboard map before a key of it is
 /// sent, and the last such key before the map changes back.
 const MAP_SETTLE: Duration = Duration::from_millis(80);
+/// How long keys or a click wait for the first drawing after the click before
+/// them. It comes 25 to 80 ms after a click in a web page, and after the page
+/// has the click; one that changes nothing on the screen costs all of it.
+const CLICK_DRAWN: Duration = Duration::from_millis(150);
+/// And at least: something else on the screen may move all the time.
+const CLICK_LEAST: Duration = Duration::from_millis(30);
 /// How long a busy app may take to read what was typed.
 const APP_WAIT: Duration = Duration::from_secs(5);
 
@@ -1156,6 +1162,9 @@ struct XTest {
     down: HashMap<u32, Down>,
     /// Private mode: the app, and the windows in front when it had the keyboard.
     front: Option<(TargetBinding, [Window; 2])>,
+    /// Tells when an app has drawn something for a click. None: this server
+    /// cannot.
+    drawn: Option<Drawn>,
 }
 
 /// The list of lent keys, taken over: its name, and what an earlier client left
@@ -1486,6 +1495,22 @@ impl DriveOs for XTest {
         self.count.get()
     }
 
+    fn before_click(&mut self) {
+        if let Some(drawn) = &self.drawn {
+            drawn.reset();
+        }
+    }
+
+    fn after_click(&mut self, ago: Duration) {
+        let start = Instant::now();
+        let left = CLICK_DRAWN.saturating_sub(ago);
+        let least = match self.drawn.as_ref().and_then(|d| d.wait(left)) {
+            Some(_) => CLICK_LEAST,
+            None => drive::CLICK_GAP,
+        };
+        self.sleep(least.saturating_sub(ago + start.elapsed()));
+    }
+
     fn type_gap(&self) -> Duration {
         TYPE_GAP
     }
@@ -1549,6 +1574,7 @@ impl XTestInput {
                 line: Vec::new(),
                 down: HashMap::new(),
                 front: None,
+                drawn: Drawn::watch(None),
             },
             driver: Driver::default(),
         })
