@@ -88,6 +88,20 @@ custom_brain() {
   [ "$endpoint" != "$DEFAULT_BRAIN" ]
 }
 
+# Say why, and end. Opened from the menu there is no terminal to read it in, so
+# the desktop says it too, and it stays in the box's log.
+cannot_start() {
+  echo "error: $1" >&2
+  if [ "$IN_BOX" = 1 ] && [ ! -t 2 ]; then
+    notify-send -u critical Freefall "$1" 2>/dev/null || true
+    if [ -n "${HOME:-}" ]; then
+      (umask 077; mkdir -p "$HOME/.freefall"; echo "$(date '+%F %T') ERROR [AppRun] $1" >>"$HOME/.freefall/box.log") || true
+    fi
+  fi
+  exit 1
+}
+IN_BOX=0
+
 # The install command for PipeWire's library on this distribution.
 pipewire_install() {
   release=${FREEFALL_OS_RELEASE:-/etc/os-release}
@@ -110,23 +124,16 @@ pipewire_install() {
 need_pipewire() {
   [ -e "$HERE/usr/share/freefall/needs-libpipewire" ] || return 0
   "$PY" -I -c 'import ctypes; ctypes.CDLL("libpipewire-0.3.so.0")' 2>/dev/null && return 0
-  {
-    echo "error: Freefall's Linux client needs PipeWire's library (libpipewire-0.3.so.0), and this system does not have it."
-    echo "Install it with: $(pipewire_install)"
-    echo "Then start Freefall again."
-  } >&2
-  exit 1
+  cannot_start "Freefall's Linux client needs PipeWire's library (libpipewire-0.3.so.0), and this system does not have it.
+Install it with: $(pipewire_install)
+Then start Freefall again."
 }
 
 # The box is drawn by the desktop's own GTK, through the system's Python.
 SYSTEM_PYTHON=${FREEFALL_SYSTEM_PYTHON:-/usr/bin/python3}
 need_gtk() {
   "$SYSTEM_PYTHON" -I -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' 2>/dev/null && return 0
-  why="Freefall's window needs GTK 3 for Python. Install it, then open Freefall again. Ubuntu and Debian: sudo apt install python3-gi gir1.2-gtk-3.0. Fedora: sudo dnf install python3-gobject gtk3. Arch: sudo pacman -S python-gobject gtk3."
-  echo "error: $why" >&2
-  # Opened from the menu there is no terminal to read that in.
-  [ -t 2 ] || notify-send -u critical Freefall "$why" 2>/dev/null || true
-  exit 1
+  cannot_start "Freefall's window needs GTK 3 for Python. Install it, then open Freefall again. Ubuntu and Debian: sudo apt install python3-gi gir1.2-gtk-3.0. Fedora: sudo dnf install python3-gobject gtk3. Arch: sudo pacman -S python-gobject gtk3."
 }
 
 box() {
@@ -144,7 +151,7 @@ if [ "$#" -eq 0 ] && [ ! -t 0 ] && [ ! -t 1 ] && [ -n "${DISPLAY:-}${WAYLAND_DIS
 fi
 
 case "${1:-}" in
-  box) need_pipewire; box "$HERE/AppRun" "$CLIENT" ;;
+  box) IN_BOX=1; need_pipewire; box "$HERE/AppRun" "$CLIENT" ;;
   menu) box --menu ;;
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; wait_for_default_endpoint "$@"; exec "$CLIENT" "$@" ;;

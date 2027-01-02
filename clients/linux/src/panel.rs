@@ -61,8 +61,13 @@ impl Out {
             }
             Note::Working => json!({"event": "working"}),
             Note::Paused => json!({"event": "paused"}),
-            Note::Ended { said, result, stopped } => {
-                json!({"event": "ended", "said": said, "result": result, "stopped": stopped})
+            Note::Ended {
+                said,
+                result,
+                error,
+                stopped,
+            } => {
+                json!({"event": "ended", "said": said, "result": result, "brain_error": error, "stopped": stopped})
             }
         });
     }
@@ -362,6 +367,7 @@ mod tests {
         out.note(&Note::Ended {
             said: vec![],
             result: Some("ok".into()),
+            error: Some("e".into()),
             stopped: false,
         });
         out.exit(Some("no"));
@@ -372,7 +378,7 @@ mod tests {
         assert_eq!(read(&mut shown), json!({"event": "paused"}));
         assert_eq!(
             read(&mut shown),
-            json!({"event": "ended", "said": [], "result": "ok", "stopped": false})
+            json!({"event": "ended", "said": [], "result": "ok", "brain_error": "e", "stopped": false})
         );
         assert_eq!(read(&mut shown), json!({"event": "exit", "error": "no"}));
     }

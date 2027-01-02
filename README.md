@@ -83,6 +83,9 @@ A small box appears at the top of the screen. The first time, paste your OpenAI 
 - **Type a task and press Enter.** The box goes away while Freefall works, so it is in no picture the model gets, and comes back with the result.
 - **To add something or stop,** click or press a key: Freefall pauses and the box comes back. Type what to add and press Enter, or click **Stop**. On Wayland, where a click does not pause it, open Freefall again from the menu.
 - **Ctrl+Alt+Space** opens the box from any app (X11; on Wayland, bind `Freefall.AppImage box` to a key in your desktop's settings). Esc puts it away, and Esc twice stops a task.
+- **The ⋯ button** changes the API key or quits Freefall. Until you quit, it stays ready in the background.
+
+The box has been tested on XFCE with X11 only. The Wayland steps above, which Ubuntu's standard desktop needs, have not been tried yet.
 
 The box needs GTK 3 for Python, which Ubuntu, Debian and Fedora desktops have; if it is missing, Freefall says what to install. Its log is `~/.freefall/box.log`. For another model than GPT-6.2 Sol or Claude Opus 5.6, name it in `~/.config/freefall/config.toml` ([how](#linux-commands)).
 

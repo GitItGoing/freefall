@@ -249,6 +249,8 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     /// How the user's task ended, in the model's words.
     pub result: Option<String>,
+    /// The brain's last error, in its words.
+    pub error: Option<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -313,6 +315,7 @@ impl<T: Transport> Client<T> {
             log: Vec::new(),
             said: Vec::new(),
             result: None,
+            error: None,
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
@@ -883,6 +886,7 @@ impl<T: Transport> Client<T> {
                 }
                 self.log
                     .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message)));
+                self.error = Some(without_typed_text(&e.message));
             }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());

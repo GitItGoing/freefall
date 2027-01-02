@@ -252,6 +252,8 @@ pub enum Note {
     Ended {
         said: Vec<String>,
         result: Option<String>,
+        /// The brain's last error, also one the task got over.
+        error: Option<String>,
         stopped: bool,
     },
 }
@@ -475,6 +477,7 @@ pub fn run_with_output(
     note(&Note::Ended {
         said: c.said.clone(),
         result: c.result.clone(),
+        error: c.error.clone(),
         stopped: c.stopped() || c.taken_over(),
     });
     if c.stopped() {

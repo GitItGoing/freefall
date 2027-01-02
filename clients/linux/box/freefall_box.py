@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -42,6 +43,7 @@ VENDORS = (
     ("sk-ant-", "ANTHROPIC_API_KEY", "Anthropic", "anthropic:claude-opus-5-6"),
     ("sk-", "OPENAI_API_KEY", "OpenAI", "openai:gpt-6.2-sol"),
 )
+KEY_NAMES = {v[1] for v in VENDORS}
 
 
 def vendor_of(key: str):
@@ -76,6 +78,7 @@ class Flow:
     do: Callable[..., None]
     show: Callable[[View], None]
     away: Callable[[Callable[[], None]], None]
+    how_to_stop: str = "Esc twice stops it."
     clock: Callable[[], float] = time.monotonic
     state: str = "starting"
     recipients: list[str] | None = None
@@ -103,6 +106,8 @@ class Flow:
     def need_key(self, why: str = "") -> None:
         self.state = "key"
         note = "Paste your OpenAI or Anthropic API key, then press Enter."
+        if self.recipients is not None:
+            note += " Esc goes back."
         self._view(hint="API key", note=f"{why} {note}".strip(), secret=True, error=bool(why))
 
     def brain_failed(self, why: str) -> None:
@@ -112,7 +117,14 @@ class Flow:
     def checked(self, recipients: list[str], missing_key: str | None) -> None:
         """The brain answered, and said who gets the screen."""
         if missing_key:
-            self.need_key("The model has no key yet.")
+            company = next((v[2] for v in VENDORS if v[1] == missing_key), None)
+            if company:
+                self.need_key(f"Your model needs a key from {company}.")
+            else:
+                self.brain_failed(
+                    f"The model in your settings needs {missing_key}. Set it for your whole desktop session, "
+                    "or name another model in ~/.config/freefall/config.toml."
+                )
             return
         self.recipients = recipients
         self.ready()
@@ -122,7 +134,10 @@ class Flow:
         return ", ".join(self.recipients or []) or "the model on this computer"
 
     def terms(self) -> str:
-        return f"Enter starts it: it uses your mouse and keyboard and sends your screen to {self.whom()}."
+        return (
+            f"Enter starts it. It uses your mouse and keyboard without asking first, and sends your screen "
+            f"to {self.whom()}. {self.how_to_stop}"
+        )
 
     def ready(self, note: str = "", error: bool = False) -> None:
         self.state, self._result, self._failed = "ready", note, error
@@ -131,16 +146,22 @@ class Flow:
     def typed(self, text: str) -> None:
         """The text in the field changed. What Enter agrees to stands under it
         from the first letter on, in the place of the last result."""
-        if self.state == "ready":
-            note, error = (self.terms(), False) if text.strip() else (self._result, self._failed)
-            if (note, error) != (self.view.note, self.view.error):
-                self._view(note=note, error=error)
+        if self.state != "ready":
+            return
+        note, error, vendor = self._result, self._failed, vendor_of(text)
+        if vendor:
+            note, error = f"Enter makes this your {vendor[2]} key.", False
+        elif text.strip():
+            note, error = self.terms(), False
+        if (note, error) != (self.view.note, self.view.error):
+            self._view(note=note, error=error, secret=bool(vendor))
 
     def entered(self, text: str) -> bool:
         """Enter in the field. True: taken, so the field is emptied."""
         text = text.strip()
-        if self.state == "key":
-            vendor = vendor_of(text)
+        vendor = vendor_of(text)
+        # A key is never a task: it would go to the model.
+        if self.state == "key" or (self.state == "ready" and vendor):
             if vendor is None:
                 if text:
                     self.need_key("That does not look like an OpenAI or Anthropic key.")
@@ -171,6 +192,8 @@ class Flow:
             self._hide(lambda: self.do("send", {"button": button.lower(), "id": number}))
         elif button == "Try again":
             self.start(True)
+        elif button == "Change API key" and self.state in ("ready", "broken"):
+            self.need_key()
 
     def _hide(self, then: Callable[[], None]) -> None:
         self._view(shown=False)
@@ -190,7 +213,9 @@ class Flow:
         """Esc in the box: put it away. A question stays: the task waits for it."""
         if self.clock() - self._over_at < ESC_TWICE_S:
             return  # the second press of "Esc twice": the first one ended the task
-        if self.state in ("ready", "key", "broken"):
+        if self.state == "key" and self.recipients is not None:
+            self.ready()
+        elif self.state in ("ready", "key", "broken"):
             self.view.shown = False
             self.show(self.view)
         elif self.state == "paused":
@@ -228,8 +253,8 @@ class Flow:
             self._over(e.get("error"))
 
     def _over(self, error: str | None) -> None:
-        if self.state == "ready":
-            return
+        if self.state not in ("working", "paused", "question"):
+            return  # the brain went away first, and that is what the box shows
         self._over_at = self.clock()
         ended = self._ended or {}
         words = ended.get("result") or "\n".join(ended.get("said") or [])
@@ -238,7 +263,11 @@ class Flow:
         elif ended.get("stopped"):
             self.ready("Stopped.")
         elif error:
-            self.ready(words or error, error=True)
+            why = ended.get("brain_error") or ""
+            if "HTTP 401" in why and self.whom() in [v[2] for v in VENDORS]:
+                self.need_key(f"{self.whom()} did not accept the key.")
+            else:
+                self.ready(words or why or error, error=True)
         else:
             # A line the brain ran without a model reports the line itself.
             self.ready("Done." if words.startswith("instant:") else words or "Done.")
@@ -287,11 +316,20 @@ class Programs:
         self.flow: Flow | None = None
 
     def have_key(self) -> bool:
-        """A key, or settings that may need none: then the brain says."""
-        if any(self.env.get(v[1]) for v in VENDORS) or self.env.get("FREEFALL_PROVIDER"):
+        return any(self.env.get(v[1]) for v in VENDORS)
+
+    def names_a_model(self) -> bool:
+        """The user's own settings do: their model is used, and may need no key."""
+        if self.env.get("FREEFALL_PROVIDER"):
             return True
         config = Path(self.env.get("HOME") or "/nonexistent") / ".config" / "freefall" / "config.toml"
-        return config.exists()
+        try:
+            return "provider" in tomllib.loads(config.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            log.warning("can not read %s", config, exc_info=True)
+            return True  # the brain says what is wrong with it
 
     def set_key(self, name: str, value: str) -> None:
         for v in VENDORS:  # the model follows the key that was pasted last
@@ -312,7 +350,7 @@ class Programs:
         self.stop_brain()
         token = secrets.token_hex(32)
         self.env.update(FREEFALL_OWNER_TOKEN=token, FREEFALL_OWNER_BRAIN=BRAIN)
-        model = next((v[3] for v in VENDORS if self.env.get(v[1])), None)
+        model = None if self.names_a_model() else next((v[3] for v in VENDORS if self.env.get(v[1])), None)
         argv = [self.app_run, "brain", "--only-named-hosted"] + (["--app-provider", model] if model else [])
         # Its input stays open for as long as the box lives: it ends with it.
         brain = subprocess.Popen(
@@ -376,7 +414,7 @@ class Programs:
     def _run(self, args: list[str], each: Callable[[dict], None], died=lambda code: None) -> subprocess.Popen:
         client = subprocess.Popen(
             [self.client_path, "--panel", *args],
-            env=self.env,
+            env={k: v for k, v in self.env.items() if k not in KEY_NAMES},  # only the brain needs them
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -586,20 +624,22 @@ window.freefall { background: transparent; }
 .card { background: #26282c; border: 1px solid #4b4e54; border-radius: 24px; margin: 14px;
         box-shadow: 0 4px 12px rgba(0,0,0,.45); padding: 3px 8px; }
 .card entry { background: transparent; border: none; box-shadow: none; outline: none; color: #f3f3f4;
-              caret-color: #f3f3f4; font-size: 15px; font-weight: 600; min-height: 38px; padding: 0 12px; }
+              caret-color: #f3f3f4; font-size: 15px; font-weight: 600; min-height: 38px;
+              padding: 0 40px 0 12px; }
 .card .hint { color: #b4b7bd; font-size: 15px; font-weight: 600; margin-left: 15px; }
 .card .note { color: #a8abb2; font-size: 12px; margin: 0 14px 10px 14px; }
 .card .note.error { color: #ff9a8f; }
 .card .note.question { color: #f3f3f4; font-size: 14px; }
 .card button { background: #3a3d43; color: #f3f3f4; border: none; box-shadow: none; text-shadow: none;
                border-radius: 14px; padding: 4px 16px; margin: 0 0 8px 8px; font-size: 12px; font-weight: 600; }
+.card button.more { background: transparent; color: #b4b7bd; margin: 0 2px 0 0; padding: 2px 10px; font-size: 16px; }
 .card button:hover, .card button:focus { background: #50545c; }
 """
 WIDTH = 440
 GONE_MS = 120  # a desktop may fade a window out
 
 
-def window(programs_of: Callable[..., Programs]) -> int:
+def window(programs_of: Callable[..., Programs], on_wayland: bool) -> int:
     import gi
 
     gi.require_version("Gtk", "3.0")
@@ -640,6 +680,18 @@ def window(programs_of: Callable[..., Programs]) -> int:
             line.add(self.field)
             line.add_overlay(self.hint)
             line.set_overlay_pass_through(self.hint, True)
+            self.menu = Gtk.Menu()
+            for name in ("Change API key", "Quit Freefall"):
+                item = Gtk.MenuItem(label=name)
+                item.connect("activate", lambda _i, name=name: app.quit() if name[0] == "Q" else self.press(name))
+                self.menu.append(item)
+            self.menu.show_all()
+            more = Gtk.Button(label="⋯", halign=Gtk.Align.END, valign=Gtk.Align.CENTER, can_focus=False)
+            more.get_style_context().add_class("more")
+            more.get_accessible().set_name("Menu")
+            south, north = Gdk.Gravity.SOUTH_EAST, Gdk.Gravity.NORTH_EAST
+            more.connect("clicked", lambda b: self.menu.popup_at_widget(b, south, north, None))
+            line.add_overlay(more)
             self.line = line
             self.note = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
             self.note.set_can_focus(False)
@@ -717,12 +769,13 @@ def window(programs_of: Callable[..., Programs]) -> int:
             self.flow = self.programs.flow = Flow(
                 do=self.programs.do,
                 show=lambda v: self.box.show_view(v),
+                how_to_stop="To stop it, open Freefall again." if on_wayland else "Esc twice stops it.",
                 away=lambda then: GLib.timeout_add(GONE_MS, lambda: then() and False),
             )
             self.box = Box(self, self.flow.entered, self.flow.typed, self.flow.pressed, self.flow.closed)
             if not self.programs.have_key() and (key := load_key()):
                 self.programs.set_key(*key)
-            self.flow.start(self.programs.have_key())
+            self.flow.start(self.programs.have_key() or self.programs.names_a_model())
             self.programs.watch_shortcut()
 
         def do_shutdown(self):
@@ -739,8 +792,10 @@ def window(programs_of: Callable[..., Programs]) -> int:
 
 def menu_entry(program: str) -> str:
     """Freefall in the desktop's menu (the Desktop Entry spec's quoting)."""
+    if not program.startswith("/"):
+        raise ValueError("only the AppImage can do this: run it as Freefall.AppImage menu")
     if any(c in program for c in "=%") or not program.isprintable():
-        raise ValueError(f"a menu entry cannot hold the path {program}")
+        raise ValueError(f"a menu entry cannot hold the path {program!r}")
     quoted = "".join("\\" + c if c in '"`$\\' else c for c in program).replace("\\", "\\\\")
     return (
         "[Desktop Entry]\nType=Application\nName=Freefall\nComment=Type a task and Freefall does it on this computer\n"
@@ -779,7 +834,8 @@ def main(argv: list[str]) -> int:
         # On Wayland through Xwayland: there a window may stay on top and choose
         # its place. Only for this window, not for what it starts.
         os.environ["GDK_BACKEND"] = "x11"
-    return window(lambda later: Programs(app_run, client, later, env))
+    on_wayland = bool(env.get("WAYLAND_DISPLAY")) or env.get("XDG_SESSION_TYPE") == "wayland"
+    return window(lambda later: Programs(app_run, client, later, env), on_wayland)
 
 
 if __name__ == "__main__":

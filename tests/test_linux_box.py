@@ -95,7 +95,7 @@ def test_what_enter_agrees_to_is_shown_from_the_first_letter():
     d = Desk(["OpenAI", "Google"])
     assert d.view.note == ""
     d.flow.typed("f")
-    for words in ("mouse and keyboard", "your screen to OpenAI, Google"):
+    for words in ("mouse and keyboard without asking", "your screen to OpenAI, Google", "Esc twice stops it"):
         assert words in d.view.note
     d.flow.typed("")
     assert d.view.note == ""
@@ -186,6 +186,13 @@ def test_only_the_open_question_can_be_over():
         ({"said": [], "result": "instant: scroll 1 2 0 3 (ok)", "stopped": False}, None, "Done.", False),
         ({"said": [], "result": None, "stopped": True}, "task stopped", "Stopped.", False),
         ({"said": [], "result": None, "stopped": False}, "timed out", "timed out", True),
+        (
+            {"said": [], "result": None, "stopped": False, "brain_error": "HTTP 429 from x"},
+            "task stopped",
+            "HTTP 429 from x",
+            True,
+        ),
+        ({"said": [], "result": "Fine.", "stopped": False, "brain_error": "got over it"}, None, "Fine.", False),
         (None, "no graphical session", "no graphical session", True),
     ],
 )
@@ -257,11 +264,53 @@ def test_without_a_key_the_box_asks_for_one_and_never_shows_it():
     assert CLAUDE_KEY not in str(d.view)
 
 
-def test_a_model_without_its_key_asks_for_one():
+def test_a_model_without_its_key_asks_for_the_right_one():
     d = Desk()
     d.flow.start(True)
-    d.flow.checked(["OpenAI"], "OPENAI_API_KEY")
-    assert d.flow.state == "key" and d.view.secret
+    d.flow.checked(["Anthropic"], "ANTHROPIC_API_KEY")
+    assert d.flow.state == "key" and d.view.secret and "a key from Anthropic" in d.view.note
+    # A company the box can not take a key for: no loop of asking for another one.
+    d.flow.start(True)
+    d.flow.checked(["Google"], "GEMINI_API_KEY")
+    assert d.flow.state == "broken" and "GEMINI_API_KEY" in d.view.note
+
+
+def test_a_key_the_company_refuses_is_asked_for_again():
+    d = Desk()
+    d.work()
+    error = "Re-enter the key in Settings > Models. (the model call failed: HTTP 401 from api.openai.com: no)"
+    d.event("ended", said=[], result=None, stopped=False, brain_error=error)
+    d.event("exit", error="task stopped")
+    assert d.flow.state == "key" and d.view.error and "OpenAI did not accept the key" in d.view.note
+    assert d.flow.entered(OPENAI_KEY) and d.did[-1] == ("key", "OPENAI_API_KEY", OPENAI_KEY)
+
+
+def test_a_server_of_ones_own_that_refuses_the_key_is_not_asked_for_an_openai_key():
+    d = Desk()
+    d.flow.checked(["the server in the config"], None)
+    d.work()
+    d.event("ended", said=[], result=None, stopped=False, brain_error="HTTP 401 from localhost: no")
+    d.event("exit", error="task stopped")
+    assert d.flow.state == "ready" and d.view.error and "HTTP 401 from localhost" in d.view.note
+
+
+def test_a_key_pasted_as_a_task_is_a_key():
+    d = Desk()
+    d.flow.typed(OPENAI_KEY)
+    assert d.view.secret and "OpenAI key" in d.view.note
+    assert d.flow.entered(OPENAI_KEY)
+    assert d.did[-1][0] == "key" and not any(a[0] == "run" for a in d.did)
+
+
+def test_the_menu_changes_the_key_and_esc_goes_back():
+    d = Desk()
+    d.flow.pressed("Change API key")
+    assert d.view.secret and not d.view.error
+    d.flow.closed()
+    assert d.flow.state == "ready" and d.view.shown and not d.view.secret
+    d.work()
+    d.flow.pressed("Change API key")
+    assert d.flow.state == "working", "not in a task"
 
 
 # ---------------------------------------------------------------- the programs
@@ -305,7 +354,7 @@ CLIENT = f"""echo "$@" >> "$HOME/client.args"
 echo '{{"event":"ask","what":"drive","text":"?"}}'; read -r a; printf '%s\\n' "$a" >> "$HOME/heard"
 echo '{{"event":"working"}}'; echo '{{"event":"paused"}}'
 while read -r a; do printf '%s\\n' "$a" >> "$HOME/heard"; done
-echo gone >> "$HOME/heard"
+echo gone >> "$HOME/heard"; echo '{{"event":"exit","error":"task stopped"}}'
 """
 
 
@@ -385,6 +434,11 @@ def test_a_brain_that_dies_in_a_task_ends_the_task(tmp_path):
     r.programs.brain.kill()
     r.until("broken")
     assert r.programs.client is None
+    time.sleep(0.3)  # the client's own end comes after it
+    while r.queue:
+        f, a = r.queue.pop(0)
+        f(*a)
+    assert r.flow.state == "broken" and r.flow.view.buttons == ("Try again",)
     r.programs.stop()
 
 
@@ -401,12 +455,36 @@ def test_a_pasted_key_replaces_the_other_one_and_picks_its_model(tmp_path, monke
 
 
 @posix
-def test_the_users_own_settings_count_as_a_key(tmp_path):
-    assert not Running(tmp_path, BRAIN, CLIENT).programs.have_key()
-    assert Running(tmp_path, BRAIN, CLIENT, FREEFALL_PROVIDER="ollama:x").programs.have_key()
-    (tmp_path / ".config/freefall").mkdir(parents=True)
-    (tmp_path / ".config/freefall/config.toml").write_text('provider = "ollama:x"\n')
-    assert Running(tmp_path, BRAIN, CLIENT).programs.have_key()
+def test_settings_that_name_a_model_need_no_key(tmp_path):
+    def names(**env):
+        return Running(tmp_path, BRAIN, CLIENT, **env).programs.names_a_model()
+
+    assert not names() and names(FREEFALL_PROVIDER="ollama:x")
+    config = tmp_path / ".config/freefall/config.toml"
+    config.parent.mkdir(parents=True)
+    for text, named in (('provider = "ollama:x"\n', True), ("max_turns = 3\n", False), ("not toml", True)):
+        config.write_text(text)
+        assert names() is named, text
+
+
+@posix
+def test_the_users_model_wins_over_the_one_that_goes_with_the_key(tmp_path):
+    r = Running(tmp_path, BRAIN, CLIENT, OPENAI_API_KEY=OPENAI_KEY, FREEFALL_PROVIDER="openai:other")
+    r.flow.start(True)
+    r.until("ready")
+    r.programs.stop()
+    assert (tmp_path / "brain.args").read_text() == "brain --only-named-hosted\n"
+
+
+@posix
+def test_only_the_brain_gets_the_key(tmp_path):
+    tell = 'echo "$0 [$OPENAI_API_KEY]" >> "$HOME/who"\n'
+    r = Running(tmp_path, tell + BRAIN, tell + CLIENT, OPENAI_API_KEY=OPENAI_KEY)
+    r.flow.start(True)
+    r.until("ready")
+    r.programs.stop()
+    who = dict(line.rsplit("/", 1)[1].split(" ") for line in (tmp_path / "who").read_text().splitlines())
+    assert who == {"AppRun": f"[{OPENAI_KEY}]", "client": "[]"}
 
 
 # ---------------------------------------------------------- the menu and AppRun
@@ -425,10 +503,9 @@ def test_the_menu_entry_opens_the_box(tmp_path, name):
 
 
 @posix
-@pytest.mark.parametrize("bad", ["", "/a=b", "/a%b", "/a\nExec=evil"])
+@pytest.mark.parametrize("bad", ["", "relative", "/a=b", "/a%b", "/a\nExec=evil"])
 def test_a_path_a_menu_entry_cannot_hold_writes_none(tmp_path, bad, capsys):
-    if bad:
-        assert box.add_to_menu({"HOME": str(tmp_path), "APPIMAGE": bad}) == 1
+    assert box.add_to_menu({"HOME": str(tmp_path), "APPIMAGE": bad}) == 1
     (tmp_path / ".local/share/applications").mkdir(parents=True, exist_ok=True)
     mine = tmp_path / ".local/share/applications/ai.freefall.app.desktop"
     assert not mine.exists()
@@ -470,3 +547,26 @@ def test_without_gtk_apprun_says_what_to_install(tmp_path):
     env = {"PATH": os.environ["PATH"], "FREEFALL_SYSTEM_PYTHON": script(tmp_path / "py", "exit 1\n")}
     r = subprocess.run([tmp_path / "AppRun", "box"], env=env, capture_output=True, text=True, timeout=20)
     assert r.returncode == 1 and "apt install python3-gi gir1.2-gtk-3.0" in r.stderr
+
+
+@posix
+@pytest.mark.parametrize("missing", ["pipewire", "gtk"])
+def test_from_the_menu_the_desktop_and_the_log_say_what_is_missing(tmp_path, missing):
+    (tmp_path / "AppRun").write_text(APP_RUN.read_text())
+    (tmp_path / "AppRun").chmod(0o755)
+    if missing == "pipewire":
+        (tmp_path / "usr/share/freefall").mkdir(parents=True)
+        (tmp_path / "usr/share/freefall/needs-libpipewire").touch()
+        (tmp_path / "python/bin").mkdir(parents=True)
+        script(tmp_path / "python/bin/python3", "exit 1\n")
+    (tmp_path / "bin").mkdir()
+    script(tmp_path / "bin/notify-send", 'echo "$@" > "$HOME/said"\n')
+    env = {
+        "PATH": f"{tmp_path}/bin:{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+        "FREEFALL_SYSTEM_PYTHON": script(tmp_path / "py", "exit 1\n"),
+    }
+    r = subprocess.run([tmp_path / "AppRun", "box"], env=env, capture_output=True, timeout=20)
+    assert r.returncode == 1
+    for told in (tmp_path / "said", tmp_path / ".freefall/box.log"):
+        assert {"pipewire": "PipeWire", "gtk": "GTK 3"}[missing] in told.read_text()
