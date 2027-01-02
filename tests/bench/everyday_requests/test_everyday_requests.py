@@ -28,6 +28,8 @@ from freefall.server import Hub
 from freefall.server.session import HEADER
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # it counts the steps of each request
+
 # True: correct on the first try. Measured with this stub model and FakeMac.
 RECORDED = {
     "press-7": True,
