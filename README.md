@@ -20,7 +20,7 @@
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
-Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice and starts acting while you are still talking. The Linux client takes typed tasks only: no voice and no window of its own.
+Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice and starts acting while you are still talking. On Linux you type tasks into a small box on the desktop, or in a terminal: no voice.
 
 > **Freefall runs what the model writes.** Nothing is filtered, checked or asked about first. The only question you get is one the model asks with `pu(question)`. **Esc twice** stops everything. See [Safety](#safety).
 
@@ -72,7 +72,21 @@ git clone https://github.com/GitItGoing/freefall && cd freefall
 make appimage-linux
 ```
 
-Then name a model, give its key and say what to do. After the first line, paste the key and press Enter: it is not shown and stays out of your shell history.
+Then put it in your apps menu and open **Freefall** from there:
+
+```bash
+.scratch/appimage/Freefall-$(uname -m).AppImage menu
+```
+
+A small box appears at the top of the screen. The first time, paste your OpenAI or Anthropic API key; it is kept in your desktop's password store (without one, until you close the box). Then:
+
+- **Type a task and press Enter.** The box goes away while Freefall works, so it is in no picture the model gets, and comes back with the result.
+- **To add something or stop,** click or press a key: Freefall pauses and the box comes back. Type what to add and press Enter, or click **Stop**. On Wayland, where a click does not pause it, open Freefall again from the menu.
+- **Ctrl+Alt+Space** opens the box from any app (X11; on Wayland, bind `Freefall.AppImage box` to a key in your desktop's settings). Esc puts it away, and Esc twice stops a task.
+
+The box needs GTK 3 for Python, which Ubuntu, Debian and Fedora desktops have; if it is missing, Freefall says what to install. Its log is `~/.freefall/box.log`. For another model than GPT-6.2 Sol or Claude Opus 5.6, name it in `~/.config/freefall/config.toml` ([how](#linux-commands)).
+
+<a id="linux-commands"></a>**From a terminal or a script.** Name a model, give its key and say what to do. After the first line, paste the key and press Enter: it is not shown and stays out of your shell history.
 
 ```bash
 read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
@@ -600,8 +614,8 @@ A local model keeps it all on your Mac. Settings > Privacy switches between the 
 
 **Freefall runs what the model writes.** No rule, word list or second model looks at it first, and nothing asks you on its own: not for shell commands, passwords, sign-ins, signatures, payments, sending, closing, deleting, repeating or opening links. Anything the model can do with your mouse and keyboard, it can do to your files, accounts and money. Use a model you trust, on a computer and in accounts where a mistake is acceptable.
 
-- **The only question is the model's.** When it writes `pu(question)`, you see the question word for word with Yes and No, and the lines after it wait. Yes runs them. No, or no answer within an hour, skips the rest of that reply, and the model is told. The Mac app asks next to the companion, the Linux client with a desktop notification (or in its terminal when the desktop has none with buttons), the Windows client and `freefall run` in the terminal. Where nobody can be asked (no terminal, or `freefall-client` without `--overlay`), the model hears that at once, and the rest of that reply does not run.
-- **Background by default in the app.** It acts in your apps while your pointer stays put. Dry-run (plans, posts nothing) and Drive (real mouse and keyboard, its own opt-in in Settings) are one click away. The command line stays dry-run unless you pass `--live` and type `live` at the start. The Linux client's `--mode drive` asks for a typed yes at the start of every run. After that, nothing asks.
+- **The only question is the model's.** When it writes `pu(question)`, you see the question word for word with Yes and No, and the lines after it wait. Yes runs them. No, or no answer within an hour, skips the rest of that reply, and the model is told. The Mac app asks next to the companion, the Linux client in its box, or from a terminal with a desktop notification (or in the terminal when the desktop has none with buttons), the Windows client and `freefall run` in the terminal. Where nobody can be asked (no terminal, or `freefall-client` without `--overlay`), the model hears that at once, and the rest of that reply does not run.
+- **Background by default in the app.** It acts in your apps while your pointer stays put. Dry-run (plans, posts nothing) and Drive (real mouse and keyboard, its own opt-in in Settings) are one click away. The command line stays dry-run unless you pass `--live` and type `live` at the start. The Linux client's `--mode drive` asks for a typed yes at the start of every run; in the box, Enter is that yes, and what it agrees to stands under what you type. After that, nothing asks.
 - **Esc twice stops everything.** Press it twice within one second; held keys are released. `--live` refuses to start if it cannot listen for this.
 - **Your input wins.** In the CLI and in the app's Drive and Dry-run modes, moving the mouse or typing stops the agent. In Background mode you keep working in other apps while it acts, and Esc twice still stops it. With a gamepad, head pointer or other assistive pointer, set Settings > Safety > Pointer tolerance to Assistive: pointer drift no longer counts as taking over, while a deliberate move, a click or a key still does. On Linux X11, moving the mouse stops Drive mode only while a line runs or a key or button is held down; a click, a scroll or a key (not Shift, Ctrl, Alt or Super alone) stops it while the model thinks too. **On Linux Wayland, using the mouse or keyboard does not stop Drive mode**, because no program can see them there: use the stop shortcut or `freefall stop`.
 - **Passwords stay out.** The values of password fields are never read, though the model may type into one. The Mac app and the Windows and Linux X11 clients black out the visible part of password manager desktop apps (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, Keychain Access and the system password windows) in the frames they send, unless you turn that off. Browser extension popups and Linux Wayland are not covered.
@@ -636,7 +650,7 @@ Replace the example URL with your gateway URL; for a gateway on another host, us
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** Yes, in preview. Next to the Mac app, v0.3.1 ships a Windows installer (an MSI, not signed yet) and a Linux AppImage (X11 and Wayland), on the [releases page](https://github.com/walidboulanouar/freefall/releases/latest). On both, nothing is captured or sent before you agree to the services named. Neither draws on the screen or shows a window of its own yet: you use them from a terminal. Both still need more testing on real machines, so expect rough edges and please report what you find.
+**Windows or Linux?** Yes, in preview. Next to the Mac app, v0.3.1 ships a Windows installer (an MSI, not signed yet) and a Linux AppImage (X11 and Wayland), on the [releases page](https://github.com/walidboulanouar/freefall/releases/latest). On both, nothing is captured or sent before you agree to the services named. You use them from a terminal; this fork adds a box to type into on Linux. Both still need more testing on real machines, so expect rough edges and please report what you find.
 
 <a id="intel-mac"></a>**Intel Mac?** Not supported, and not tested; Freefall says so plainly instead of failing. `Freefall-macOS.dmg` is built for Apple silicon only. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). Freefall does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 

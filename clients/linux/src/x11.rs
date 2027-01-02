@@ -1672,6 +1672,44 @@ impl Drop for XTestInput {
 
 // ------------------------------------------------------------------ monitor
 
+/// The keys that open the Freefall box: Ctrl+Alt+Space.
+const OPEN_KEYS: u16 = 0x4 | 0x8;
+const SPACE: u32 = 0x20;
+
+/// Call `pressed` each time the user presses [`OPEN_KEYS`] and Space, in any
+/// app, until it says false. Err: another program has the keys.
+pub fn on_open_keys(mut pressed: impl FnMut() -> bool) -> Result<(), String> {
+    let x = X11::connect()?;
+    let codes = x.key_map()?.codes(SPACE);
+    if codes.is_empty() {
+        return Err("this keyboard has no Space key".into());
+    }
+    for code in codes {
+        // With Caps Lock and Num Lock on or off: X11 takes them for other keys.
+        for locks in [0, 0x2, 0x10, 0x2 | 0x10] {
+            x.conn
+                .grab_key(
+                    false,
+                    x.root,
+                    (OPEN_KEYS | locks).into(),
+                    code,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                )
+                .map_err(e)?
+                .check()
+                .map_err(|_| "another program already uses Ctrl+Alt+Space".to_string())?;
+        }
+    }
+    loop {
+        if let Event::KeyPress(_) = x.conn.wait_for_event().map_err(e)?
+            && !pressed()
+        {
+            return Ok(());
+        }
+    }
+}
+
 /// Start the XInput2 raw-event monitor on its own connection and thread.
 /// `posted`: what the agent itself presses, which is not the user's.
 pub fn start_monitor(tx: monitor::SignalTx, posted: Posted) -> Result<(), String> {

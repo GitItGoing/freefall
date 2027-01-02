@@ -1,6 +1,9 @@
 #!/bin/sh
 # Freefall AppImage entry point.
 #
+#   Freefall.AppImage box              the window you type tasks into; also what
+#                                      a double click or the apps menu opens
+#   Freefall.AppImage menu             put Freefall in the apps menu
 #   Freefall.AppImage [client flags]   start the brain on 127.0.0.1:8765 if
 #                                      none is running, then the client;
 #                                      a custom --brain URL starts only the client
@@ -115,9 +118,34 @@ need_pipewire() {
   exit 1
 }
 
+# The box is drawn by the desktop's own GTK, through the system's Python.
+SYSTEM_PYTHON=${FREEFALL_SYSTEM_PYTHON:-/usr/bin/python3}
+need_gtk() {
+  "$SYSTEM_PYTHON" -I -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' 2>/dev/null && return 0
+  why="Freefall's window needs GTK 3 for Python. Install it, then open Freefall again. Ubuntu and Debian: sudo apt install python3-gi gir1.2-gtk-3.0. Fedora: sudo dnf install python3-gobject gtk3. Arch: sudo pacman -S python-gobject gtk3."
+  echo "error: $why" >&2
+  # Opened from the menu there is no terminal to read that in.
+  [ -t 2 ] || notify-send -u critical Freefall "$why" 2>/dev/null || true
+  exit 1
+}
+
+box() {
+  need_gtk
+  # Only a token the box makes proves a brain.
+  unset FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
+  exec "$SYSTEM_PYTHON" -I "$HERE/usr/share/freefall/freefall_box.py" "$@"
+}
+
 BRAIN=
 
+# A double click: no arguments, no terminal, and a desktop.
+if [ "$#" -eq 0 ] && [ ! -t 0 ] && [ ! -t 1 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+  set -- box
+fi
+
 case "${1:-}" in
+  box) need_pipewire; box "$HERE/AppRun" "$CLIENT" ;;
+  menu) box --menu ;;
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; wait_for_default_endpoint "$@"; exec "$CLIENT" "$@" ;;
   # Only writes the stop file: no brain is started and no screen is opened

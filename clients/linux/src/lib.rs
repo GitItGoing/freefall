@@ -49,6 +49,7 @@ pub mod keysyms;
 pub mod launcher;
 pub mod legacy_keysyms;
 pub mod monitor;
+pub mod panel;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
@@ -72,14 +73,16 @@ pub mod pw;
 pub mod x11;
 
 use freefall_client_core::backend::{Backends, Confirmer};
-use freefall_client_core::consent::{ACTS, DriveGate, Gate};
+use freefall_client_core::consent::{self, ACTS, DriveGate, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
+use freefall_client_core::question::Notifier;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 use freefall_client_core::session::{Added, UserMonitor};
 
 use crate::monitor::{ChannelMonitor, StopMethods};
+use crate::panel::Panel;
 
 pub const CLIENT_NAME: &str = concat!(
     "freefall-linux/",
@@ -245,14 +248,29 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
     Ok((rest, width))
 }
 
-/// Run against the brain with the real Linux backends.
-pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
-    let real = real_backends(a.mode, a.private.as_deref())?;
+/// Run against the brain with the real Linux backends. With a `panel` the
+/// Freefall box asks, shows and answers what the terminal does without one.
+pub fn run_real(a: &Args, panel: Option<Panel>, mut output: impl FnMut(String)) -> Result<(), String> {
+    let (mut drive_ask, mut share_ask, mut box_added, mut questions) = (None, None, None, None);
+    let (mut box_monitor, mut note) = (None, None::<runner::Noted>);
+    if let Some(p) = panel {
+        let out = p.out.clone();
+        let parts = p.parts();
+        (drive_ask, share_ask) = (Some(parts.drive), Some(parts.share));
+        (box_added, questions) = (Some(parts.added), Some(parts.questions));
+        box_monitor = Some(parts.monitor);
+        note = Some(Box::new(move |n| out.note(n)));
+    }
+    let real = real_backends(a.mode, a.private.as_deref(), questions)?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
         output(line);
     }
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
+    let monitor = match box_monitor {
+        Some(m) => ChannelMonitor::join(vec![monitor, m]).ok_or("no stop monitor")?,
+        None => monitor,
+    };
     let confirmer = match real.confirmer {
         Ok(c) => Some(c),
         Err(why) => {
@@ -272,13 +290,34 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
             user_monitor(monitor)
         },
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a, &real.stops))),
+        consent: Some(
+            match share_ask {
+                Some(ask) => Gate::new(consent::default_path(), a.yes, ask),
+                None => Gate::terminal(a.yes),
+            }
+            .sharing(disclosure(a, &real.stops)),
+        ),
         owner_token: None,
         confirmer,
-        drive: (a.mode == Mode::Drive).then(|| DriveGate::terminal(&drive_question(a, &real.stops))),
-        added: added(addfile::default_path(), &mut output),
+        drive: (a.mode == Mode::Drive).then(|| {
+            let what = drive_question(a, &real.stops);
+            match drive_ask {
+                Some(ask) => DriveGate::new(&what, ask),
+                None => DriveGate::terminal(&what),
+            }
+        }),
+        added: both(box_added, added(addfile::default_path(), &mut output)),
+        note,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
+}
+
+/// What the user adds in the box first, then with `freefall-linux add`.
+fn both(first: Option<Added>, second: Option<Added>) -> Option<Added> {
+    match (first, second) {
+        (Some(mut a), Some(mut b)) => Some(Box::new(move || a().or_else(&mut b))),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
@@ -306,7 +345,12 @@ fn ctrl_c_stops(mut inner: UserMonitor) -> UserMonitor {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // First only: a request may hold the same word.
+    if args.first().map(String::as_str) == Some(panel::FLAG) {
+        args.remove(0);
+        return panel_main(&args);
+    }
     if args.first().map(String::as_str) == Some("stop") {
         return stop_command(&args[1..], stopfile::default_path(), &mut |line| println!("{line}"));
     }
@@ -336,8 +380,61 @@ pub fn main() -> i32 {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
-        run_real(&a, print)
+        run_real(&a, None, print)
     };
+    runner::exit_code(result)
+}
+
+/// `freefall-linux --panel shortcut`: tell the box whenever the user presses the
+/// keys that open it, for as long as the box is there.
+fn open_keys(out: &panel::Out) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::Builder::new()
+            .name("freefall-box-gone".into())
+            .spawn(|| {
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                std::process::exit(0);
+            })
+            .map_err(|e| e.to_string())?;
+        x11::on_open_keys(|| {
+            out.send(&serde_json::json!({"event": "shortcut"}));
+            true
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = out;
+        Err("Linux only".into())
+    }
+}
+
+/// `freefall-linux --panel ...`: one run for the Freefall box. Everything it
+/// says goes to the box, its errors too.
+fn panel_main(args: &[String]) -> i32 {
+    let out = panel::Out::new(Box::new(std::io::stdout()));
+    let print = {
+        let out = out.clone();
+        move |line: String| out.line(&line)
+    };
+    if args == ["shortcut"] {
+        let result = open_keys(&out);
+        out.exit(result.as_ref().err().map(String::as_str));
+        return i32::from(result.is_err());
+    }
+    let result = runner::parse_args_full(args).and_then(|a| {
+        if a.has_request() && !a.fake {
+            let input = Box::new(std::io::BufReader::new(std::io::stdin()));
+            return run_real(&a, Some(Panel::start(input, out.clone())?), print);
+        }
+        let out = out.clone();
+        let hooks = RunHooks {
+            note: Some(Box::new(move |n| out.note(n))),
+            ..RunHooks::fake()
+        };
+        runner::run_with_output(CLIENT_NAME, &a, fakes::backends(None).0, hooks, print)
+    });
+    out.exit(result.as_ref().err().map(String::as_str));
     runner::exit_code(result)
 }
 
@@ -408,15 +505,16 @@ fn added(dir: Option<std::path::PathBuf>, output: &mut dyn FnMut(String)) -> Opt
     }))
 }
 
-/// The Linux backends for this session.
-pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+/// The Linux backends for this session. `questions`: where the model's
+/// questions are shown, instead of a notification or the terminal.
+pub fn real_backends(mode: Mode, private: Option<&str>, questions: Option<Box<dyn Notifier>>) -> Result<Real, String> {
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode, private, questions)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private);
+        let _ = (mode, private, questions);
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
@@ -428,7 +526,7 @@ mod linux {
     use freefall_client_core::backend::{Accessibility, AxAction, Input};
     use freefall_client_core::privacy::{AxNode, ProcessProbe};
     use freefall_client_core::protocol::AxElement;
-    use freefall_client_core::question::{FrontWindow, Notifier, Questions, Terminal};
+    use freefall_client_core::question::{FrontWindow, Questions, Terminal};
 
     use crate::confirm::{Desktop, X11Windows};
     use crate::display::{self, DisplayServer};
@@ -456,7 +554,7 @@ mod linux {
             .collect()
     }
 
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+    pub fn build(mode: Mode, private: Option<&str>, questions: Option<Box<dyn Notifier>>) -> Result<Real, String> {
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (keys_monitor, tx) = ChannelMonitor::new();
@@ -505,7 +603,7 @@ mod linux {
                     None
                 };
                 Ok(Real {
-                    confirmer: confirmer(front),
+                    confirmer: confirmer(questions, front),
                     backends: Backends {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),
@@ -558,7 +656,7 @@ mod linux {
                     Box::new(input::ElementsOnly)
                 };
                 Ok(Real {
-                    confirmer: confirmer(None), // no client may bring a window forward
+                    confirmer: confirmer(questions, None), // no client may bring a window forward
                     backends: Backends {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),
@@ -580,7 +678,13 @@ mod linux {
         monitor.as_ref().map(ChannelMonitor::input_count).unwrap_or_default()
     }
 
-    fn confirmer(front: Option<Box<dyn FrontWindow>>) -> Result<Box<dyn Confirmer>, String> {
+    fn confirmer(
+        shown_by: Option<Box<dyn Notifier>>,
+        front: Option<Box<dyn FrontWindow>>,
+    ) -> Result<Box<dyn Confirmer>, String> {
+        if let Some(shown_by) = shown_by {
+            return Ok(Box::new(Questions::new(shown_by, front)));
+        }
         let shown_by: Box<dyn Notifier> = match Desktop::connect() {
             Ok(desktop) => Box::new(desktop),
             Err(why) => {
@@ -728,7 +832,12 @@ mod tests {
         assert_eq!(events.len(), 2, "a stop reaches the session as Esc twice");
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
-        assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));
+        assert!(
+            real_backends(Mode::DryRun, None, None)
+                .err()
+                .unwrap()
+                .contains("Linux only")
+        );
     }
 
     use freefall_client_core::Client;

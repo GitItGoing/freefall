@@ -310,6 +310,7 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
         confirmer: None,
         drive: None,
         added: None,
+        note: None,
     };
     let out = freefall_client_core::runner::run_with("freefall-test/0.1", &a, fakes::backends(None).0, hooks).unwrap();
     assert!(
@@ -456,6 +457,7 @@ fn drive_with_a_brain_this_launch_did_not_start_says_so() {
         confirmer: None,
         drive: answer.map(|a| DriveGate::new("Drive.", Box::new(move |_, _| Some(a.to_string())))),
         added: None,
+        note: None,
     };
     let (backends, h) = fakes::backends(None);
     let asked = run_with(

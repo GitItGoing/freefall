@@ -236,6 +236,29 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     }))
 }
 
+/// Where a run is, for a program that shows it in a window of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Note {
+    /// The brain answered: who gets the screen, and the key its model lacks.
+    Connected {
+        recipients: Vec<String>,
+        missing_key: Option<String>,
+    },
+    /// The task is with the brain (again, after a pause).
+    Working,
+    /// The user took over; what they add next goes on with the task.
+    Paused,
+    /// The task is over: what the model wrote, and whether the user stopped it.
+    Ended {
+        said: Vec<String>,
+        result: Option<String>,
+        stopped: bool,
+    },
+}
+
+/// Hears every [`Note`] of a run.
+pub type Noted = Box<dyn FnMut(&Note)>;
+
 /// What an OS binary adds to [`run`]: the real Private-mode target and the
 /// user-input monitor (low-level hooks on Windows).
 pub struct RunHooks {
@@ -259,6 +282,8 @@ pub struct RunHooks {
     pub drive: Option<consent::DriveGate>,
     /// What the user adds to the task while it runs.
     pub added: Option<Added>,
+    /// Told where the run is.
+    pub note: Option<Noted>,
 }
 
 impl RunHooks {
@@ -273,6 +298,7 @@ impl RunHooks {
             confirmer: None,
             drive: None,
             added: None,
+            note: None,
         }
     }
 }
@@ -304,6 +330,7 @@ pub fn run_with_output(
     if a.has_request() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let mut note = hooks.note.take().unwrap_or_else(|| Box::new(|_| {}));
     let mut cfg = ClientConfig::new(client_name);
     // First of all: the brain hears about drive only after a yes.
     if a.mode == Mode::Drive && a.has_request() {
@@ -372,6 +399,13 @@ pub fn run_with_output(
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
     output(disclosure::line(&created, &disclosure::env_base_url));
+    // A brain on another machine receives the screen itself.
+    let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+    recipients.extend(disclosure::brain_recipient(&a.brain));
+    note(&Note::Connected {
+        recipients: recipients.clone(),
+        missing_key: created.missing_key_env.clone(),
+    });
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
@@ -389,9 +423,6 @@ pub fn run_with_output(
     }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
-        // A brain on another machine receives the screen itself.
-        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
-        recipients.extend(disclosure::brain_recipient(&a.brain));
         // Keep reading the socket while the user reads the question: the
         // brain's keepalive closed a session left unread for about 40 s
         // (public #2555). Nothing read here is acted on before the yes.
@@ -409,6 +440,7 @@ pub fn run_with_output(
     if let Some(text) = &a.text {
         c.send_text(text)?;
     }
+    note(&Note::Working);
     let outcome = loop {
         let start = Instant::now();
         let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
@@ -416,8 +448,12 @@ pub fn run_with_output(
             break outcome;
         }
         output(LET_GO.into());
+        note(&Note::Paused);
         match wait_to_go_on(&mut c, GO_ON_WITHIN, HANDS_OFF) {
-            Ok(true) => output("going on with the task".into()),
+            Ok(true) => {
+                output("going on with the task".into());
+                note(&Note::Working);
+            }
             Ok(false) => break outcome,
             Err(e) => break Err(e),
         }
@@ -436,6 +472,11 @@ pub fn run_with_output(
     for line in last_words(&c) {
         output(line);
     }
+    note(&Note::Ended {
+        said: c.said.clone(),
+        result: c.result.clone(),
+        stopped: c.stopped() || c.taken_over(),
+    });
     if c.stopped() {
         output("stopped: you stopped it (Esc twice, or the stop command)".into());
     } else if c.taken_over_by_escape() {

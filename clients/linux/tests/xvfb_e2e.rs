@@ -806,7 +806,7 @@ fn xvfb_end_to_end() {
         let desk = Desk::new();
         let names = [([900, 380], true), ([0, 900], false)].map(|(at, primary)| desk.monitor(at, primary));
         let minimized = desk.minimized([950, 100, 200, 200], target.pid);
-        let real = freefall_linux::real_backends(Mode::DryRun, Some("freefall-fixture")).unwrap_or_else(|err| {
+        let real = freefall_linux::real_backends(Mode::DryRun, Some("freefall-fixture"), None).unwrap_or_else(|err| {
             let x11 = X11::connect().unwrap().candidates(&ProcProbe);
             let atspi = DbusSource::connect().map(|mut d| d.app_names()).unwrap_or_default();
             panic!("{err}\nX11 candidates: {x11:?}\nAT-SPI apps: {atspi:?}")
@@ -835,6 +835,7 @@ fn xvfb_end_to_end() {
             confirmer: None,
             drive: None,
             added: None,
+            note: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

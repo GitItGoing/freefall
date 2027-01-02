@@ -44,6 +44,13 @@ stops everything; "Stop on any desktop" below has the other ways.
 
 ## Linux client
 
+The box (`linux/box/freefall_box.py`, started by `AppRun box`) is the window a
+user types into. It keeps one brain running and starts `freefall-linux --panel
+--mode drive --text TASK` for each task, and talks to it in JSON lines over its
+input and output (`linux/src/panel.rs`). It is off the screen whenever the
+client takes pictures or acts. It runs on the system's Python with GTK 3; on
+Wayland it runs through Xwayland, which has not been tried yet.
+
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive]
                [--private NAME|pid:N] [--max-width N]
