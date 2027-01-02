@@ -11,6 +11,7 @@ newest frame, held modifiers and confirmed commands.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import sys
 import time
@@ -114,8 +115,41 @@ BACKGROUND_OPENED = (
 )
 STILL_CHANGING = "The screen was still changing when this screenshot was taken."
 NOTHING_CHANGED = "No visible screen change after"
+# The first time the model wants to end a task (BrainConfig.check_done): one
+# more look by the same model, with a new screenshot and the whole task.
+CHECK_DONE = (
+    "You wrote done: {text}. The user has not been told yet. First prove it. For each part of the task write one line "
+    "n PART: what you saw on the screen that shows it. Write n PART: MISSING when you did not see it, only read it "
+    "where you had to look, saw it for something else than what you name in the result, or could not confirm it.\n"
+    "The task: {task}\n"
+    "When the task asks for several, or does not say how many, one is not enough while more can be found: that is "
+    "MISSING too: look at ones you have not looked at yet, not again at those you have. With something MISSING do not "
+    "write done: go on with the task in this reply, on another page, photo, search or site. With nothing MISSING end "
+    "with done and the full result."
+)
+CHECK_MISSING = (
+    "You wrote done next to MISSING, so the task goes on. Get what is missing somewhere you have not looked yet. Only "
+    "when no way is left, reply with only say: what you found, and what is missing."
+)
+CHECK_AGAIN = (
+    "\nA part was MISSING at an earlier check. If it still is, what you did since did not help, and going back to the "
+    "same place will not. Write n TRIED: each one you looked at and what was wrong with it. Then leave it and open one "
+    "you have not opened yet: another entry of the list, another site, or another search. When you tried several and "
+    "none has the full proof, the closest thing you saw yourself counts for those that fit best: write n PART: what you "
+    "saw, and what it does not show. Put that in the result too, next to each one."
+)
+CHECK_SAY = (
+    "You wrote only a message: {text}. The user has not been told yet, and it would end the task: {task}\n"
+    "If there is anything you can still do yourself, do it now. If you need an answer that is not yes or no, or "
+    "nothing you can do is left, reply with only say and the question or what blocks you."
+)
 # How long a dropped early request may take to close before the next one goes out.
 EARLY_CLOSE_S = 0.01
+
+
+# The newest ones of a task the model can read: what it noted is all it keeps
+# of earlier conversations.
+MAX_NOTES = 1000
 
 
 def answer_limit(cmd: Command) -> float | None:
@@ -131,7 +165,7 @@ def answer_limit(cmd: Command) -> float | None:
 
 @dataclass
 class BrainConfig:
-    max_turns: int = 6
+    max_turns: int = 6  # 0: no limit
     max_seconds: float = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
@@ -171,6 +205,9 @@ class BrainConfig:
     # if that picture stays the one to ask about (_ask_early). A dropped
     # request can still be billed.
     ask_early: bool = False
+    # Ask the model to check the whole task before its done, or a reply with
+    # only a message, ends the run (_check_first). Not in Dry-run or Guide.
+    check_done: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -334,6 +371,7 @@ class RunResult:
     # call itself failed (bad key, rate limit, network, a reply that could not
     # be read); "" for any other failure.
     failed_model: str = ""
+    said: str = ""  # the say lines of the reply that ended the run; without a result, what it had so far
 
 
 class Printer:
@@ -575,6 +613,12 @@ class Brain:
         # feedback says so, and REJECTED_FEEDBACK ("did not run") would say the opposite.
         self._refused_may_have_run = False
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
+        self._said_before = self._ran_before = 0  # how many say and confirmed lines are from earlier turns
+        self._turn_notes: list[str] = []
+        self._checked: set[str] = set()  # ways to end the run ("done", "say") already sent back for a check
+        self._was_missing = False  # a check found a part MISSING
+        self._claimed = ""  # what the model wrote when its check went out, until it answers
+        self.found = ""  # the newest result it wrote, for a run that ends without a result
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
@@ -1098,6 +1142,7 @@ class Brain:
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
             self._done_summary = cmd.args["text"] or "done"
+            self.found = cmd.args["text"] or self.found
 
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
@@ -1131,6 +1176,7 @@ class Brain:
         self._report(res.events, timing)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
+            self._turn_notes.append(cmd.args["text"])
         if cmd.verb == "open" and res.error is None and self.cfg.background and res.opened_kind == "app":
             # Background never brings an app forward, so the next screenshot
             # still shows the old app in front. Without this a model opened the
@@ -1454,6 +1500,7 @@ class Brain:
             use = f"Use image {len(frames)} for screen coordinates. " if pieces is None else ""
             feedback.append(f"{use}Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}.")
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        notes = self.tasks.notes(a.id, limit=MAX_NOTES) if a and a.status != "done" else []  # None: every task's
         parts = dict(
             task=self.task,
             frame=frame,
@@ -1464,7 +1511,7 @@ class Brain:
             confirmed=self.confirmed[talk.ran :] if talk else self.confirmed,
             feedback=feedback,
             tasks_summary=self.tasks.summary(),
-            notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
+            notes=[] if talk and talk.has_notes(a and a.id) else notes,
             transcript=self.transcript,
             cursor_px=self._cursor_px(frame),
             hints=self.hints,
@@ -1856,6 +1903,28 @@ class Brain:
         no pointing or inspecting, no done."""
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
+    def _check_first(self, kind: str, text: str) -> bool:
+        """The model wants to end the run with `kind`. True: it has to check the
+        whole task first, and goes on with that. Once for each kind, and again
+        when it did something after that, unless it only repeats itself. A done
+        next to a part the model itself calls MISSING never counts."""
+        if not self.cfg.check_done or self.cfg.dry_run or self.cfg.guide:
+            return False
+        if self._turn_actions and self._turn_actions != self._prev_actions:
+            self._checked.clear()
+        missing = kind == "done" and "done" in self._checked and any("MISSING" in n for n in self._turn_notes)
+        if kind in self._checked and not missing:
+            return False
+        self._checked.add(kind)
+        self._claimed, self.found, self._done_summary = text, text, None
+        # It did not end the task, so it is not among the lines that ran.
+        this_turn = self.confirmed[self._ran_before :]
+        self.confirmed[self._ran_before :] = [c for c in this_turn if not c.startswith(kind + " ")]
+        check = CHECK_MISSING if missing else CHECK_DONE if kind == "done" else CHECK_SAY
+        self.feedback.append(check.format(text=text, task=self.task) + CHECK_AGAIN * self._was_missing)
+        self._log("check_done", kind=kind, text=text, missing=missing)
+        return True
+
     async def _settle(self) -> None:
         """Wait (bounded) until the screen shows a reaction to our last action.
         When a click or a Return since the last settle changed nothing on
@@ -2088,7 +2157,8 @@ class Brain:
         self._retry_zoom = self._talk = None
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
-        while turn < self.cfg.max_turns:
+        max_turns = self.cfg.max_turns or math.inf
+        while turn < max_turns:
             if self._early and not self._may_show(self._early.request.frame):
                 await self._drop_early("held or stopped")
             if self.killswitch.stopped:
@@ -2114,6 +2184,7 @@ class Brain:
             self._inspected = self._showed = self._refused_turn = False
             self._declined = None
             self._turn_verbs = set()
+            self._said_before, self._ran_before, self._turn_notes = len(self.said), len(self.confirmed), []
             self._prev_actions, self._turn_actions = self._turn_actions, []
             self._model_failed = False
             self._turn_commands = 0
@@ -2189,8 +2260,11 @@ class Brain:
                     )
                 if self._model_failed:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
+                if self._claimed:
+                    result.error = f"{result.error}. This was the last check of the task; before it the model wrote: {self._claimed}"
                 break
             reread = blip_retried = False
+            self._claimed = ""
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
@@ -2202,24 +2276,33 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
-            if self._done_summary is None and self._asked():
-                # The model needs the user (the prompt says: use say). Another
-                # turn would only ask again on the same screen; the user
-                # answers with a new request.
-                result.status, result.summary = "asked", self.said[-1]
-                self._log("asked", turn=turn, said=self.said[-1])
-                break
+            ends, said = "", " ".join(self.said[self._said_before :])
+            self._was_missing |= any("MISSING" in n for n in self._turn_notes)
             if self._done_summary is not None:
-                result.status, result.summary = "done", self._done_summary
+                ends, text = "done", self._done_summary
+            elif self._asked():
+                ends, text = "say", said
+            if not ends:
+                self._checked.clear()
+            elif turn >= max_turns or not self._check_first(ends, text):
+                # A message alone: the model needs the user. Another turn would
+                # only ask again on the same screen; the user answers with a
+                # new request.
+                result.status, result.summary = ("done" if ends == "done" else "asked"), text
+                result.said = said
+                if ends == "say":
+                    self._log("asked", turn=turn, said=text)
                 break
             if self._turn_actions and self._turn_actions == self._prev_actions:
                 self.feedback.append("This turn ran the same action lines as the turn before.")
             # Let the screen react before the next observation.
-            if ask_early and turn < self.cfg.max_turns:
+            if ask_early and turn < max_turns:
                 await self._settle_and_ask(turn + 1)
             else:
                 await self._settle()
         await self._drop_early("the run ended")
+        if result.status not in ("done", "asked"):
+            result.said = self.found
         if self.killswitch.stopped and result.status in ("max_turns", "error"):
             # Esc twice while a frame, the model or the last turn's screen was
             # waited for. What that broke was printed and logged.

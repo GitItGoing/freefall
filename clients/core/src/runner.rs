@@ -416,8 +416,8 @@ pub fn run_with_output(
             r.error.as_deref().unwrap_or_default()
         ));
     }
-    for s in &c.said {
-        output(format!("say: {s}"));
+    for line in last_words(&c) {
+        output(line);
     }
     if c.stopped() {
         output("stopped: you stopped it (Esc twice, or the stop command)".into());
@@ -439,6 +439,15 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// What the model wrote to the user: its question, or how the task ended.
+fn last_words<T: Transport>(c: &Client<T>) -> Vec<String> {
+    let mut lines: Vec<String> = c.said.iter().map(|s| format!("say: {s}")).collect();
+    if let Some(r) = c.result.as_ref().filter(|r| !c.said.contains(r)) {
+        lines.push(format!("result: {r}"));
+    }
+    lines
 }
 
 /// How long one keepalive read waits while the consent question is open: it
@@ -602,7 +611,8 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
+            // A part the model ticked off its own list ends nothing.
+            Some(BrainEvent::TaskUpdated(t)) if t.origin != "model" => match t.state.as_str() {
                 "done" => return Ok(()),
                 "stopped" => return Err("task stopped".into()),
                 _ => {}
@@ -1661,5 +1671,50 @@ mod tests {
         });
         assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
         assert!(looks > 6, "it waited while the question was open: {looks}");
+    }
+
+    #[test]
+    fn only_the_users_task_ends_the_run_and_its_result_is_told() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let told = |tasks: &[serde_json::Value], said: Option<&str>| {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let mut send = |id, kind, data| {
+                brain.send_text(encode(kind, Some("s_1"), 0.0, id, &data)).unwrap();
+            };
+            send(1, ev::SESSION_CREATED, json!({"session": "s_1", "brain": "t"}));
+            if let Some(text) = said {
+                send(2, ev::SAY, json!({ "text": text }));
+            }
+            for (i, task) in tasks.iter().enumerate() {
+                send(i as u64 + 3, ev::TASK_UPDATED, task.clone());
+            }
+            c.start(Duration::from_secs(1)).unwrap();
+            let mut t = Duration::ZERO;
+            let outcome = wait_for_task(&mut c, Duration::from_secs(5), || {
+                t += Duration::from_millis(50);
+                t
+            });
+            (outcome, last_words(&c))
+        };
+        let part = json!({"task_id": 2, "title": "a part", "state": "done", "origin": "model", "notes": ["part"]});
+        let whole =
+            json!({"task_id": 1, "title": "all", "state": "done", "origin": "user", "notes": ["a note", "found 10"]});
+        assert_eq!(told(std::slice::from_ref(&part), None).0, Err(TASK_TIMEOUT.into()));
+        assert_eq!(
+            told(&[part, whole.clone()], None),
+            (Ok(()), vec!["result: found 10".to_string()])
+        );
+        // A question is the task's last note as well: told once.
+        assert_eq!(
+            told(&[whole], Some("found 10")),
+            (Ok(()), vec!["say: found 10".to_string()])
+        );
+        // An older brain names neither.
+        let old = json!({"task_id": 1, "title": "all", "state": "done"});
+        assert_eq!(told(&[old], None), (Ok(()), vec![]));
     }
 }

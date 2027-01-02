@@ -354,6 +354,7 @@ class Session:
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
         self.planning = None  # the Brain of the running task, for draw.event feedback
+        self.unsaid = False  # its say lines were kept from the user (WireSink.execute)
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
         self.guard_refresh = None
         self.guard_stopped = False
@@ -943,13 +944,20 @@ class Session:
         elif (line := draw.feedback_line(kind, ids, by)) not in self.draw_notes:
             self.draw_notes = (self.draw_notes + [line])[-4:]
 
+    def state_of(self, t) -> str:
+        """A task the model ticked off itself (`task done ID`) is not done for
+        a client while its run goes on: a client ends with it."""
+        if t.id in self.stopped:
+            return "stopped"
+        return "active" if t.id == self.current and t.status == "done" else t.status
+
     def describe(self, t):
         if t is None:
             raise ValueError("unknown task")
         return dict(
             task_id=t.id,
             title=t.title,
-            state="stopped" if t.id in self.stopped else t.status,
+            state=self.state_of(t),
             notes=self.tasks.notes(t.id),
             # "user": typed, spoken or re-activated in the app. The app's
             # memory keeps only these, never a task the model added.
@@ -984,7 +992,7 @@ class Session:
                     self._published_tasks.pop(key, None)
                 self._last_note_id = note_id
             for t in self.tasks.list():
-                version = (t.status, t.id in self.stopped, t.id in self.user_tasks)
+                version = (self.state_of(t), t.id in self.user_tasks)
                 routine = t.id == completed and candidate is not None
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
@@ -1058,6 +1066,7 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
                 frames_settle="frames.settle" in self.capabilities and not self.local,
                 ask_early=ask_early,
+                check_done=cfg.check_done,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
@@ -1253,6 +1262,7 @@ class Session:
 
     async def plan(self, b, t, routine=None):
         candidate = None
+        self.unsaid = False
         try:
             await self.publish_tasks()
             await self.label("Thinking")
@@ -1289,8 +1299,11 @@ class Session:
                         else f"not finished ({result.status})"
                     )
                 self.remember(t, outcome)
-            # "asked": the model put a question to the user (spoken as a say
-            # line); the user answers with a new request. Not a failure.
+            # Said here, not as the line came in: only now is it the last word.
+            if (self.unsaid or result.status not in ("done", "asked")) and result.said:
+                await self.emit("say", text=result.said)
+            # "asked": the model put a question to the user, or said what
+            # blocks it; the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
                 self.tasks.note(result.summary or result.status, t.id)
                 if result.status == "asked":
@@ -1310,6 +1323,8 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
+            if b.found:
+                await self.emit("say", text=b.found)
             await self.emit("error", code="timeout", message=message)
         except asyncio.CancelledError:
             await self._cancelled_job(t)

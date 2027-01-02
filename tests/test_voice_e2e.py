@@ -26,6 +26,8 @@ from freefall.providers.fake import FakeProvider
 from brain_host import as_brain_host
 from test_voice_local import offline, whisper  # noqa: F401  (fixtures)
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 FIX = Path(__file__).parent / "fixtures" / "voice"
 SCRIPT = 'click 100 50\ntype "hello"\nsay "I typed hello"\ndone "typed hello"\n'
 FIRST = "click 100 50"

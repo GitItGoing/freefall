@@ -33,6 +33,8 @@ from PIL import Image
 
 from freefall.commands import GUIDE_VERBS, MUTATING, Command, grid_to_frame, parse_line
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 
 def planner(monkeypatch, turns, seen):
     """A planner that writes turns[i] on its i-th turn and records what it was sent."""

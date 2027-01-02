@@ -1089,6 +1089,7 @@ async def _run_async(args, cfg: Config) -> int:
             language=cfg.stt_language,
             dry_run=not live,
             show_events=not args.quiet,
+            check_done=cfg.check_done,
         ),
     )
 
@@ -1561,7 +1562,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input: runs what the model writes, unchecked")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
-    r.add_argument("--max-turns", type=int, help="turn limit (default: 100 with --live, 6 in dry-run)")
+    r.add_argument("--max-turns", type=int, help="turn limit (default: none with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")

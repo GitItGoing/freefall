@@ -243,6 +243,8 @@ pub struct Client<T: Transport> {
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
+    /// How the user's task ended, in the model's words.
+    pub result: Option<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -305,6 +307,7 @@ impl<T: Transport> Client<T> {
             by_escape: false,
             log: Vec::new(),
             said: Vec::new(),
+            result: None,
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
@@ -872,6 +875,9 @@ impl<T: Transport> Client<T> {
             // The label of a new session says that no task runs, and often
             // comes after the request went out.
             BrainEvent::TaskUpdated(t) if t.state == "active" && !self.taken_over => self.task_active = true,
+            BrainEvent::TaskUpdated(t) if t.state == "done" && t.origin != "model" => {
+                self.result = t.notes.last().cloned();
+            }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())

@@ -6,6 +6,9 @@ from freefall import cli
 from freefall.providers.fake import FakeProvider
 from freefall.tasks import TaskStore
 from test_voice_local import _fake_capture
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
 
 
 def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3):

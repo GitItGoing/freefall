@@ -17,7 +17,10 @@ from coarse_clock import as_windows_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "bench_speed.py"
-pytestmark = pytest.mark.skipif(not SCRIPT.exists(), reason="needs scripts/bench_speed.py")
+pytestmark = [
+    pytest.mark.skipif(not SCRIPT.exists(), reason="needs scripts/bench_speed.py"),
+    pytest.mark.usefixtures("no_final_check"),  # the scripted model writes done once
+]
 
 
 @pytest.fixture(scope="module")

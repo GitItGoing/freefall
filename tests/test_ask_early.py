@@ -33,6 +33,8 @@ from test_connection_reuse import END, STREAM, VENDORS, planner, rest_read, serv
 from test_server import client
 from test_settle_pictures import TICKS
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 
 def page(*marks):
     picture = Image.new("RGB", (1280, 831), "white")
@@ -75,7 +77,7 @@ class Model:
 
     async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
         self.timing = StreamTiming()
-        turn = int(re.findall(r"Turn (\d+) of", messages[-1].content)[-1])
+        turn = int(re.findall(r"Turn (\d+)", messages[-1].content)[-1])
         body = [(m.role, m.content, [f.jpeg for f in m.images], m.cache) for m in messages], [f.jpeg for f in images]
         n = len(self.asked)
         self.asked.append((turn, asyncio.get_running_loop().time(), body))
@@ -688,7 +690,7 @@ def answers(vendor, lines, first_s):
     """The lines for the turn a request is about."""
 
     async def answer(server, writer, n):
-        turn = int(re.findall(rb"Turn (\d+) of", server.bodies[-1])[-1])
+        turn = int(re.findall(rb"Turn (\d+)", server.bodies[-1])[-1])
         events = json.loads(json.dumps(VENDORS[vendor][1]).replace('"ok"', json.dumps(lines[turn - 1])))
         await asyncio.sleep(first_s if turn > 1 else 0)
         writer.write(STREAM + sse(*events, done=VENDORS[vendor][2]) + END)

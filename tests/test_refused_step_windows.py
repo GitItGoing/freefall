@@ -16,6 +16,8 @@ from test_background_recovery import planner, refuse
 from test_elements import client, payload
 from test_server import ack, send
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 SLIDER = dict(n=1, role="slider", title="Volume", x=4, y=10, w=80, h=16)
 TOTAL = dict(n=1, role="field", title="Total", x=4, y=10, w=80, h=16)
 NO_PRESS = "bad_command: element has no press action"

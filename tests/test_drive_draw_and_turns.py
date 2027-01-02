@@ -1,4 +1,4 @@
-"""Drive mode: the planner knows it can draw with the mouse, and gets 100 turns.
+"""Drive mode: the planner knows it can draw with the mouse, and has no turn limit.
 
 Gemini Flash Lite answered "I can't draw" to a Drive task that asked for a
 drawing: nothing in the prompt said a drag draws. And 4 of 14 real Drive runs
@@ -62,10 +62,10 @@ def test_a_drawing_path_in_the_prompt_parses_and_runs_as_a_drag():
 # ---------------------------------------------------------------- turn limit
 
 
-def test_drive_gets_a_hundred_turns_and_other_modes_keep_six():
+def test_drive_has_no_turn_limit_and_other_modes_keep_six():
     cfg = Config()
-    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (6, 100)
-    assert cfg.turns_for("drive") == 100
+    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (6, 0)
+    assert cfg.turns_for("drive") == 0
     for mode in ("dry-run", "background", "guide"):
         assert cfg.turns_for(mode) == 6
 
@@ -127,7 +127,7 @@ def _session(mode, **cfg):
 @pytest.mark.parametrize(
     "mode, cfg, turns",
     [
-        ("drive", {}, 100),
+        ("drive", {}, 0),
         ("background", {}, 6),
         ("dry-run", {}, 6),
         ("drive", {"max_turns": 5}, 5),
@@ -145,11 +145,26 @@ def test_the_app_session_gives_the_brain_the_modes_turn_limit(mode, cfg, turns):
     assert asyncio.run(run()) == turns
 
 
-# ----------------------------------------- runaway runs still stop at the turn limit
+# ----------------------------------------- long runs
 
 
-def test_a_run_that_keeps_changing_the_screen_stops_at_the_turn_limit():
-    brain, _, backend, _ = _live("click 900 700\n", max_turns=DRIVE_MAX_TURNS)
+def test_a_run_without_a_turn_limit_goes_on_until_the_model_is_done():
+    brain, provider, backend, _ = _live(["click 900 700\n"] * 320 + ['done "set up"\n'], max_turns=DRIVE_MAX_TURNS)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("finish the setup wizard"))
+    assert (result.status, result.turns, _clicks(backend)) == ("done", 321, 320)
+    assert "Turn 300." in str(provider.calls[299])
+
+
+def test_the_time_limit_ends_a_run_without_a_turn_limit():
+    brain, _, backend, _ = _live("click 900 700\n", max_turns=DRIVE_MAX_TURNS, max_seconds=0.5)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("finish the setup wizard"))
+    assert result.status == "timeout" and result.turns == _clicks(backend) > 0
+
+
+def test_a_run_that_keeps_changing_the_screen_stops_at_the_users_turn_limit():
+    brain, _, backend, _ = _live("click 900 700\n", max_turns=100)
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("finish the setup wizard"))
     assert result.status == "max_turns" and result.turns == 100 and _clicks(backend) == 100
@@ -172,7 +187,7 @@ def test_esc_twice_stops_a_long_run():
         return result
 
     result = asyncio.run(go())
-    assert result.status == "stopped" and result.turns < DRIVE_MAX_TURNS
+    assert result.status == "stopped" and result.turns < 100
     assert brain.killswitch.reason == "Esc pressed twice"
 
 
@@ -206,4 +221,4 @@ def test_the_apps_esc_twice_stops_a_drive_task_with_the_default_turns():
             await s.close()
 
     stopped, clicks = asyncio.run(run())
-    assert stopped and clicks < DRIVE_MAX_TURNS
+    assert stopped and clicks < 19

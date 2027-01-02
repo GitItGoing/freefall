@@ -154,6 +154,7 @@ class Conversation:
         self.app: str | None = None  # the app it is about, once known
         self.app_notes: tuple[str, list[str]] | None = None  # the user's notes for that app
         self.messages: list[Message] = []  # after the instructions
+        self.notes_of: int | None = None  # the task whose notes it has
         self.ran = 0  # how many of the brain's confirmed lines the model was told
         self._frame = frame  # the newest frame it was told about
         # The picture it has: the full one with the pieces laid over it.
@@ -202,6 +203,12 @@ class Conversation:
         """Another app is shared or in front. Its history has the notes for the
         app before, which must not go out for any other app, known or not."""
         return app_notes != self.app_notes or None not in (app, self.app) and app != self.app
+
+    def has_notes(self, task: int | None) -> bool:
+        """They were sent at the start, or when this became the task; one added
+        since then is in the model's own reply."""
+        known, self.notes_of = self.notes_of, task
+        return bool(self.messages) and task == known
 
     def news(self, parts: dict[str, str]) -> list[str]:
         """The names of the parts of the context the model has not read yet."""

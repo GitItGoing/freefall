@@ -12,6 +12,8 @@ from test_server import ack, client, send
 
 from freefall.providers.fake import FakeProvider
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 BUTTONS = ["Pay", "Sign in", "Delete", "Send"]
 RISKY = ["Empty Trash", "Empty", "Place order", "Buy now", "Delete account", "Share my address", "Send", "Post"]
 TABLE = payload(

@@ -24,6 +24,16 @@ __all__ = ["pytest_configure", "pytest_enter_pdb", "pytest_runtest_protocol", "p
 if sys.platform == "win32":
     loopback_pairs.install()
 
+
+@pytest.fixture
+def no_final_check(monkeypatch):
+    """check_done off: for tests that script and count every step of something
+    else. The check itself is tested in tests/test_check_done.py."""
+    from freefall.brain import Brain
+
+    monkeypatch.setattr(Brain, "_check_first", lambda *_: False)
+
+
 ISSUE = "issue #63"
 
 POSIX_UID = "the ChatGPT plan provider calls os.getuid, so it cannot run on Windows"

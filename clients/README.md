@@ -106,10 +106,10 @@ no RemoteDesktop portal, so drive needs an X11 session there.
   the home folder, a path (`/...`, `~/...`), or a link of any kind. On X11 an
   app that runs already comes to the front; on Wayland it may open a second
   window.
-- A drive run ends after 100 steps or 30 minutes; the time a question is open
-  does not count. Set `FREEFALL_MAX_TURNS` and `FREEFALL_MAX_SECONDS` for the
-  brain to change that, and `--seconds` for the client, which stops after 31
-  minutes on its own.
+- A drive run ends after 30 minutes; the time a question is open does not
+  count. There is no step limit. Set `FREEFALL_MAX_SECONDS` for the brain to
+  change the time, `FREEFALL_MAX_TURNS` to add a step limit, and `--seconds`
+  for the client, which stops after 31 minutes on its own.
 
 Ctrl+C, `kill` and closing the terminal stop a run too, and let go of any key
 or button it holds (a run started with `nohup` outlives the terminal).

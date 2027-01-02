@@ -23,6 +23,9 @@ from freefall.providers.fake import FakeProvider
 from freefall.server.session import HEADER
 from freefall.types import Frame
 from test_server import client, send, until
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
 
 TIMEOUT = 1.5
 

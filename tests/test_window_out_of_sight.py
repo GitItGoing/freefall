@@ -14,6 +14,8 @@ from test_frame_hold_recovery import acting_lock, clear  # noqa: F401
 from test_frames_held import state
 from test_server import client, frame, send, until
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 AWAY = "the window is minimized or on another desktop"
 
 

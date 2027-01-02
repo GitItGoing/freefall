@@ -7,6 +7,9 @@ from unittest.mock import AsyncMock
 from freefall.brain import RunResult
 from freefall.config import Config
 from freefall.server.session import Session
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
 
 
 def test_asked_is_noted_not_an_error():

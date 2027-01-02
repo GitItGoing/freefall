@@ -307,6 +307,7 @@ def context(**kw):
 
 def test_a_step_says_only_what_there_is_to_say():
     assert context(tasks_summary="#1 [active] open it") == "Task: open it\nScreenshot: 1280x800\nTurn 1 of 9."
+    assert context(max_turns=0).endswith("\nTurn 1.")
     two = "#1 [active] open it\n#2 [queued] close it"
     assert two in context(tasks_summary=two)
     assert "#1 [active] another" in context(tasks_summary="#1 [active] another")

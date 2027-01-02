@@ -28,6 +28,8 @@ from freefall.server import Hub
 from freefall.server.session import Session
 from freefall.tasks import TaskStore
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 
 def finish(session, task, status, summary):
     async def run_once(_):

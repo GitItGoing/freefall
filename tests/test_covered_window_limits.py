@@ -18,6 +18,8 @@ from test_frame_hold_recovery import acting_lock  # noqa: F401
 from test_server import client, until
 from test_window_out_of_sight import answer, picture, planner
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 
 @pytest.fixture(autouse=True)
 def windows_brain(monkeypatch):

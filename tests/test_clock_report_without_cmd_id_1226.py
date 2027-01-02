@@ -20,6 +20,9 @@ from test_server import ack, client, frame, send, until
 
 from freefall.clock import ActionTiming
 from freefall.server.dispatch import SessionBrain
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
 
 
 def test_a_refused_shortcut_with_a_changed_screen_does_not_crash_the_task(monkeypatch):

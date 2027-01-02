@@ -179,10 +179,10 @@ def check_base_url(vendor: str, url: str) -> None:
         )
 
 
-# Turn limits when the user has not set max_turns. Checking a dashboard in
-# Drive takes many more than six turns.
+# Turn limits when the user has not set max_turns. Drive has none (0): only
+# max_seconds and the user end a task that the model does not end.
 DEFAULT_MAX_TURNS = 6
-DRIVE_MAX_TURNS = 100
+DRIVE_MAX_TURNS = 0
 
 
 @dataclass
@@ -226,6 +226,9 @@ class Config:
     # `frames.settle` (Linux, Windows); does nothing for a vendor in
     # send_only_new.
     ask_early: bool = False
+    # Before a task ends, the same model checks the whole task once more on a
+    # new screenshot, and goes on if something is missing. One more request.
+    check_done: bool = True
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
 
@@ -366,8 +369,8 @@ class Config:
 
     def turns_for(self, mode: str) -> int:
         """The turn limit for a run in `mode` (dry-run, background, drive,
-        guide). The user's own max_turns wins; otherwise Drive gets more
-        turns than the other modes."""
+        guide), 0 for none. The user's own max_turns wins; otherwise Drive
+        has no limit."""
         if self.max_turns > 0:
             return self.max_turns
         return DRIVE_MAX_TURNS if mode == "drive" else DEFAULT_MAX_TURNS

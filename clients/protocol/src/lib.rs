@@ -441,6 +441,12 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// "model" for a part the model added to its own list.
+    #[serde(default)]
+    pub origin: String,
+    /// The last one of a finished task is its result.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.

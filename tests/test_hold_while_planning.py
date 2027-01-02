@@ -19,6 +19,8 @@ from freefall.safety import acting
 from test_frame_hold_recovery import clear, hold
 from test_server import ack, client, frame
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 
 @pytest.fixture(autouse=True)
 def acting_lock(monkeypatch, tmp_path):

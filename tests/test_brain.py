@@ -314,9 +314,7 @@ def _screen_moves_after_each_action(brain):
         # The screen moved: a new, changed frame arrives after each action. It
         # reuses the last frame's time, as a coarse clock (Windows) can: the
         # no-change note must not depend on timestamps to see the change.
-        brain.ring.push(
-            Frame(b"\xff\xd8moved" + bytes([brain.ring.seq]), 1280, 831, brain.ring.newest().t, display=DISPLAY)
-        )
+        brain.ring.push(Frame(b"\xff\xd8moved%d" % brain.ring.seq, 1280, 831, brain.ring.newest().t, display=DISPLAY))
         return res
 
     brain.executor.execute = execute

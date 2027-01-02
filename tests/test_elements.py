@@ -24,6 +24,8 @@ from test_server import frame, send, until
 from ws_test_server import socket_dir, ws_connection
 from brain_host import as_brain_host
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 
 @pytest.fixture(autouse=True)
 def _mac_brain(monkeypatch):

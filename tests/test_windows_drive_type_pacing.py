@@ -18,6 +18,8 @@ from freefall.types import Frame
 
 from brain_host import as_brain_host
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 ROOT = Path(__file__).resolve().parents[1]
 KEYS_RS = ROOT / "clients/windows/src/keys.rs"
 

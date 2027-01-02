@@ -216,7 +216,11 @@ class WireSink(Executor):
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
         if cmd.verb == "say":
-            await s.emit("say", text=cmd.args["text"])
+            # In a task the user hears only the one that ends it (Session.plan).
+            # Guide answers with say, and so does the scripted demo.
+            s.unsaid = s.planning is not None and s.mode != "guide" and not self.scripted
+            if not s.unsaid:
+                await s.emit("say", text=cmd.args["text"])
         if cmd.verb == "task":
             await s.publish_tasks()
         if s.local:

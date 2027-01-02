@@ -22,6 +22,8 @@ from freefall.providers.fake import FakeProvider
 from test_elements import client, payload
 from test_server import send
 
+pytestmark = pytest.mark.usefixtures("no_final_check")  # the scripted model writes done once
+
 REPORT = dict(n=4, role="AXLink", title="Report 01", x=2, y=70, w=24, h=8)
 DELETE = dict(n=5, role="AXButton", title="Delete selected", x=60, y=70, w=40, h=8)
 DRAG = ["move 10 72", "hold mouse", "move 70 74"]  # from Report 01 onto Delete selected
