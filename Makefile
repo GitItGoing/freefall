@@ -233,7 +233,8 @@ ci-rust: venv
 	@if ! rustup target list --toolchain $(RUST_TOOLCHAIN) --installed | grep -qx $(WINDOWS_TARGET); then \
 		echo "missing: rustup target add $(WINDOWS_TARGET) --toolchain $(RUST_TOOLCHAIN)"; exit 1; fi
 	$(CARGO) clippy --locked --manifest-path $(CLIENTS) --workspace --all-targets --target $(WINDOWS_TARGET) -- -D warnings
-	FREEFALL_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
+	FREEFALL_PYTHON=$(abspath $(PY)) PATH="$(TOOLCHAIN_BIN):$$PATH" \
+		$(PY) scripts/ci/say_failures.py cargo test --locked --no-fail-fast --manifest-path $(CLIENTS)
 
 # A bare @State attribute fails to build with the macOS 27 SDK under Command
 # Line Tools (it is a macro there whose plugin ships only with Xcode, #386).

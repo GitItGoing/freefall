@@ -452,13 +452,17 @@ class Early:
         try:
             while (chunk := await self._reply.get()) is not None:
                 yield chunk
+            await self.close()  # before the error is raised: a stop that came in this wait would replace it
             if self.error is not None:
                 raised = True
                 raise self.error
         finally:
-            await self.close()
-            if self.error is not None and not raised:
-                self.unread(self.error)  # the user stopped the run just as it failed
+            try:
+                if not raised:
+                    await self.close()
+            finally:
+                if self.error is not None and not raised:
+                    self.unread(self.error)  # the user stopped the run just as it failed
 
     async def close(self) -> None:
         """Stop the request. A provider ends one at once; one that does not is

@@ -616,6 +616,31 @@ def test_an_error_nobody_read_is_told_once(read_on):
     assert asyncio.run(go()) == ([] if read_on else ["reset by peer"])
 
 
+@pytest.mark.parametrize("ticks", range(8))
+def test_an_error_is_told_whenever_the_stop_comes(ticks):
+    """The stop cancels the read at any moment around the failure, also while
+    the error is on its way out: it is raised or told, never lost or both."""
+
+    async def fails():
+        raise ConnectionError("reset by peer")
+        yield
+
+    async def go():
+        early, told = Early(None, fails(), SessionClock()), []
+        early.unread = lambda exc: told.append(str(exc))
+        reply = early.reply()
+        read = asyncio.ensure_future(anext(reply))
+        await asyncio.wait({early.task})
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        read.cancel()
+        raised = (await asyncio.gather(read, return_exceptions=True))[0]
+        await reply.aclose()
+        return told + ([str(raised)] if isinstance(raised, ConnectionError) else [])
+
+    assert asyncio.run(go()) == ["reset by peer"]
+
+
 def test_an_early_request_that_fails_is_tried_again_like_any_other():
     replies = [CLICK, [ProviderError("busy", status=503), DONE]]
     on, off = Run(replies, settles_at(30))(), Run(replies, settles_at(30), ask_early=False)()
