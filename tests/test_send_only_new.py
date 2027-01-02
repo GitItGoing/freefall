@@ -118,13 +118,26 @@ def test_a_reply_cut_off_after_a_line_runs_that_line_once(vendor, monkeypatch, t
 
 
 @both
-def test_a_new_conversation_starts_in_full(vendor, plain, monkeypatch, tmp_path):
-    lines = [f"w {n}\n" for n in range(1, 16)] + ["done ok\n"]
-    there, brain, result, _ = run(vendor, monkeypatch, tmp_path, lines=lines)
+def test_all_of_it_goes_out_again_only_when_old_pictures_were_let_go_of(vendor, plain, monkeypatch, tmp_path):
+    lines = [f"w {n}\n" for n in range(1, 31)] + ["done ok\n"]
+
+    def small(there, brain):
+        brain.cfg.context_tokens, brain.cfg.max_turns = 8_000, 50
+        log = brain._log
+
+        def watched(kind, **kw):
+            if kind == "history_trimmed":
+                trimmed.append(len(there.asked))
+            log(kind, **kw)
+
+        brain._log = watched
+
+    trimmed = []
+    there, brain, result, _ = run(vendor, monkeypatch, tmp_path, lines=lines, brain_ready=small)
     assert result.status == "done"
-    assert sent(there) == sent(plain(vendor, lines=lines)[0])
-    assert [n for n, a in enumerate(there.asked) if not is_new(a)] == [0, 12]
-    assert there.opened == 1
+    assert [n for n, a in enumerate(there.asked) if not is_new(a)] == [0, *trimmed]
+    assert 1 <= len(trimmed) <= 6 and there.opened == 1
+    assert sent(there) == sent(plain(vendor, lines=lines, brain_ready=small)[0])
 
 
 @both
@@ -521,8 +534,9 @@ def test_a_run_goes_on_from_where_it_was_after_a_long_wait_for_the_user(vendor, 
     after = [a for a in there.asked if a.get("whole")][-3]  # the step that said "w 3"
     read = json.dumps(after["whole"])
     assert "check the totals" in read and "the user said yes" in read
-    # Kept or sent again: with every reply before it. Else from this screen on, with the task.
-    assert read.count('"role": "assistant"') == (0 if no else 2)
+    # Kept or sent again: with every reply before it. OpenAI refusing that too
+    # gets this screen alone, with the task; Anthropic's thread is made anew.
+    assert read.count('"role": "assistant"') == (0 if (gone, vendor) == ("refused", "openai") else 2)
 
 
 def test_the_socket_closes_when_no_step_comes(monkeypatch, tmp_path):

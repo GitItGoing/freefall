@@ -12,7 +12,7 @@ import httpx
 
 from ._http import _safe_error_text, open_stream
 from ._openai_socket import NoSocket, Refused, Socket
-from .base import Frame, Message, ProviderError, StreamTiming, on_newest, parse_retry_after
+from .base import Apart, Frame, Message, ProviderError, StreamTiming, on_newest, parse_retry_after
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ def inputs(messages, images):
 class OpenAIResponses:
     supports_images = True
     supports_history = True
+    max_pictures = 400  # OpenAI takes 500 in one request
     supports_audio_in = False
 
     def __init__(
@@ -104,7 +105,7 @@ class OpenAIResponses:
             yield self._events(response, lines, finished)
 
     async def _events(self, response, lines, finished):
-        saw_event = False
+        saw_event, parts = False, Apart()
         async for line in lines:
             if not line.startswith("data:"):
                 continue
@@ -119,6 +120,8 @@ class OpenAIResponses:
                 raise ProviderError(f"{response.url.host} sent a reply that is not valid JSON") from None
             saw_event = True
             if isinstance(event, dict):
+                if event.get("type") == "response.output_text.delta":
+                    parts.delta(event)
                 if event.get("type") == "response.completed":
                     finished()  # before the yield: the caller may not come back
                 yield event

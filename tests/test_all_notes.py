@@ -1,13 +1,11 @@
-"""The model's own notes are its memory: a conversation starts again after some
-steps, and everything it noted before has to be in the new one. No model calls."""
+"""The model's own notes are its memory: old pictures and, in a very long task,
+old text are let go of, and everything it noted has to stay. No model calls."""
 
 import asyncio
 
-from freefall.brain import conversation
-
 from test_brain import make
 
-STEPS = 3 * conversation.MAX_STEPS
+STEPS = 36
 NOTES = [f"flat {i} costs {4000 + i}" for i in range(STEPS)]
 
 
@@ -18,12 +16,12 @@ def asked(script, **cfg):
 
 
 def test_every_note_can_be_read_at_every_step():
-    calls = asked([f"n {note}\n" for note in NOTES] + ["done ok\n"])
+    calls = asked([f"n {note}\n" for note in NOTES] + ["done ok\n"], context_tokens=5_000)
     assert len(calls) == STEPS + 1
     for step, messages in enumerate(calls):
         whole = "\n".join(messages)
         assert [n for n in NOTES[:step] if n not in whole] == [], step
-    assert min(len(m) for m in calls[1:]) == 2, "it started again in between"
+    assert any(len(b) < len(a) for a, b in zip(calls, calls[1:])), "some text was let go of in between"
 
 
 def test_notes_are_not_sent_again_inside_one_conversation():

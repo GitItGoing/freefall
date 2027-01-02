@@ -23,7 +23,7 @@ from websockets.protocol import State
 
 from ..config import ws_proxy
 from . import _http
-from .base import Kept, Message, ProviderError
+from .base import Apart, Kept, Message, ProviderError
 
 log = logging.getLogger(__name__)
 # At DEBUG websockets logs the request headers, and one is the key.
@@ -199,9 +199,10 @@ class Socket:
 
             async def events() -> AsyncIterator[dict]:
                 nonlocal whole, kept
-                event, reply = first, ""
+                event, reply, parts = first, "", Apart()
                 while True:
                     if event.get("type") == "response.output_text.delta":
+                        parts.delta(event)
                         reply += event["delta"]
                     elif event.get("type") == "response.completed":
                         whole = True

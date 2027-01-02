@@ -4,7 +4,9 @@
 
 Nothing already sent is ever altered, so the vendor's prompt cache covers
 everything before the newest message. After the first screenshot the model
-gets only the pieces of the screen that differ from the picture it has.
+gets only the pieces of the screen that differ from the picture it has, and a
+full one when most of it is new. Near its limit the conversation lets go of its
+oldest pictures in one go, and of its oldest text only when that alone is long.
 """
 
 from __future__ import annotations
@@ -33,11 +35,12 @@ MAX_PIECES = 3
 # More separate changes than this count as one.
 MAX_ISLANDS = 20
 PIECE_QUALITY = 90
-# A conversation starts again after this many steps or pictures, so what a
-# server without a cache reads again stays small. Over 20 pictures Claude also
-# limits the size of each.
-MAX_STEPS = 12
+# Pictures in one request, unless the adapter has its own `max_pictures`. Over
+# 20 Claude limits the size of each.
 MAX_PICTURES = 20
+# What is true of one step's picture only: not kept once that picture is gone.
+OF_THE_PICTURE = frozenset({"screenshot", "changed", "cursor", "elements", "held", "turn"})
+NO_PICTURE = "(The picture of this step is no longer kept.)"
 # Said every time, also in the same words: true of one step only.
 ALWAYS = frozenset({"changed", "confirmed", "feedback"})
 
@@ -147,13 +150,32 @@ def describe(pieces: Sequence[Frame], frame: Frame, grid: bool, watched: float |
     )
 
 
+def text_tokens(text: str) -> int:
+    """More than it is, also for addresses and prices: a token is 3 to 4 letters."""
+    return len(text) // 3 + 4
+
+
+def as_sent(frame: Frame) -> Frame:
+    """`frame` without its decoded pixels (6 MB): a conversation has many."""
+    meta = {**frame.meta, "whole": True}
+    return Frame(frame.jpeg, frame.width, frame.height, frame.t, frame.seq, frame.display, label=frame.label, meta=meta)
+
+
+def describe_whole(grid: bool) -> str:
+    return (
+        "Most of the screen is new, so the whole of it is attached. It takes the place of every picture before: "
+        f"X Y count on this one{', on its 0-1000 grid' if grid else ''}."
+    )
+
+
 class Conversation:
     def __init__(self, prompt: str, frame: Frame):
         self.prompt = prompt
         self.elements = False  # its instructions have the element commands
         self.app: str | None = None  # the app it is about, once known
         self.app_notes: tuple[str, list[str]] | None = None  # the user's notes for that app
-        self.messages: list[Message] = []  # after the instructions
+        self.messages: list[Message] = []  # after the instructions: asked, reply, asked, ...
+        self._texts: list[str] = []  # of each asked message, what stays without its picture
         self.notes_of: int | None = None  # the task whose notes it has
         self.ran = 0  # how many of the brain's confirmed lines the model was told
         self._frame = frame  # the newest frame it was told about
@@ -164,19 +186,53 @@ class Conversation:
     def copy(self) -> Conversation:
         """One that can go on without a change to this one."""
         other = copy.copy(self)
-        other.messages, other._said = list(self.messages), dict(self._said)
+        other.messages, other._said, other._texts = list(self.messages), dict(self._said), list(self._texts)
         return other
 
-    def pieces(self, prompt: str, frame: Frame, cost: Cost) -> list[Frame] | None:
+    def tokens(self, cost: Cost) -> int:
+        """About what it costs to read, without the next message."""
+        pictures = sum(cost(f.width, f.height) for m in self.messages for f in m.images)
+        return text_tokens(self.prompt) + sum(text_tokens(m.content) for m in self.messages) + pictures
+
+    def pictures(self) -> int:
+        return sum(len(m.images) for m in self.messages)
+
+    def trim(self, tokens: int, pictures: int, cost: Cost) -> None:
+        """Let go of the oldest until it is at most this big. The next message
+        has to show the whole screen, and says again what it is all about.
+        Done seldom and by much: the vendor reads everything after it anew."""
+        asked, replies = self.messages[::2], self.messages[1::2]
+        text = [text_tokens(t) + text_tokens(r.content) + 20 for t, r in zip(self._texts, replies)]
+        first, left = len(asked), tokens - text_tokens(self.prompt)
+        room = left
+        while first and sum(text[first - 1 :]) <= room:
+            first -= 1
+        left -= sum(text[first:])
+        # A piece says nothing without the full picture it was cut for: whole
+        # runs of them stay, from the newest on.
+        keep, run = len(asked), 0
+        for i in range(len(asked) - 1, first - 1, -1):
+            run += sum(cost(f.width, f.height) for f in asked[i].images) + text_tokens(asked[i].content)
+            if run > left or sum(len(m.images) for m in asked[i:]) > pictures:
+                break
+            if any("whole" in f.meta for f in asked[i].images):
+                keep = i
+        out = []
+        for i in range(first, len(asked)):
+            old = Message("user", "\n".join(filter(None, [self._texts[i], NO_PICTURE])), cache=asked[i].cache)
+            out += [asked[i] if i >= keep else old, replies[i]]
+        self.messages, self._texts = out, self._texts[first:]
+        self.notes_of, self.ran = None, self.ran if out else 0
+        self._said = {"front": FRONT_UNKNOWN, "held": NOT_HELD, "elements": NO_ELEMENTS}
+
+    def show(self, frame: Frame) -> None:
+        """The model gets all of `frame`."""
+        self._seen, self._frame = frame.image, frame
+
+    def pieces(self, frame: Frame, cost: Cost) -> list[Frame] | None:
         """What changed on the screen since the model last saw it, cut from
-        `frame`. None: start again with a full picture."""
-        pictures = sum(len(m.images) for m in self.messages)
-        if (
-            prompt != self.prompt
-            or not same_view(self._frame, frame)
-            or len(self.messages) >= 2 * MAX_STEPS
-            or pictures + MAX_PIECES > MAX_PICTURES
-        ):
+        `frame`. None: too much, or another view, so show all of it."""
+        if not same_view(self._frame, frame):
             return None
         if frame.same_picture(self._frame):
             return []
@@ -216,5 +272,7 @@ class Conversation:
         self._said.update(parts)
         return new
 
-    def add(self, asked: Message, reply: str) -> None:
+    def add(self, asked: Message, reply: str, text: str = "") -> None:
+        """`text`: what of the message stays when its picture goes."""
         self.messages += [asked, Message("assistant", reply)]
+        self._texts.append(text)

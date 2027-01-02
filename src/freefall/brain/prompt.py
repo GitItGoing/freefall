@@ -49,7 +49,7 @@ _OPEN = "open an app, folder, path or link: o NAME\n"
 _COPY = "copy a part of the screen as a picture: copy X Y W H\n"
 _MORE_COMMANDS = """wait milliseconds: w MS
 zoom in, seen next turn: i X Y W H
-note what you will need later, older screenshots and replies are dropped: n TEXT
+note what you read and will need later, older screenshots are dropped in a long task: n TEXT
 ask the user something else, or say what blocks you: say TEXT
 ask the user yes or no: pu(QUESTION)
 add a task: task add TEXT

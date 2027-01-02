@@ -84,10 +84,10 @@ def test_the_pieces_are_cut_from_the_pixels_and_nothing_is_encoded_before(sessio
         session.media(whole(1, first))
         talk = Conversation("prompt", session.ring.newest())
         session.media(message(2, 1, now.size, area(now, (600, 402, 602, 418))))
-        (piece,) = talk.pieces("prompt", session.ring.newest(), picture_tokens)
+        (piece,) = talk.pieces(session.ring.newest(), picture_tokens)
         session.media(message(3, 2, now.size))
         assert not session.ring.newest().changed
-        assert talk.pieces("prompt", session.ring.newest(), picture_tokens) == []
+        assert talk.pieces(session.ring.newest(), picture_tokens) == []
     assert not decode.called
     x0, y0, x1, y1 = piece.meta["piece"]
     assert x0 <= 600 and y0 <= 402 and x1 >= 602 and y1 >= 418
@@ -168,7 +168,7 @@ def test_the_screen_is_resized_in_the_middle(session):
     session.media(whole(2, small))
     frame = session.ring.newest()
     assert (frame.width, frame.height, frame.changed) == (1024, 768, True)
-    assert talk.pieces("prompt", frame, picture_tokens) is None, "a new conversation"
+    assert talk.pieces(frame, picture_tokens) is None, "a new conversation"
     session.media(message(3, 2, small.size))
     assert not session.ring.newest().changed
 

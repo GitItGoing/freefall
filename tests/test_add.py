@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from freefall.brain.conversation import MAX_STEPS
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import MAX_ADD_CHARS
 
@@ -74,9 +73,9 @@ def test_two_additions_stay_in_order():
     assert f"{TASK}\nAdded later: {MORE} 0\nAdded later: {MORE} 1" in told[2]
 
 
-def test_it_is_still_known_after_the_conversation_starts_again():
-    clicks = [f"click {i} 10\n" for i in range(10, 10 + MAX_STEPS + 3)]
-    _, told, _ = run([*clicks, DONE, DONE], ready=adding(0), max_turns=0)
+def test_it_is_still_known_after_old_pictures_are_let_go_of():
+    clicks = [f"click {i} 10\n" for i in range(10, 40)]
+    _, told, _ = run([*clicks, DONE, DONE], ready=adding(0), max_turns=0, context_tokens=4_000)
     full = [t for t in told[2:] if t.startswith("Task:")]
     assert full and all(ADDED in t for t in full)
 
@@ -332,8 +331,34 @@ def test_after_the_user_took_over_it_goes_on_with_the_same_task(monkeypatch):
             await ws.send(frame(18))
             assert (await until(ws, "computer.commands"))["cmds"][0]["line"] == 'done "ok"'
             told = fake.calls[1]["messages"][-1].content
-            assert title in told and "Elm Street 4 has no washer" in told and "took over" in told
+            assert title in told and "Elm Street 4 has no washer" in "".join(
+                m.content for m in fake.calls[1]["messages"]
+            )
+            assert "took over" in told
             assert len(s.tasks.list()) == 1
+
+    asyncio.run(go())
+
+
+def test_after_the_user_took_over_the_model_still_has_what_it_saw_and_wrote(monkeypatch):
+    async def go():
+        fake = planner(monkeypatch, "click 3 3\n", "click 4 6\n", 'done "ok"')
+        fake.go.set()
+        async with drive() as (ws, s):
+            await send(ws, "input.text.append", text="first")
+            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
+            await ws.send(frame(17))
+            click = (await until(ws, "computer.commands"))["cmds"][0]
+            await send(ws, "computer.input.nack", scope="user-input", cmd_ids=[click["cmd_id"]], released=[])
+            await until(ws, "task.updated", state="stopped")
+            await send(ws, "input.text.append", text="second", add=True)
+            await asyncio.sleep(0.02)
+            await ws.send(frame(18))
+            await until(ws, "computer.commands")
+            before, after = fake.calls[0]["messages"], fake.calls[-1]["messages"]
+            assert [m.content for m in after if m.role == "assistant"] == ["click 3 3\n"]
+            assert after[1].content == before[1].content and len(after[1].images) == 1
+            assert "Added later: second" in after[-1].content and fake.calls[-1]["images"]
 
     asyncio.run(go())
 

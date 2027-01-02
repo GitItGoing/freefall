@@ -6,6 +6,7 @@ backend. The adapters' own payload builders make the requests compared here.
 """
 
 import asyncio
+from contextlib import nullcontext
 import json
 from io import BytesIO
 
@@ -20,13 +21,14 @@ from freefall.act.quartz import DryRunBackend
 from freefall.brain import Brain, BrainConfig
 from freefall.brain.conversation import (
     CELL,
-    MAX_PICTURES,
-    MAX_STEPS,
-    NOISE,
     Conversation,
+    MAX_PICTURES,
+    NOISE,
+    NO_PICTURE,
     _islands,
     changed_boxes,
     describe,
+    text_tokens,
 )
 from freefall.brain.prompt import NO_ELEMENTS
 from freefall.capture.gate import encode_jpeg
@@ -36,7 +38,7 @@ from freefall.commands import parse_line
 from freefall.config import ConfigError, load_config
 from freefall.elements import ElementStore
 from freefall.providers import anthropic, gemini, get_provider, openai_responses
-from freefall.providers.base import ProviderError, picture_tokens
+from freefall.providers.base import Apart, ProviderError, picture_tokens
 from freefall.providers.fake import FakeProvider
 from freefall.safety.killswitch import KillSwitch
 from freefall.server.dispatch import stale
@@ -77,6 +79,8 @@ def worst(a, b):
 
 class Planner(FakeProvider):
     """Scripted replies. After each one the next of `screens` is on screen."""
+
+    max_pictures = 400
 
     def __init__(self, replies, screens=()):
         super().__init__(script=replies)
@@ -125,6 +129,12 @@ def is_new(request):
     return (
         len(messages) == 2 and (images[0].width, images[0].height) >= (W // 2, H // 2) and "piece" not in images[0].meta
     )
+
+
+def is_full(request):
+    """The whole screen, after everything before it."""
+    messages, images = request
+    return len(messages) > 2 and len(images) == 1 and "whole" in images[0].meta
 
 
 DOT = (500, 300, 520, 316)
@@ -251,7 +261,7 @@ def test_a_piece_is_never_shrunk():
 
 
 def test_a_piece_is_packed_tighter_with_the_same_pixels():
-    (piece,) = Conversation("", frame(screen())).pieces("", frame(screen((DOT, "red"))), picture_tokens)
+    (piece,) = Conversation("", frame(screen())).pieces(frame(screen((DOT, "red"))), picture_tokens)
     now = pixels(frame(screen((DOT, "red")))).crop(piece.meta["piece"])
     plain = encode_jpeg(now, 90)
     assert len(piece.jpeg) < len(plain)
@@ -279,12 +289,14 @@ def test_nothing_changed_sends_no_picture():
     assert "The screen has not changed since the last picture." in messages[-1].content
 
 
-def test_scrolling_starts_again_with_a_full_picture():
+def test_another_page_goes_on_with_a_full_picture():
     requests, _ = talk(["s 600 400 0 300\n"], [screen(), screen(shift=17)])
-    assert is_new(requests[1])
-    # With the short history of what ran, and the task again.
-    told = requests[1][0][-1].content
-    assert "Task: check the totals" in told and "s 600 400 0 300 (ok" in told
+    assert is_full(requests[1])
+    messages = requests[1][0]
+    assert [m.role for m in messages] == ["system", "user", "assistant", "user"]
+    assert messages[1].images and messages[2].content == "s 600 400 0 300\n"
+    assert "the whole of it is attached" in messages[-1].content and "s 600 400 0 300 (ok" in messages[-1].content
+    assert "Task: " not in messages[-1].content, "said once"
 
 
 def test_small_changes_that_were_ignored_add_up():
@@ -389,19 +401,20 @@ def test_a_private_hint_stays_out_of_the_log_in_every_message():
 SMALL = [screen(), screen((DOT, "red"))]
 
 
-def test_another_window_size_starts_again():
+def test_another_window_size_goes_on_with_a_full_picture():
     requests, _ = talk(["c 1 1\n"], [screen(), screen(size=(1024, 768))])
-    assert len(requests[1][0]) == 2 and requests[1][1][0].width == 1024
+    assert is_full(requests[1]) and requests[1][1][0].width == 1024
+    assert "Screenshot: 1024x768" in requests[1][0][-1].content
 
 
 @pytest.mark.parametrize("key", ["display", "region"])
-def test_another_display_or_region_starts_again(key):
+def test_another_display_or_region_is_shown_whole(key):
     a, b = ({"display": 1}, {"display": 2}) if key == "display" else ({key: [0, 0, 9, 9]}, {key: [5, 0, 9, 9]})
     requests, _ = talk(["c 1 1\n"], [frame(SMALL[0], meta=a), frame(SMALL[1], meta=b)])
-    assert is_new(requests[1])
+    assert is_full(requests[1])
     # Not known yet (the metadata comes after the picture) is not another one.
     requests, _ = talk(["c 1 1\n"], [frame(SMALL[0], meta=a), frame(SMALL[1])])
-    assert not is_new(requests[1])
+    assert not is_full(requests[1])
 
 
 class Notes:
@@ -441,29 +454,33 @@ def test_another_app_starts_again_and_an_unknown_one_does_not():
     assert [is_new(r) for r in _in_apps([None, "Mail", "Notes"])] == [True, False, True]
 
 
-def test_another_captured_display_starts_again():
+def test_another_captured_display_is_shown_whole():
     shown = [frame(im, display=DisplayGeometry(i, 0, 0, W, H, 1)) for i, im in enumerate(SMALL)]
     requests, _ = talk(["c 1 1\n"], shown)
-    assert is_new(requests[1])
+    assert is_full(requests[1])
 
 
-@pytest.mark.parametrize("reason, new", [("user key_down", True), ("command rejected", False)])
-def test_a_takeover_starts_again_and_a_rejected_line_does_not(reason, new):
+@pytest.mark.parametrize("reason", ["user key_down", "command rejected"])
+def test_a_takeover_or_a_rejected_line_forgets_nothing(reason):
     provider = Planner(["c 1 1\n", "done ok\n"], [frame(SMALL[1])])
     brain = brain_for(provider, frame(SMALL[0]))
     provider.after = lambda n: n == 1 and brain.interrupt(reason)
     asyncio.run(brain.run("check"))
     # The script's last chunk is out before the interrupt, so the reply is whole.
-    assert is_new(provider.requests[1]) == new
+    messages, _ = provider.requests[1]
+    assert len(messages) == 4 and "Task: check" in messages[1].content
 
 
 @pytest.mark.parametrize("reply", ["c 1 1\nc 640 3", "c 1 1\n", "I will look at the page first."])
-def test_a_cut_reply_or_one_without_commands_starts_again(reply):
-    provider = Planner([reply, "done ok\n"], [frame(SMALL[1])])
+def test_after_a_bad_reply_it_goes_on_from_before_it(reply):
+    provider = Planner(["c 7 7\n", reply, "done ok\n"], [frame(SMALL[1]), frame(SMALL[0])])
     if "c 1 1" in reply:
-        provider.after = lambda n: setattr(provider.timing, "truncated", n == 1)
+        provider.after = lambda n: setattr(provider.timing, "truncated", n == 2)
     asyncio.run(brain_for(provider, frame(SMALL[0])).run("check"))
-    assert is_new(provider.requests[1])
+    messages, images = provider.requests[2]
+    assert [m.content for m in messages if m.role == "assistant"] == ["c 7 7\n"]
+    assert ("c 1 1 (ok" in messages[-1].content) == ("c 1 1" in reply), "what ran of it is told"
+    assert images == [], "the screen is as it was when the model last had it"
 
 
 def _fails_once(exc, on=2):
@@ -487,10 +504,10 @@ def _fails_once(exc, on=2):
     return provider, asyncio.run(brain.run("check"))
 
 
-def test_a_failed_call_starts_again_and_then_goes_on_in_pieces():
+def test_a_failed_call_is_made_again_with_everything_before_it():
     provider, result = _fails_once(ProviderError("HTTP 503 from host: busy", status=503))
     assert result.status == "done"
-    assert [is_new(r) for r in provider.requests] == [True, False, True, False, False]
+    assert [len(r[0]) for r in provider.requests] == [2, 4, 4, 6, 8]
 
 
 def test_a_server_that_takes_one_picture_gets_full_pictures_from_then_on():
@@ -506,15 +523,114 @@ def test_a_refused_first_request_is_not_tried_again():
     assert result.status == "error" and len(provider.requests) == 1
 
 
-def test_the_history_stays_small():
-    requests, _ = talk(["w 1\n"] * (MAX_STEPS + 1), [screen()] * (MAX_STEPS + 2))
-    assert [i for i, r in enumerate(requests) if is_new(r)] == [0, MAX_STEPS]
-    spots = [(60, 60, 90, 80), (1100, 60, 1130, 80), (600, 700, 630, 720)]
-    flip = [screen(*((s, "red") for s in spots)) if i % 2 else screen() for i in range(12)]
-    requests, _ = talk(["w 1\n"] * 11, flip)
-    assert any(is_new(r) for r in requests[1:])
+PAGES = [screen(shift=17 * (i % 2)) for i in range(2)]
+
+
+def size_of(request):
+    messages, images = request
+    pictures = [f for m in messages for f in m.images] + images
+    return sum(picture_tokens(f.width, f.height) for f in pictures) + sum(text_tokens(m.content) for m in messages)
+
+
+def browse(steps, tokens, note="", **cfg):
+    """A new page on every third step, small changes between. Each step has its own line."""
+    shown = [PAGES[i // 3 % 2] if i % 3 == 0 else screen((DOT, "red"), shift=17 * (i // 3 % 2)) for i in range(steps)]
+    replies = [f"c {i + 1} 5{note}\n" for i in range(steps - 1)]
+    return talk(replies, shown, context_tokens=tokens, max_turns=steps + 5, **cfg)
+
+
+@pytest.mark.parametrize("tokens", [16_000, 32_000, 64_000])
+def test_the_history_stays_under_its_limit_and_loses_pictures_only(tokens):
+    steps = 200 if tokens == 64_000 else 100
+    requests, _ = browse(steps, tokens)
+    sizes = [size_of(r) for r in requests]
+    assert tokens / 2 < max(sizes) <= tokens
+    # What was done stays to the end, with the task, once each.
+    told = "\n".join(m.content for m in requests[-1][0])
+    for i in range(steps - 1):
+        assert f"c {i + 1} 5 (ok" in told, i
+    assert told.count(NO_PICTURE) > 10
+    for messages, images in requests:
+        asked = [m.images for m in messages if m.role == "user" and m.images] + ([images] if images else [])
+        assert "whole" in asked[0][0].meta or len(messages) == 2, "a piece without its full picture"
+        assert "check the totals" in "\n".join(m.content for m in messages)
+        for m in messages[1:-1]:
+            assert (NO_PICTURE in m.content) != ("is attached" in m.content or "Screenshot: " in m.content) or (
+                m.role == "assistant" or "has not changed" in m.content
+            )
+    # Seldom: every time the vendor has to read it all again.
+    shorter = sum(len(b[0]) and size_of(b) < size_of(a) for a, b in zip(requests, requests[1:]))
+    assert 1 <= shorter <= steps * FULL / (tokens / 4) + 1
+
+
+def test_a_trim_is_logged():
+    _, brain = browse(4, 64_000)
+    assert brain.cfg.context_tokens == 64_000
+    provider = Planner(["w 1\n"] * 20 + ["done ok\n"], [frame(PAGES[i % 2]) for i in range(1, 21)])
+    brain = brain_for(provider, frame(PAGES[0]), context_tokens=16_000)
+    seen = []
+    brain._log = lambda kind, **kw: seen.append((kind, kw))
+    asyncio.run(brain.run("check"))
+    trims = [kw for kind, kw in seen if kind == "history_trimmed"]
+    assert trims and all(t["tokens"][1] < t["tokens"][0] and t["steps"][0] == t["steps"][1] for t in trims)
+
+
+def test_when_the_text_alone_is_too_long_the_oldest_goes_and_notes_and_task_are_said_again():
+    long = [f"n fact {i} " + "x" * 2000 + "\n" for i in range(3)]
+    replies = long + [f"t {'z' * 2400} {i}\n" for i in range(40)]
+    requests, _ = talk(replies, [screen()] * 44, context_tokens=16_000, max_turns=60)
+    assert max(map(size_of, requests)) <= 16_000
+    whole = "\n".join(m.content for m in requests[-1][0])
+    assert "Task: check the totals" in whole and all(f"fact {i} " in whole for i in range(3))
+    assert "zz 1 " not in whole.replace("\n", " ") or len(requests[-1][0]) < 2 * 43
+
+
+def test_a_vendor_that_takes_few_pictures_gets_no_more(monkeypatch):
+    monkeypatch.setattr(Planner, "max_pictures", MAX_PICTURES)
+    requests, _ = browse(150, 400_000)
     for messages, images in requests:
         assert sum(len(m.images) for m in messages) + len(images) <= MAX_PICTURES
+
+
+def test_a_task_that_goes_on_in_another_brain_knows_what_was_done():
+    requests, first = talk(["c 1 1\n", "c 2 2\n"], [PAGES[0], PAGES[1], PAGES[0]])
+    provider = Planner(["done ok\n"])
+    after = brain_for(provider, frame(PAGES[1]))
+    after.go_on(first)
+    asyncio.run(after.run("check the totals\nAdded later: and the tax"))
+    messages, images = provider.requests[0]
+    assert len(messages) > len(requests[-1][0]) and "c 2 2\n" in [m.content for m in messages]
+    assert "Added later: and the tax" in messages[-1].content and "whole" in images[0].meta
+    # Nothing was asked before it was taken over.
+    provider = Planner(["done ok\n"])
+    after = brain_for(provider, frame(PAGES[1]))
+    after.go_on(brain_for(Planner([]), frame(PAGES[0])))
+    asyncio.run(after.run("check"))
+    assert is_new(provider.requests[0])
+
+
+@pytest.mark.parametrize(
+    "value, ok", [("16000", True), ("200000", True), ("15999", False), ("0", False), ("-1", False)]
+)
+def test_the_limit_can_be_set(monkeypatch, tmp_path, value, ok):
+    monkeypatch.setenv("FREEFALL_CONTEXT_TOKENS", value)
+    with nullcontext() if ok else pytest.raises(ConfigError, match="context_tokens must be at least"):
+        assert load_config().context_tokens == int(value)
+
+
+def test_a_reply_in_two_messages_is_two_lines():
+    def joined(*parts):
+        apart, out = Apart(), ""
+        for index, text in parts:
+            event = {"output_index": index, "content_index": 0, "delta": text}
+            apart.delta(event)
+            out += event["delta"]
+        return out
+
+    assert joined((0, "w "), (0, "3000"), (1, "w 3000")) == "w 3000\nw 3000"
+    assert joined((0, "w 3000\n"), (1, "w 3000")) == "w 3000\nw 3000"
+    assert joined((0, "w 3000"), (1, ""), (1, "c 1 1")) == "w 3000\nc 1 1"
+    assert joined((0, "t a"), (0, "b")) == "t ab"
 
 
 def test_a_second_run_starts_its_own_conversation():

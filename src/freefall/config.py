@@ -179,6 +179,8 @@ def check_base_url(vendor: str, url: str) -> None:
         )
 
 
+# Less has no room for a screenshot and what was done before.
+MIN_CONTEXT_TOKENS = 16_000
 # Turn limits when the user has not set max_turns. Drive has none (0): only
 # max_seconds and the user end a task that the model does not end.
 DEFAULT_MAX_TURNS = 6
@@ -214,6 +216,10 @@ class Config:
     # also used for a model that takes one picture, and with frames_per_turn
     # over 1.
     pictures: str = "pieces"
+    # The model gets the whole conversation of a task, up to about this many
+    # tokens. At the limit its oldest screenshots go, down to half of it; what
+    # was written stays. More is remembered longer and costs more on each step.
+    context_tokens: int = 64_000
     # Vendors that get only what is new on each step, not the whole
     # conversation again: "openai", "anthropic". They hold the conversation,
     # with its screenshots, between steps, in memory only: OpenAI until the
@@ -634,6 +640,11 @@ def load_config(
     if cfg.pictures not in ("pieces", "full"):
         raise ConfigError(
             f"pictures must be pieces or full, not {cfg.pictures!r} (check FREEFALL_PICTURES or the config file)"
+        )
+    if cfg.context_tokens < MIN_CONTEXT_TOKENS:
+        raise ConfigError(
+            f"context_tokens must be at least {MIN_CONTEXT_TOKENS}, not {cfg.context_tokens!r} "
+            "(check FREEFALL_CONTEXT_TOKENS or the config file)"
         )
     if unknown := sorted(set(cfg.send_only_new) - {"openai", "anthropic"}):
         raise ConfigError(

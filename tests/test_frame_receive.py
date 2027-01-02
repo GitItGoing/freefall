@@ -106,7 +106,7 @@ def test_only_the_newest_picture_stays_decoded_and_nobody_draws_on_it(session):
             session.media(packet(seq, encode_jpeg(shot)))
             frame = session.ring.newest()
             before = frame.image.tobytes()
-            assert len(talk.pieces("prompt", frame, picture_tokens)) == seq - 1
+            assert len(talk.pieces(frame, picture_tokens)) == seq - 1
             assert frame.image.tobytes() == before
     assert decode.call_count == 3
     assert [f.image is None for f in session.ring.latest(3)] == [True, True, False]

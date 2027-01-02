@@ -64,7 +64,17 @@ from ..telemetry import Telemetry
 from ..typed_text import scrub as scrub_typed
 from ..types import Frame
 from ..platforms import resolve_platform
-from .conversation import Conversation, describe, same_view
+from .conversation import (
+    MAX_PICTURES,
+    MAX_PIECES,
+    OF_THE_PICTURE,
+    Conversation,
+    as_sent,
+    describe,
+    describe_whole,
+    same_view,
+    text_tokens,
+)
 from .prompt import context_parts, system_prompt
 from .stream_guard import StreamGuard
 
@@ -179,6 +189,7 @@ class BrainConfig:
     # "pieces": a full screenshot, then only what changed (conversation.py).
     # "full": a full screenshot on every step.
     pictures: str = "pieces"
+    context_tokens: int = 64_000  # the conversation stays under this (conversation.py)
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
     show_events: bool = True
@@ -409,6 +420,7 @@ class Request:
     turn: int
     frame: Frame
     table: ElementTable | None
+    goes_on: bool  # earlier messages go before it
     talk: Conversation | None  # a copy that knows this request's pictures and parts
     pieces: list[Frame] | None  # what changed; None: a full picture
     shown: list[Frame]  # the screen
@@ -580,6 +592,7 @@ class Brain:
         # What the model has been sent so far. None: the next turn starts a
         # new conversation with a full picture.
         self._talk: Conversation | None = None
+        self._carried: Conversation | None = None  # for the next run (go_on)
         self._followed = False  # the last request had earlier messages in it
         self._one_picture = False  # the server refused such a request: full pictures for the rest of the run
         self.interrupted = asyncio.Event()
@@ -1435,6 +1448,11 @@ class Brain:
         )
         return None if fresh is not None and not self.killswitch.stopped else reason
 
+    def go_on(self, before: Brain) -> None:
+        """The next run goes on with the task of `before`: the model still
+        knows what it saw and did."""
+        self.confirmed, self._carried = list(before.confirmed), before._talk
+
     def _keeps_talk(self) -> bool:
         return (
             self.cfg.pictures == "pieces"
@@ -1443,17 +1461,31 @@ class Brain:
             and getattr(self.provider, "supports_history", False)
         )
 
-    def _pieces(self, talk: Conversation | None, prompt: str, frame: Frame) -> list[Frame] | None:
-        """What changed since the model last saw the screen, None for a full
-        picture in a new conversation."""
-        if talk is None or not self._keeps_talk():
-            return None
+    def _pieces(self, talk: Conversation, frame: Frame) -> list[Frame] | None:
+        """What changed since the model last saw the screen, None for all of it."""
         try:
-            return talk.pieces(prompt, frame, getattr(self.provider, "picture_tokens", picture_tokens))
+            return talk.pieces(frame, self._cost)
         except Exception as exc:
             # A picture that cannot be compared is sent whole.
             self._failed("comparing pictures failed", "pieces_error", exc)
             return None
+
+    def _cost(self, width: int, height: int) -> int:
+        return getattr(self.provider, "picture_tokens", picture_tokens)(width, height)
+
+    def _trim(self, talk: Conversation, frame: Frame, texts: list[str]) -> bool:
+        """Keep the conversation under its limit, with room for the whole
+        screen and `texts`. True: it let go of something."""
+        new = self._cost(frame.width, frame.height) + sum(map(text_tokens, texts)) + self.cfg.max_tokens
+        new += sum(self._cost(f.width, f.height) for f in self.extra_images)
+        most = getattr(self.provider, "max_pictures", MAX_PICTURES) - MAX_PIECES - len(self.extra_images)
+        if talk.tokens(self._cost) + new <= self.cfg.context_tokens and talk.pictures() <= most:
+            return False
+        before = talk.tokens(self._cost), len(talk.messages) // 2, talk.pictures()
+        talk.trim(self.cfg.context_tokens // 2 - new, most // 2, self._cost)
+        after = talk.tokens(self._cost), len(talk.messages) // 2, talk.pictures()
+        self._log("history_trimmed", **{k: [a, b] for k, a, b in zip(("tokens", "steps", "pictures"), before, after)})
+        return True
 
     async def _with_table(self, frame: Frame) -> tuple[Frame, ElementTable | None]:
         """The element table read for this frame (the client sends it just
@@ -1506,29 +1538,39 @@ class Brain:
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
-        talk = self._talk.copy() if self._talk else None
+        talk = self._talk.copy() if self._talk and self._keeps_talk() else None
         app = self.notes_app()
         app_notes = self.app_notes.for_app(app) if self.app_notes else None
-        if talk and talk.moved(app, app_notes):
+        if talk and (prompt != talk.prompt or talk.moved(app, app_notes)):
             talk = None
-        pieces = self._pieces(talk, prompt, frame)
-        if pieces is None:
-            talk = Conversation(prompt, frame) if self._keeps_talk() else None
+        a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        notes = self.tasks.notes(a.id, limit=MAX_NOTES) if a and a.status != "done" else []  # None: every task's
+        listed = table.lines(self.space) if table else None
+        pieces = None
+        if talk:
+            texts = [self.task, *notes, *(listed or []), *self.feedback, *self.hints, self.tasks.summary()]
+            if not self._trim(talk, frame, texts):
+                pieces = self._pieces(talk, frame)
+        goes_on = talk is not None and bool(talk.messages)
+        if talk is None and self._keeps_talk():
+            talk = Conversation(prompt, frame)
+        elif talk and pieces is None:
+            talk.show(frame)
         if talk:
             talk.app, talk.app_notes, talk.elements = app or talk.app, app_notes, elements
-        shown = list(frames) if pieces is None else pieces
+        shown = pieces if pieces is not None else [as_sent(f) for f in frames] if talk else list(frames)
         now = self.clock.now()
         feedback = list(self.feedback)
         if self.extra_images:
             # The number of screenshots is only known on this turn.
-            here = "" if pieces is None else " of this message"
+            here = " of this message" if goes_on else ""
             zooms = ". ".join(
                 f"Image {i}{here} shows {crop.label}" for i, crop in enumerate(self.extra_images, len(shown) + 1)
             )
-            use = f"Use image {len(frames)} for screen coordinates. " if pieces is None else ""
+            use = f"Use image {len(frames)}{here} for screen coordinates. " if pieces is None else ""
             feedback.append(f"{use}Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}.")
-        a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
-        notes = self.tasks.notes(a.id, limit=MAX_NOTES) if a and a.status != "done" else []  # None: every task's
+        grid = self.space == NORM1000
+        changed = describe(pieces, frame, grid, watched) if pieces is not None else describe_whole(grid)
         parts = dict(
             task=self.task,
             frame=frame,
@@ -1545,11 +1587,11 @@ class Brain:
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
-            elements=table.lines(self.space) if table else None,
+            elements=listed,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=app_notes,
-            changed=None if pieces is None else describe(pieces, frame, self.space == NORM1000, watched),
+            changed=changed if goes_on else None,
         )
         context_now = context_parts(**parts)
         new = talk.news(context_now) if talk else list(context_now)
@@ -1571,6 +1613,7 @@ class Brain:
             images=images,
             feedback=feedback,
             parts={name: context_now[name] for name in new},
+            goes_on=goes_on,
             messages=[
                 Message("system", prompt, cache=talk is not None),
                 *(talk.messages if talk else []),
@@ -1584,11 +1627,10 @@ class Brain:
         """`request` is the one the model answers: what it says is said."""
         frame, pieces = request.frame, request.pieces
         self.table = request.table
-        # Kept again only after a whole reply: a turn that fails or is cut
-        # short leaves none, and the next one starts a new conversation.
-        self._talk = None
+        # self._talk stays the one before this request until the reply is whole:
+        # after a turn that fails or is cut short the next one goes on from there.
         self._asked_task = self.task
-        self._followed = pieces is not None
+        self._followed = request.goes_on
         self.feedback = []
         self.extra_images = []
         # feedback clock: this request includes the frames that showed earlier effects
@@ -1612,6 +1654,7 @@ class Brain:
             request_t=request.t,
             context=request.logged,
             pieces=None if pieces is None else [p.meta["piece"] for p in pieces],
+            steps_before=len(request.messages) // 2 - 1,
             elements=len(request.table) if request.table else 0,
         )
 
@@ -1920,7 +1963,8 @@ class Brain:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
         if talk and n_cmds and not (stopped or cut or guard.missing or getattr(pt, "truncated", False)):
             asked = Message("user", request.messages[-1].content, tuple(request.images))
-            talk.add(asked, "".join(text_parts))
+            kept = "\n".join(text for name, text in request.parts.items() if name not in OF_THE_PICTURE)
+            talk.add(asked, "".join(text_parts), kept)
             self._talk = talk
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
@@ -2135,7 +2179,6 @@ class Brain:
             self.feedback.append(REJECTED_FEEDBACK)
         self._refused_may_have_run = False
         if took_over:
-            self._talk = None
             self.feedback.append("The user interrupted; re-check the screen before acting.")
         return None
 
@@ -2188,7 +2231,8 @@ class Brain:
         ask_early = self.cfg.ask_early and self.cfg.frames_settle and self.cfg.frames_per_turn == 1
         if getattr(self.provider, "persist_resumption", False):
             ask_early = False  # Gemini Live goes on from a dropped reply: its session has it
-        self._retry_zoom = self._talk = None
+        self._retry_zoom = None
+        self._talk, self._carried = self._carried, None
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
         max_turns = self.cfg.max_turns or math.inf

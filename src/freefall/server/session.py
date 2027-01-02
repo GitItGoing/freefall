@@ -60,8 +60,8 @@ HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
 MAX_ADD_CHARS = 4000  # what one message may add to a running task
 TOOK_OVER = (
-    "The user took over the mouse and keyboard for a while and now wants you to go on. What you did before is in your "
-    "notes; the screen may be another one now."
+    "The user took over the mouse and keyboard for a while and now wants you to go on. What you did before still counts; "
+    "the screen may be another one now."
 )
 
 
@@ -359,6 +359,7 @@ class Session:
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
         self.adding_to = None  # (Brain, Task) while the user can add to the running task (add)
+        self.planned = None  # the brain of the last task a model planned
         self.taken_over = None  # the id of the last task, while it ended only because the user took over
         self.planning = None  # the Brain of the running task, for draw.event feedback
         self.unsaid = False  # its say lines were kept from the user (WireSink.execute)
@@ -1069,6 +1070,7 @@ class Session:
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 pictures=cfg.pictures,
+                context_tokens=cfg.context_tokens,
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,
@@ -1197,6 +1199,7 @@ class Session:
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
         self.adding_to = None if routine else (b, t)
+        self.planned = b
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
@@ -1213,9 +1216,10 @@ class Session:
         elif len(text) > MAX_ADD_CHARS:
             why = f"the message is too long (at most {MAX_ADD_CHARS} characters)"
         elif over:
-            title = with_added(over.title, text)
+            title, before = with_added(over.title, text), self.planned
             self.tasks.retitle(over.id, title)
             await self.start(title, key=over.id, user=over.id in self.user_tasks)
+            self.adding_to[0].go_on(before)
             self.adding_to[0].feedback.append(TOOK_OVER)
             return
         elif not self.turn_busy():

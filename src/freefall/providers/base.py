@@ -225,6 +225,24 @@ class Kept:
         return None
 
 
+class Apart:
+    """A reply can come as several messages (OpenAI: what it does now, then the
+    answer). Each starts a line of its own: `w 3000` twice is not `w 3000w 3000`."""
+
+    def __init__(self):
+        self.part, self.end = None, "\n"
+
+    def delta(self, event: dict) -> None:
+        """Changes the text of a `response.output_text.delta` event."""
+        part = event.get("output_index"), event.get("content_index")
+        text = event.get("delta") or ""
+        if text and part != self.part:
+            if self.part is not None and self.end != "\n":
+                event["delta"] = text = "\n" + text
+            self.part = part
+        self.end = text[-1:] or self.end
+
+
 def picture_tokens(width: int, height: int) -> int:
     """About what a picture costs: one token per 28x28 patch (Claude; OpenAI's
     patches are 32x32). An adapter whose vendor counts differently has its own
