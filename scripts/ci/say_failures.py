@@ -13,8 +13,12 @@ import re
 import subprocess
 import sys
 
-# pytest's error lines and summary, a Rust panic, a failed Rust test, a compiler error.
-SAYS = re.compile(r"^(E  |FAILED |ERROR |error|test .* FAILED$|    \S+$)|panicked at|Fatal|Timeout")
+# pytest's error lines and summary, a Rust panic, a failed Rust test, a compiler error,
+# where each thread was when a test hung (tests/hang_guard.py).
+SAYS = re.compile(
+    r"^(E  |FAILED |ERROR |error|test .* FAILED$|    \S+$|(Current t|T)hread 0x|  File \".*\", line \d+ in )"
+    r"|panicked at|Fatal|Timeout"
+)
 AFTER = 4  # lines after a panic: its message
 LIMIT = 50_000  # characters; GitHub cuts a note at 64 KB
 NAMED = re.compile(r"^(FAILED |ERROR |test .* FAILED$)")

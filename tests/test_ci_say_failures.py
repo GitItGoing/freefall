@@ -56,3 +56,16 @@ def test_output_that_is_not_text_does_not_break_it():
 
 def test_no_command_is_an_error():
     assert subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, timeout=60).returncode == 2
+
+
+def test_a_test_that_hangs_is_named_by_where_it_was():
+    """tests/hang_guard.py ends the run with every thread's traceback, and no summary."""
+    hang = (
+        "import faulthandler, time\n"
+        "def test_that_hangs(): time.sleep(50)\n"
+        "print('.....', flush=True); faulthandler.dump_traceback_later(0.2, exit=True)\n"
+        "test_that_hangs()"
+    )
+    code, notes, _ = run(hang)
+    assert code == 1 and len(notes) == 1
+    assert "Timeout (0:00:00.2" in notes[0] and "in test_that_hangs" in notes[0]
