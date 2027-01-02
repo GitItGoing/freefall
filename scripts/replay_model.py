@@ -50,6 +50,7 @@ import re
 import select
 import signal
 import socket
+import socketserver
 import statistics
 import sys
 import threading
@@ -251,6 +252,12 @@ class Model(ThreadingHTTPServer):
         self.problems = 0
         self.open: list[dict] = []  # steps still being answered
         self.told_early = False
+
+    def server_bind(self):
+        """Without HTTPServer's look-up of this computer's name, which nothing
+        here needs and which can take half a minute."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def problem(self, text: str) -> None:
         self.problems += 1

@@ -745,6 +745,17 @@ def test_freefalls_own_time_is_what_lies_between_the_answers(tool):
     assert tool.measure([{"start": 1.0, "end": 2.0}])["own_median_ms"] is None
 
 
+def test_it_starts_without_looking_up_this_computers_name(tool, monkeypatch):
+    """Python's HTTPServer does, and that took half a minute on GitHub's Macs."""
+
+    def slow(*_):
+        raise AssertionError("looked up the name")
+
+    monkeypatch.setattr(socket, "getfqdn", slow)
+    with tool.Model(0) as server:
+        assert server.server_port == server.server_address[1] > 0
+
+
 def start(*args):
     env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONUNBUFFERED="1")
     p = subprocess.Popen(
