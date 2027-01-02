@@ -137,14 +137,16 @@ def test_apprun_reads_flags_as_the_client_does():
     assert f"\nDEFAULT_BRAIN={default[1]}\n" in script
 
 
-def test_stop_runs_the_client_stop_command_and_starts_no_brain(appdir):
+@pytest.mark.parametrize("command", [["stop"], ["add", "with a washer"]])
+def test_stop_and_add_run_the_client_and_start_no_brain(appdir, command):
     # public #820, #2392: `Freefall.AppImage stop` is the stop that works on
-    # every desktop. It hands "stop" to the client and starts nothing else.
+    # every desktop. It hands "stop" to the client and starts nothing else;
+    # `add` is the same.
     client = appdir / "usr/bin/freefall-linux"
     client.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$TEST_DIR/client.args"\n')
-    done = run(appdir, "stop", pipewire=True)
+    done = run(appdir, *command, pipewire=True)
     assert done.returncode == 0, done.stderr
-    assert (appdir / "client.args").read_text() == "stop\n"
+    assert (appdir / "client.args").read_text().splitlines() == command
     assert not (appdir / "brain.started").exists()
 
 

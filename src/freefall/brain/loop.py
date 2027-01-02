@@ -143,6 +143,13 @@ CHECK_SAY = (
     "If there is anything you can still do yourself, do it now. If you need an answer that is not yes or no, or "
     "nothing you can do is left, reply with only say and the question or what blocks you."
 )
+
+
+def with_added(task: str, text: str) -> str:
+    """The task with what the user added while it runs."""
+    return f"{task}\nAdded later: {text}"
+
+
 # How long a dropped early request may take to close before the next one goes out.
 EARLY_CLOSE_S = 0.01
 
@@ -617,6 +624,9 @@ class Brain:
         self._turn_notes: list[str] = []
         self._checked: set[str] = set()  # ways to end the run ("done", "say") already sent back for a check
         self._was_missing = False  # a check found a part MISSING
+        self.task = ""  # until run() starts
+        self._asked_task = ""  # the task as it stood in the request the model answers
+        self._over = False  # the run ends: nothing can be added to the task any more
         self._claimed = ""  # what the model wrote when its check went out, until it answers
         self.found = ""  # the newest result it wrote, for a run that ends without a result
         # Verbs this turn ran (refused and denied lines included): a turn of
@@ -680,6 +690,20 @@ class Brain:
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self.task = text
+
+    def add(self, text: str) -> bool:
+        """The user adds to the running task. The reply on its way still runs,
+        but it can not end the task (_run). False: the run is ending."""
+        if self._over or self.killswitch.stopped:
+            return False
+        if not self.task:
+            return True  # run() gets the whole of it
+        self.task = with_added(self.task, text)
+        self.feedback.append(
+            f"The user just added to the task: {text}. It counts from now on, also where it changes an earlier part."
+        )
+        self._log("task_added", text=text)
+        return True
 
     def _cursor_px(self, frame: Frame) -> tuple[int, int] | None:
         if not self.cursor or frame.display is None:
@@ -1559,6 +1583,7 @@ class Brain:
         # Kept again only after a whole reply: a turn that fails or is cut
         # short leaves none, and the next one starts a new conversation.
         self._talk = None
+        self._asked_task = self.task
         self._followed = pieces is not None
         self.feedback = []
         self.extra_images = []
@@ -1916,14 +1941,19 @@ class Brain:
         if kind in self._checked and not missing:
             return False
         self._checked.add(kind)
-        self._claimed, self.found, self._done_summary = text, text, None
-        # It did not end the task, so it is not among the lines that ran.
-        this_turn = self.confirmed[self._ran_before :]
-        self.confirmed[self._ran_before :] = [c for c in this_turn if not c.startswith(kind + " ")]
+        self._claimed = text
+        self._not_ended(kind, text)
         check = CHECK_MISSING if missing else CHECK_DONE if kind == "done" else CHECK_SAY
         self.feedback.append(check.format(text=text, task=self.task) + CHECK_AGAIN * self._was_missing)
         self._log("check_done", kind=kind, text=text, missing=missing)
         return True
+
+    def _not_ended(self, kind: str, text: str) -> None:
+        """The line that would have ended the task did not: it is not among the
+        lines that ran, and its text is only the newest result."""
+        self.found, self._done_summary = text, None
+        this_turn = self.confirmed[self._ran_before :]
+        self.confirmed[self._ran_before :] = [c for c in this_turn if not c.startswith(kind + " ")]
 
     async def _settle(self) -> None:
         """Wait (bounded) until the screen shows a reaction to our last action.
@@ -2282,6 +2312,10 @@ class Brain:
                 ends, text = "done", self._done_summary
             elif self._asked():
                 ends, text = "say", said
+            if ends and self.task != self._asked_task:
+                # The user added to the task after the model was asked.
+                self._not_ended(ends, text)
+                ends = ""
             if not ends:
                 self._checked.clear()
             elif turn >= max_turns or not self._check_first(ends, text):
@@ -2300,6 +2334,7 @@ class Brain:
                 await self._settle_and_ask(turn + 1)
             else:
                 await self._settle()
+        self._over = True
         await self._drop_early("the run ended")
         if result.status not in ("done", "asked"):
             result.said = self.found

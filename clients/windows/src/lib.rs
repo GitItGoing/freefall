@@ -164,6 +164,7 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         owner_token,
         confirmer,
         drive: None,
+        added: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -177,6 +178,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         owner_token,
         confirmer: None,
         drive: None,
+        added: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

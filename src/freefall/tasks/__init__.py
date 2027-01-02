@@ -103,6 +103,12 @@ class TaskStore:
             self._write_history("task_activate", "", task_id)
         return self.get(task_id)
 
+    def retitle(self, task_id: int, title: str) -> None:
+        """The user added to the request (Session.add)."""
+        with self.db:
+            self.db.execute("UPDATE tasks SET title=?, updated=? WHERE id=?", (title, time.time(), task_id))
+            self._write_history("task_retitle", title, task_id)
+
     def done(self, task_id: int) -> Task | None:
         if self.get(task_id) is None:
             return None

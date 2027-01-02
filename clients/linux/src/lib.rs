@@ -36,6 +36,7 @@
 //! (pixels, ownership, paint tracking, the AT-SPI walk, key maps, event
 //! mapping, portal parsing) are pure and tested on any OS.
 
+pub mod addfile;
 pub mod atspi;
 pub mod ax;
 #[cfg(target_os = "linux")]
@@ -76,7 +77,7 @@ use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
-use freefall_client_core::session::UserMonitor;
+use freefall_client_core::session::{Added, UserMonitor};
 
 use crate::monitor::{ChannelMonitor, StopMethods};
 
@@ -116,7 +117,7 @@ pub fn drive_question(a: &Args, stops: &StopMethods) -> String {
     // Esc twice comes from the same input monitor on X11. On Wayland no
     // program sees the user's mouse and keyboard.
     let takeover = if stops.esc_twice {
-        "Pressing a key, clicking or scrolling also stops the task."
+        "Pressing a key, clicking or scrolling also stops the task, until you add to it (freefall add)."
     } else {
         "On this desktop, using your mouse or keyboard does NOT stop it, \
          and password manager windows can not be hidden from what it sees."
@@ -210,6 +211,8 @@ pub const LINUX_USAGE: &str = "       [--mode drive]  use the real mouse and key
 
 /// `freefall-linux stop`, after the flags in `--help`.
 pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on any desktop (or kill -USR1 <pid>)";
+/// `freefall-linux add`, after it.
+pub const ADD_USAGE: &str = "freefall-linux add \"...\"  add to the task while it runs, from another terminal";
 
 /// Smallest and largest `--max-width`.
 pub const MAX_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 320..=7680;
@@ -273,6 +276,7 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
         owner_token: None,
         confirmer,
         drive: (a.mode == Mode::Drive).then(|| DriveGate::terminal(&drive_question(a, &real.stops))),
+        added: added(addfile::default_path(), &mut output),
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -306,6 +310,10 @@ pub fn main() -> i32 {
     if args.first().map(String::as_str) == Some("stop") {
         return stop_command(&args[1..], stopfile::default_path(), &mut |line| println!("{line}"));
     }
+    if args.first().map(String::as_str) == Some("add") {
+        let dir = addfile::default_path();
+        return add_command(&args[1..], dir, addfile::TAKEN_WITHIN, &mut |line| println!("{line}"));
+    }
     let (args, max_width) = match take_max_width(args) {
         Ok(split) => split,
         Err(e) => {
@@ -318,7 +326,7 @@ pub fn main() -> i32 {
     }
     let a = match runner::parse_args_full(&args) {
         Ok(a) => a,
-        Err(e) => return runner::usage_exit(&e, &[LINUX_USAGE, MAX_WIDTH_USAGE, STOP_USAGE]),
+        Err(e) => return runner::usage_exit(&e, &[LINUX_USAGE, MAX_WIDTH_USAGE, STOP_USAGE, ADD_USAGE]),
     };
     let print = |line: String| println!("{line}");
     // A run without a request only checks the connection: it builds no screen
@@ -358,6 +366,46 @@ pub fn stop_command(rest: &[String], path: Option<std::path::PathBuf>, output: &
             1
         }
     }
+}
+
+/// `freefall-linux add "..."`: add to the task of the running client.
+pub fn add_command(
+    words: &[String],
+    dir: Option<std::path::PathBuf>,
+    within: std::time::Duration,
+    output: &mut dyn FnMut(String),
+) -> i32 {
+    if words.is_empty() {
+        eprintln!("usage: freefall-linux add \"what to add to the running task\"");
+        return 2;
+    }
+    let sent = dir
+        .ok_or_else(|| "no home folder to leave the message in".to_string())
+        .and_then(|dir| addfile::send(&dir, &words.join(" "), within));
+    match sent {
+        Ok(()) => {
+            output("handed to the running Freefall (if the task can not take it, that run says so)".into());
+            0
+        }
+        Err(err) => {
+            eprintln!("error: not added: {err}");
+            1
+        }
+    }
+}
+
+/// What the user adds to this run's task, printed as it comes. None, and why
+/// in a line, when that can not work here.
+fn added(dir: Option<std::path::PathBuf>, output: &mut dyn FnMut(String)) -> Option<Added> {
+    let Some(dir) = dir else {
+        output("freefall-linux add: not available: no home folder".into());
+        return None;
+    };
+    output(format!("{ADD_USAGE}, also after you used the mouse or keyboard"));
+    let mut inbox = addfile::Inbox::new(dir);
+    Some(Box::new(move || {
+        inbox.take().inspect(|text| println!("adding to the task: {text}"))
+    }))
 }
 
 /// The Linux backends for this session.
@@ -748,6 +796,42 @@ mod tests {
         assert_eq!(stop_command(&[], Some(path.clone()), &mut |l| out.push(l)), 0);
         assert!(out[0].starts_with("asked the running Freefall to stop"), "{out:?}");
         assert!(stops_within(&mut c), "the stop file stops everything");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn add_says_what_happened_to_the_message() {
+        let d = scratch("add");
+        let dir = d.join(".freefall").join(addfile::DIR);
+        let soon = std::time::Duration::from_secs(5);
+        let mut out = Vec::new();
+        let mut add =
+            |words: &[&str], dir: Option<std::path::PathBuf>| add_command(&s(words), dir, soon, &mut |l| out.push(l));
+        assert_eq!(add(&[], Some(dir.clone())), 2);
+        assert_eq!(add(&["hi"], None), 1);
+        assert_eq!(add(&["hi"], Some(dir.clone())), 1, "nothing runs");
+        let mut said = Vec::new();
+        let mut next = added(Some(dir.clone()), &mut |l| said.push(l)).unwrap();
+        assert!(said[0].contains("add to the task while it runs"), "{said:?}");
+        assert!(!dir.exists(), "nothing is touched before the run looks");
+        assert_eq!(next(), None);
+        let sender = std::thread::spawn({
+            let dir = dir.clone();
+            // Without quotes the words arrive as several arguments.
+            move || add_command(&s(&["with", "a washer"]), Some(dir), soon, &mut |_| {})
+        });
+        let start = std::time::Instant::now();
+        let text = loop {
+            if let Some(text) = next() {
+                break text;
+            }
+            assert!(start.elapsed() < soon);
+        };
+        assert_eq!((text.as_str(), sender.join().unwrap()), ("with a washer", 0));
+        drop(next);
+        assert!(!dir.exists(), "gone with the run");
+        assert!(added(None, &mut |l| said.push(l)).is_none());
+        assert!(said[1].contains("not available"), "{said:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

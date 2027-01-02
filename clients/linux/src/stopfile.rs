@@ -74,7 +74,7 @@ pub fn request_stop(path: &Path) -> Result<(), String> {
 
 /// The Freefall data folder, made 0700 if new and tightened to 0700 if an
 /// older one was looser (as `restore` does).
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

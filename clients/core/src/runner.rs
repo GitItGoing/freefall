@@ -24,7 +24,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Added, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,7 +175,7 @@ const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// Brain errors that refuse the request itself: the model has no key, a
 /// scripted demo model was asked to act outside dry-run, or the model spec
 /// can never work (a vendor with no model, public #2487).
-const REFUSED_REQUEST: [&str; 3] = ["missing_key", "dry_run_only", "bad_config"];
+const REFUSED_REQUEST: [&str; 4] = ["missing_key", "dry_run_only", "bad_config", "no_task"];
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -257,6 +257,8 @@ pub struct RunHooks {
     /// The drive consent step, before anything connects. Drive without it is
     /// refused.
     pub drive: Option<consent::DriveGate>,
+    /// What the user adds to the task while it runs.
+    pub added: Option<Added>,
 }
 
 impl RunHooks {
@@ -270,6 +272,7 @@ impl RunHooks {
             owner_token: None,
             confirmer: None,
             drive: None,
+            added: None,
         }
     }
 }
@@ -350,6 +353,9 @@ pub fn run_with_output(
     if let Some(confirmer) = hooks.confirmer {
         c.set_confirmer(confirmer);
     }
+    if let Some(added) = hooks.added {
+        c.set_added(added);
+    }
     let created = c.start(Duration::from_secs(5)).map_err(|e| {
         // The brain refuses drive to a program that did not start it, and
         // says only this. The yes was sent, so it is not the consent.
@@ -403,8 +409,19 @@ pub fn run_with_output(
     if let Some(text) = &a.text {
         c.send_text(text)?;
     }
-    let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = loop {
+        let start = Instant::now();
+        let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+        if outcome.is_ok() || !c.can_go_on() {
+            break outcome;
+        }
+        output(LET_GO.into());
+        match wait_to_go_on(&mut c, GO_ON_WITHIN, HANDS_OFF) {
+            Ok(true) => output("going on with the task".into()),
+            Ok(false) => break outcome,
+            Err(e) => break Err(e),
+        }
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -605,6 +622,7 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
+        c.send_added()?;
         let wait = pace.due().saturating_sub(now).min(Duration::from_millis(100));
         let event = c.pump(remaining.min(wait))?;
         if c.stopped() {
@@ -653,9 +671,187 @@ fn wait_for_task<T: Transport>(
     Err(TASK_TIMEOUT.into())
 }
 
+/// How long a task the user took over from waits for them to add to it.
+const GO_ON_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// The key that sent the message and the hand on the mouse are not the next
+/// takeover.
+const HANDS_OFF: Duration = Duration::from_millis(500);
+const LET_GO: &str = "paused: you used the mouse or keyboard, so Freefall let go. To go on with the same task within \
+     10 minutes: freefall add \"what to change, or just go on\". To end it: Ctrl+C, Esc twice or the stop command.";
+
+/// Wait until the user adds to the task they took over from, then go on with
+/// it. Nothing is captured meanwhile. False: they stopped it, or the time is up.
+fn wait_to_go_on<T: Transport>(c: &mut Client<T>, within: Duration, hands_off: Duration) -> Result<bool, String> {
+    let mut until = Instant::now() + within;
+    let mut text = None;
+    while Instant::now() < until {
+        c.poll_user()?;
+        c.pump(Duration::from_millis(50).min(hands_off))?;
+        if c.stopped() {
+            return Ok(false);
+        }
+        if text.is_none() {
+            text = c.take_added();
+            if text.is_some() {
+                until = Instant::now() + hands_off;
+            }
+        }
+    }
+    if let Some(text) = &text {
+        c.go_on(text)?;
+    }
+    Ok(text.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety::{Decision, UserEvent, UserEventKind};
+
+    /// A drive session whose user adds `messages` and gives the OS `input`,
+    /// one batch per poll. Returns the client and the brain's end.
+    fn adding(
+        messages: &[&str],
+        input: Vec<Vec<UserEvent>>,
+    ) -> (Client<crate::transport::MemTransport>, crate::transport::MemTransport) {
+        use crate::protocol::{encode, ev};
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let mut cfg = ClientConfig::new("test");
+        (cfg.mode, cfg.drive_consent) = (Mode::Drive, true);
+        let mut c = Client::new(cfg, transport, fakes::backends(None).0);
+        let created = serde_json::json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let mut messages = messages.iter().map(|m| m.to_string()).collect::<Vec<_>>().into_iter();
+        c.set_added(Box::new(move || messages.next()));
+        let mut input = input.into_iter();
+        c.set_user_monitor(Box::new(move || input.next().unwrap_or_default()));
+        (c, brain)
+    }
+
+    /// The requests the brain got so far, and how many pictures.
+    fn requests(brain: &mut crate::transport::MemTransport) -> (Vec<serde_json::Value>, usize) {
+        use crate::transport::Incoming;
+        let (mut texts, mut pictures) = (Vec::new(), 0);
+        while let Ok(Some(m)) = brain.recv(Duration::from_millis(1)) {
+            match m {
+                Incoming::Text(t) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == crate::protocol::ev::INPUT_TEXT_APPEND {
+                        texts.push(v["data"].clone());
+                    }
+                }
+                Incoming::Binary(_) => pictures += 1,
+                Incoming::Closed => break,
+            }
+        }
+        (texts, pictures)
+    }
+
+    fn update(brain: &mut crate::transport::MemTransport, kind: &str, data: serde_json::Value) {
+        brain
+            .send_text(crate::protocol::encode(kind, Some("s_1"), 1.0, 2, &data))
+            .unwrap();
+    }
+
+    const PRESS: UserEvent = UserEvent {
+        kind: UserEventKind::KeyDown { escape: false },
+        tag: 0,
+        t: 1.0,
+    };
+
+    fn esc(t: f64) -> UserEvent {
+        UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        }
+    }
+
+    #[test]
+    fn what_the_user_adds_goes_to_the_running_task_in_order() {
+        let (mut c, mut brain) = adding(&["with a washer", "not on the ground floor"], vec![]);
+        c.send_text("find flats").unwrap();
+        // A refused message ends nothing.
+        let refused = serde_json::json!({"code": "add_refused", "message": "Not added: too long."});
+        update(&mut brain, crate::protocol::ev::ERROR, refused);
+        let start = Instant::now();
+        let outcome = wait_for_task(&mut c, Duration::from_millis(300), || start.elapsed());
+        assert_eq!(outcome, Err(TASK_TIMEOUT.into()));
+        assert_eq!(
+            requests(&mut brain).0,
+            [
+                serde_json::json!({"text": "find flats"}),
+                serde_json::json!({"text": "with a washer", "add": true}),
+                serde_json::json!({"text": "not on the ground floor", "add": true}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_takeover_is_never_undone_by_a_message_that_comes_with_it() {
+        let (mut c, mut brain) = adding(&["with a washer"], vec![vec![PRESS]]);
+        c.send_text("find flats").unwrap();
+        let start = Instant::now();
+        let _ = wait_for_task(&mut c, Duration::from_millis(200), || start.elapsed());
+        assert!(c.taken_over() && c.can_go_on());
+        assert_eq!(requests(&mut brain).0.len(), 1, "the message still waits");
+        assert!(c.take_added().is_some());
+    }
+
+    #[test]
+    fn after_a_takeover_the_next_message_goes_on_and_the_enter_before_it_does_not_end_it() {
+        let batches = vec![vec![PRESS], vec![PRESS; 20], vec![PRESS], vec![PRESS]];
+        let (mut c, mut brain) = adding(&["with a washer"], batches);
+        c.send_text("find flats").unwrap();
+        assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+        requests(&mut brain);
+        let hands_off = Duration::from_millis(200);
+        assert!(wait_to_go_on(&mut c, Duration::from_secs(5), hands_off).unwrap());
+        let (texts, pictures) = requests(&mut brain);
+        assert_eq!(texts, [serde_json::json!({"text": "with a washer", "add": true})]);
+        assert_eq!(pictures, 0, "nothing of the user's own work is shown");
+        assert!(!c.taken_over());
+        // The next key is a takeover again.
+        c.set_user_monitor(Box::new(|| vec![PRESS]));
+        assert_eq!(c.poll_user().unwrap(), Decision::Interrupt);
+        assert!(c.can_go_on());
+    }
+
+    #[test]
+    fn esc_or_time_ends_the_wait_and_esc_never_begins_one() {
+        let short = Duration::from_millis(80);
+        // Nobody adds anything.
+        let (mut c, _brain) = adding(&[], vec![vec![PRESS]]);
+        c.send_text("find flats").unwrap();
+        c.poll_user().unwrap();
+        assert!(!wait_to_go_on(&mut c, short, short).unwrap());
+        // Esc twice, also just after the message was sent.
+        let (mut c, mut brain) = adding(&["go on"], vec![vec![PRESS], vec![], vec![esc(5.0), esc(5.2)]]);
+        c.send_text("find flats").unwrap();
+        c.poll_user().unwrap();
+        assert!(!wait_to_go_on(&mut c, Duration::from_secs(5), Duration::from_secs(1)).unwrap());
+        assert!(c.stopped() && requests(&mut brain).0.len() == 1);
+        // The takeover was Esc itself.
+        let (mut c, _brain) = adding(&["go on"], vec![vec![esc(5.0)]]);
+        c.send_text("find flats").unwrap();
+        c.poll_user().unwrap();
+        assert!(c.taken_over() && !c.can_go_on());
+    }
+
+    #[test]
+    fn a_task_that_can_not_go_on_ends_the_run_with_the_brains_words() {
+        let (mut c, mut brain) = adding(&[], vec![]);
+        c.go_on("go on").unwrap();
+        let none = serde_json::json!({"code": "no_task", "message": "Not added: no task is running."});
+        update(&mut brain, crate::protocol::ev::ERROR, none);
+        let start = Instant::now();
+        let outcome = wait_for_task(&mut c, Duration::from_secs(5), || start.elapsed());
+        assert_eq!(outcome, Err("Not added: no task is running.".into()));
+    }
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {

@@ -23,7 +23,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.loop import ANSWER_TIMEOUT_S, NO, NO_ACKNOWLEDGEMENT, NO_ANSWER, NOBODY, YES
+from ..brain.loop import ANSWER_TIMEOUT_S, NO, NO_ACKNOWLEDGEMENT, NO_ANSWER, NOBODY, YES, with_added
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
@@ -58,6 +58,11 @@ WARM_VENDORS = {"chatgpt", "codex"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+MAX_ADD_CHARS = 4000  # what one message may add to a running task
+TOOK_OVER = (
+    "The user took over the mouse and keyboard for a while and now wants you to go on. What you did before is in your "
+    "notes; the screen may be another one now."
+)
 
 
 class LiveStartError(ValueError):
@@ -353,6 +358,8 @@ class Session:
         # HISTORY_TTL_S. In this session only; never in run logs.
         self._history = []  # (brain clock, mode, request, result, from_user)
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
+        self.adding_to = None  # (Brain, Task) while the user can add to the running task (add)
+        self.taken_over = None  # the id of the last task, while it ended only because the user took over
         self.planning = None  # the Brain of the running task, for draw.event feedback
         self.unsaid = False  # its say lines were kept from the user (WireSink.execute)
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
@@ -833,7 +840,12 @@ class Session:
                     required and (replay or spoken or not routines.match(self.routines, d["text"], exact=True))
                 ):
                     raise ValueError("unknown routine")
-                if spoken:
+                add = d.get("add", False)
+                if not isinstance(add, bool) or (add and (replay or spoken or required)):
+                    raise ValueError("invalid add flag")
+                if add:
+                    await self.add(d["text"])
+                elif spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
@@ -873,7 +885,10 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], {"approved": d["approved"], "answered": d.get("answered")})
             case "computer.input.nack":
+                task = self.taken_over if self.current is None else self.current
                 await self.stop()
+                if d.get("scope") == "user-input" and self.mode == "drive" and self.tasks.get(task):
+                    self.taken_over = task  # adding to it goes on with it (add)
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
@@ -917,6 +932,8 @@ class Session:
                     await self.start(self.tasks.get(key).title, key=key, user=key in self.user_tasks)
                 else:
                     self.tasks.done(key)
+                    if key == self.taken_over:
+                        self.taken_over = None
                     self.asked.discard(key)  # the user closed it: no longer waiting
                     if event["type"] == "task.dismiss":
                         self.stopped.add(key)
@@ -984,15 +1001,15 @@ class Session:
         if self.ws is None:
             return
         # One connection per session: send each task once, then only when its
-        # state, stopped flag, origin or notes change. Titles never change, and
-        # a new note invalidates its task even when nothing else did.
+        # title, state, stopped flag, origin or notes change. A new note
+        # invalidates its task even when nothing else did.
         async with self._publish_lock:
             for note_id, key in self.tasks.note_targets_since(self._last_note_id):
                 if key is not None:
                     self._published_tasks.pop(key, None)
                 self._last_note_id = note_id
             for t in self.tasks.list():
-                version = (self.state_of(t), t.id in self.user_tasks)
+                version = (t.title, self.state_of(t), t.id in self.user_tasks)
                 routine = t.id == completed and candidate is not None
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
@@ -1176,11 +1193,46 @@ class Session:
             self.user_tasks.add(t.id)
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
-        self.current = t.id
+        self.current, self.taken_over = t.id, None
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
+        self.adding_to = None if routine else (b, t)
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
+
+    async def add(self, text):
+        """The user adds to the running task (input.text.append with `add`), or
+        to the one they just took over from, which then goes on. Never a new
+        task: one that comes too late is refused, and a refused one changes
+        nothing."""
+        text = " ".join(text.split())
+        why, code = None, "add_refused"
+        over = None if self.turn_busy() else self.taken_over and self.tasks.get(self.taken_over)
+        if not text:
+            why = "the message is empty"
+        elif len(text) > MAX_ADD_CHARS:
+            why = f"the message is too long (at most {MAX_ADD_CHARS} characters)"
+        elif over:
+            title = with_added(over.title, text)
+            self.tasks.retitle(over.id, title)
+            await self.start(title, key=over.id, user=over.id in self.user_tasks)
+            self.adding_to[0].feedback.append(TOOK_OVER)
+            return
+        elif not self.turn_busy():
+            why, code = "no task is running", "no_task"
+        elif self.stopping or self.adding_to is None:
+            why = "what runs now can not take it"
+        elif not self.adding_to[0].add(text):
+            why = "the task is just ending"
+        if why:
+            await self.emit("error", code=code, message=f"Not added: {why}.")
+            return
+        b, t = self.adding_to
+        # plan() starts the run with t.title when it did not begin yet.
+        t.title = with_added(t.title, text)
+        self.tasks.retitle(t.id, t.title)
+        b.recording = None  # what it does now is more than the request a routine is named after
+        await self.publish_tasks()
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
@@ -1284,7 +1336,7 @@ class Session:
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
                 finally:
-                    self.planning = self.budget = None
+                    self.planning = self.budget = self.adding_to = None
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -1377,7 +1429,7 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
-        self.current = t.id
+        self.current, self.taken_over, self.adding_to = t.id, None, None
         self.job = asyncio.create_task(self.run_instant(t, intent))
         return self.describe(t)
 
@@ -1699,7 +1751,7 @@ class Session:
         return self.job
 
     async def stop(self, notify=True):
-        self.stopping = True
+        self.stopping, self.taken_over, self.adding_to = True, None, None
         try:
             cancelled = []
             tools = []

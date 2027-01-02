@@ -48,6 +48,7 @@ stops everything; "Stop on any desktop" below has the other ways.
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive]
                [--private NAME|pid:N] [--max-width N]
 freefall-linux stop     stop the running client (see "Stop on any desktop")
+freefall-linux add "..."  add to the task while it runs (see "Add to a running task")
 ```
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
@@ -110,6 +111,27 @@ no RemoteDesktop portal, so drive needs an X11 session there.
   count. There is no step limit. Set `FREEFALL_MAX_SECONDS` for the brain to
   change the time, `FREEFALL_MAX_TURNS` to add a step limit, and `--seconds`
   for the client, which stops after 31 minutes on its own.
+
+### Add to a running task
+
+`freefall-linux add "only with a washer"` (`Freefall.AppImage add ...`, or
+`freefall add ...` with the one-line install) adds to the running task, from
+another terminal or over ssh. The model reads it with its next step, the final
+check covers it, and a task that was just about to end goes on. A reply already
+on its way still runs.
+
+In drive mode on X11, typing that command on the same desktop takes over, like
+any key. The client then lets go, sends no more pictures, and waits 10 minutes:
+the message goes on with the same task, and with the model's own notes. `freefall add
+"go on"` is enough. Ctrl+C, Esc twice or `stop` end it instead, and a new run
+can start only then; after Esc it does not wait.
+
+One message holds up to 4000 characters. Each is a file of its own in
+`~/.freefall/add` (folder 0700, file 0600, links refused), which exists only
+while a client runs; what an earlier run left is never read. The command says
+when no client took the message.
+
+### What stops a run
 
 Ctrl+C, `kill` and closing the terminal stop a run too, and let go of any key
 or button it holds (a run started with `nohup` outlives the terminal).

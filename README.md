@@ -132,6 +132,7 @@ To let it work with a real model:
 1. Name the model in `~/.config/freefall/config.toml`, for example `provider = "anthropic:YOUR_MODEL_ID"`, or set `FREEFALL_PROVIDER`. Have that vendor's key in the environment, such as `ANTHROPIC_API_KEY`.
 2. Run `freefall --mode drive --text "your task"`. The first time, it names the services that get your screen and waits for Enter. On every run it asks for a typed `yes`. Without `--mode drive` it is a dry run: it plans and touches nothing.
 3. To stop, press Esc twice (Wayland: the stop shortcut it prints), or run `freefall stop` in another terminal. A run ends by itself after 30 minutes; `--seconds N` ends it sooner.
+4. To add to the task while it runs, run `freefall add "only with a washer"` in another terminal. It counts from the next step on, and in the final check. Typing that on the same X11 desktop stops Drive mode first, like any key; the message then goes on with the same task.
 
 `--private NAME` shows the model one app only. With `--mode drive` that needs X11. Limits on Wayland and what has run on which desktop: [clients/README.md](clients/README.md#linux-client).
 

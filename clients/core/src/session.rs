@@ -91,6 +91,9 @@ fn another_freefall(error: String) -> String {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+/// What the user adds to the task while it runs: the next message, oldest
+/// first, or None.
+pub type Added = Box<dyn FnMut() -> Option<String>>;
 
 /// How often the session looks for the answer to an open question.
 const ANSWER_POLL: Duration = Duration::from_millis(50);
@@ -240,6 +243,7 @@ pub struct Client<T: Transport> {
     taken_over: bool,
     /// They did it with Esc, which may have been the first of two.
     by_escape: bool,
+    added: Option<Added>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -305,6 +309,7 @@ impl<T: Transport> Client<T> {
             busy: false,
             taken_over: false,
             by_escape: false,
+            added: None,
             log: Vec::new(),
             said: Vec::new(),
             result: None,
@@ -486,6 +491,44 @@ impl<T: Transport> Client<T> {
         self.task_active = true;
         self.taken_over = false;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Where what the user adds to the task while it runs comes from.
+    pub fn set_added(&mut self, added: Added) {
+        self.added = Some(added);
+    }
+
+    /// Hand the brain what the user added to the running task. After a stop
+    /// or a takeover nothing is taken: that is for [`Client::go_on`].
+    pub fn send_added(&mut self) -> Result<(), String> {
+        while !self.stopped
+            && !self.taken_over
+            && let Some(text) = self.take_added()
+        {
+            self.add(&text)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "add": true }))
+    }
+
+    pub fn take_added(&mut self) -> Option<String> {
+        self.added.as_mut().and_then(|next| next())
+    }
+
+    /// Whether the task ended only because the user used the mouse or
+    /// keyboard, so that adding to it can go on with it. Not after Esc.
+    pub fn can_go_on(&self) -> bool {
+        self.cfg.mode == Mode::Drive && self.taken_over && !self.by_escape && !self.stopped && self.added.is_some()
+    }
+
+    /// Go on with the task the user took over from, with `text` added to it.
+    pub fn go_on(&mut self, text: &str) -> Result<(), String> {
+        self.task_active = true;
+        self.taken_over = false;
+        self.add(text)
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
