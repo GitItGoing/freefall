@@ -2,6 +2,7 @@
 with what the client tells it, without a window. The client and the brain are small
 scripts here; the window itself needs a Linux desktop."""
 
+import ast
 import importlib.util
 import json
 import os
@@ -462,8 +463,18 @@ def test_settings_that_name_a_model_need_no_key(tmp_path):
     assert not names() and names(FREEFALL_PROVIDER="ollama:x")
     config = tmp_path / ".config/freefall/config.toml"
     config.parent.mkdir(parents=True)
-    for text, named in (('provider = "ollama:x"\n', True), ("max_turns = 3\n", False), ("not toml", True)):
-        config.write_text(text)
+    for text, named in (
+        (b'provider = "ollama:x"\n', True),
+        (b'\xef\xbb\xbfprovider="ollama:x"', True),
+        (b'max_turns = 3\n  "provider"  = "ollama:x"\n', True),
+        (b"max_turns = 3\n", False),
+        (b'# provider = "ollama:x"\n', False),
+        (b'provider_note = "x"\n', False),
+        (b'[other]\nprovider = "ollama:x"\n', False),
+        (b"", False),
+        (b"\xff\xfe", True),  # not readable: the brain says what is wrong with it
+    ):
+        config.write_bytes(text)
         assert names() is named, text
 
 
@@ -474,6 +485,41 @@ def test_the_users_model_wins_over_the_one_that_goes_with_the_key(tmp_path):
     r.until("ready")
     r.programs.stop()
     assert (tmp_path / "brain.args").read_text() == "brain --only-named-hosted\n"
+
+
+@posix
+def test_another_companys_key_replaces_the_brain_and_its_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(box, "save_key", lambda *_: False)  # not into the password store of who runs this
+    r = Running(tmp_path, BRAIN, CLIENT, ANTHROPIC_API_KEY=CLAUDE_KEY)
+    r.flow.start(True)
+    r.until("ready")
+    old = r.programs.brain
+    r.flow.pressed("Change API key")
+    assert r.flow.entered(OPENAI_KEY)
+    r.until("ready")
+    new = r.programs.brain
+    assert old.poll() is not None and new.poll() is None and new is not old
+    time.sleep(0.3)  # the old brain's end is told after the new one's start
+    while r.queue:
+        f, a = r.queue.pop(0)
+        f(*a)
+    assert r.flow.state == "ready" and r.programs.brain is new
+    assert "ANTHROPIC_API_KEY" not in r.programs.env
+    r.programs.stop()
+    assert [line.split()[-1] for line in (tmp_path / "brain.args").read_text().splitlines()] == [
+        "anthropic:claude-opus-5-6",
+        "openai:gpt-6.2-sol",
+    ]
+
+
+def test_it_runs_on_the_python_of_ubuntu_22_04():
+    """3.10: the box runs on the system's Python, and an import it lacks would
+    end it before there is a window or a log to say so."""
+    source = (ROOT / "clients/linux/box/freefall_box.py").read_text()
+    tree = ast.parse(source, feature_version=(3, 10))
+    names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    assert not names & {"tomllib", "wsgiref.types", "asyncio.taskgroups"}
 
 
 @posix

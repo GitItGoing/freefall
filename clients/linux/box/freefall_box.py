@@ -19,13 +19,13 @@ import logging
 import logging.handlers
 import math
 import os
+import re
 import secrets
 import signal
 import subprocess
 import sys
 import threading
 import time
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -324,7 +324,9 @@ class Programs:
             return True
         config = Path(self.env.get("HOME") or "/nonexistent") / ".config" / "freefall" / "config.toml"
         try:
-            return "provider" in tomllib.loads(config.read_text(encoding="utf-8-sig"))
+            # Not tomllib: this runs on the system's Python, and Ubuntu 22.04's has none.
+            top = re.split(r"(?m)^\s*\[", config.read_text(encoding="utf-8-sig"))[0]
+            return re.search(r"""(?m)^\s*["']?provider["']?\s*=""", top) is not None
         except FileNotFoundError:
             return False
         except (OSError, ValueError):
